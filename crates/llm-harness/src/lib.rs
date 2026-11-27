@@ -1,45 +1,505 @@
 //! Pure-Rust constrained Gemma inference (`crates/llm-harness`).
-//! Owned by `worker-llm` during Phase 1 sprints (`quantized_gemma3`, custom `quantized_gemma4`
-//! PLE `mmap` GGUF loader, JSON-Schema DFA token logit masker, and 2-core `SCHED_IDLE` pinning).
+//!
+//! Supports:
+//! - `gemma3` (`FunctionGemma-270M-IT-Q8_0` via `candle_transformers::models::quantized_gemma3`)
+//! - `gemma4` (`Gemma 4 E2B` via custom [`quantized_gemma4`] with lazy `mmap` PLE row lookup)
+//! - Pure-Rust GGUF SentencePiece tokenizer ([`tokenizer`])
+//! - Deterministic `SysAdminTool` JSON-Schema -> DFA logit masker ([`grammar`])
+//! - System-prompt KV prefix caching and 2-core `SCHED_IDLE` worker thread pinning
+
+pub mod gemma3_backend;
+pub mod grammar;
+pub mod quantized_gemma4;
+pub mod tokenizer;
 
 use abi_contract::{
     KernelEvent, LlmConstrainedEngine, LlmInferenceOutcome, ModelRuntimeInfo, SysAdminTool,
 };
+use candle_core::quantized::gguf_file;
+use candle_core::{DType, Device, Tensor};
+use memmap2::MmapOptions;
+use std::fs::File;
+use std::io::Cursor;
+use std::path::Path;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Instant;
 
-#[derive(Debug, Default)]
-pub struct GemmaLlmHarness;
+use gemma3_backend::{Gemma3Backend, STATIC_SYSTEM_PROMPT};
+use grammar::SysAdminToolMasker;
+use quantized_gemma4::ModelWeights as Gemma4Weights;
+use tokenizer::GemmaTokenizer;
+
+pub const DEFAULT_MODEL_PATH: &str = "/models/model.gguf";
+const DEFAULT_MAX_GEN_TOKENS: usize = 64;
+
+enum LoadedBackend {
+    Gemma3(Gemma3Backend),
+    Gemma4 {
+        base_model: Gemma4Weights,
+        system_kv_tokens: usize,
+    },
+}
+
+struct WorkerState {
+    tokenizer: GemmaTokenizer,
+    masker: SysAdminToolMasker,
+    backend: LoadedBackend,
+}
+
+enum WorkerRequest {
+    Infer {
+        user_prompt: String,
+        recent_events: Vec<KernelEvent>,
+        reply: mpsc::Sender<Result<LlmInferenceOutcome, String>>,
+    },
+}
+
+struct InferenceWorker {
+    tx: Mutex<mpsc::Sender<WorkerRequest>>,
+}
+
+/// Pure-Rust constrained Gemma inference harness implementing [`LlmConstrainedEngine`].
+pub struct GemmaLlmHarness {
+    worker: Option<InferenceWorker>,
+    info: ModelRuntimeInfo,
+}
+
+impl std::fmt::Debug for GemmaLlmHarness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GemmaLlmHarness")
+            .field("info", &self.info)
+            .finish()
+    }
+}
+
+impl Default for GemmaLlmHarness {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl GemmaLlmHarness {
+    /// Auto-load `/models/model.gguf` if present; otherwise return an unloaded harness
+    /// that reports an informative error on `infer_tool`.
     pub fn new() -> Self {
-        Self
+        let default_path = Path::new(DEFAULT_MODEL_PATH);
+        if default_path.exists() {
+            match Self::load_from_path(default_path) {
+                Ok(h) => h,
+                Err(err) => Self::unloaded_with_reason(DEFAULT_MODEL_PATH, err),
+            }
+        } else {
+            Self::unloaded_with_reason(DEFAULT_MODEL_PATH, "model file not found")
+        }
+    }
+
+    fn unloaded_with_reason(path: &str, reason: impl Into<String>) -> Self {
+        Self {
+            worker: None,
+            info: ModelRuntimeInfo {
+                loaded: false,
+                arch: "unloaded".to_string(),
+                model_path: path.to_string(),
+                quantized_format: reason.into(),
+                pinned_idle_cpus: Vec::new(),
+                system_kv_tokens: 0,
+            },
+        }
+    }
+
+    /// Map `path` read-only via `mmap(2)` (no `mlock`), inspect `general.architecture`,
+    /// initialize the tokenizer + DFA grammar masker + KV-cached model backend on a
+    /// dedicated 2-core `SCHED_IDLE` worker thread.
+    pub fn load_from_path(path: &Path) -> Result<Self, String> {
+        let file = File::open(path)
+            .map_err(|e| format!("failed to open model `{}`: {e}", path.display()))?;
+        // SAFETY: Read-only file mapping (`mmap(2)` without `mlock`) over an immutable GGUF weight disk/file.
+        let mmap = Arc::new(
+            unsafe { MmapOptions::new().map(&file) }
+                .map_err(|e| format!("mmap failed for `{}`: {e}", path.display()))?,
+        );
+
+        let mut cursor = Cursor::new(&mmap[..]);
+        let ct = gguf_file::Content::read(&mut cursor)
+            .map_err(|e| format!("invalid GGUF header in `{}`: {e}", path.display()))?;
+
+        let arch = ct
+            .metadata
+            .get("general.architecture")
+            .and_then(|v| v.to_string().ok())
+            .cloned()
+            .unwrap_or_else(|| "gemma3".to_string());
+
+        let quant_format = detect_quant_format(&ct);
+        let tokenizer = GemmaTokenizer::from_gguf(&ct)?;
+        let masker = SysAdminToolMasker::new(&tokenizer)?;
+
+        let backend = match arch.as_str() {
+            "gemma4" => {
+                let mut base_model =
+                    Gemma4Weights::from_gguf(mmap.clone(), &ct, &mut cursor, &Device::Cpu)
+                        .map_err(|e| format!("failed to load gemma4 weights: {e}"))?;
+                let sys_text = tokenizer.format_user_prefix(STATIC_SYSTEM_PROMPT);
+                let sys_tokens = tokenizer.encode(&sys_text, tokenizer.add_bos_token());
+                let system_kv_tokens = sys_tokens.len();
+                let sys_tensor = Tensor::new(sys_tokens.as_slice(), &Device::Cpu)
+                    .and_then(|t| t.unsqueeze(0))
+                    .map_err(|e| format!("gemma4 system tensor error: {e}"))?;
+                base_model
+                    .forward(&sys_tensor, 0)
+                    .map_err(|e| format!("gemma4 system prompt prefill failed: {e}"))?;
+                LoadedBackend::Gemma4 {
+                    base_model,
+                    system_kv_tokens,
+                }
+            }
+            "gemma3" | "gemma2" | "gemma" => {
+                let b = Gemma3Backend::from_gguf(ct, &mut cursor, &tokenizer)?;
+                LoadedBackend::Gemma3(b)
+            }
+            other => {
+                return Err(format!("unsupported GGUF architecture `{other}`"));
+            }
+        };
+
+        let system_kv_tokens = match &backend {
+            LoadedBackend::Gemma3(b) => b.system_kv_tokens(),
+            LoadedBackend::Gemma4 {
+                system_kv_tokens, ..
+            } => *system_kv_tokens,
+        };
+
+        let (req_tx, req_rx) = mpsc::channel::<WorkerRequest>();
+        let (init_tx, init_rx) = mpsc::channel::<Vec<usize>>();
+
+        let mut worker_state = WorkerState {
+            tokenizer,
+            masker,
+            backend,
+        };
+
+        std::thread::Builder::new()
+            .name("gemma-infer".to_string())
+            .spawn(move || {
+                let pinned_cpus = pin_current_thread_idle_2cores();
+                let _ = init_tx.send(pinned_cpus);
+                while let Ok(req) = req_rx.recv() {
+                    match req {
+                        WorkerRequest::Infer {
+                            user_prompt,
+                            recent_events,
+                            reply,
+                        } => {
+                            let res = run_inference(&mut worker_state, &user_prompt, &recent_events);
+                            let _ = reply.send(res);
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("failed to spawn inference worker thread: {e}"))?;
+
+        let pinned_idle_cpus = init_rx
+            .recv()
+            .map_err(|e| format!("inference worker failed during initialization: {e}"))?;
+
+        let info = ModelRuntimeInfo {
+            loaded: true,
+            arch,
+            model_path: path.display().to_string(),
+            quantized_format: quant_format,
+            pinned_idle_cpus,
+            system_kv_tokens,
+        };
+
+        Ok(Self {
+            worker: Some(InferenceWorker {
+                tx: Mutex::new(req_tx),
+            }),
+            info,
+        })
     }
 }
 
 impl LlmConstrainedEngine for GemmaLlmHarness {
     fn infer_tool(
         &self,
-        _user_prompt: &str,
-        _recent_events: &[KernelEvent],
+        user_prompt: &str,
+        recent_events: &[KernelEvent],
     ) -> Result<LlmInferenceOutcome, String> {
-        let tool = SysAdminTool::GetMemoryStats;
-        let raw_json = serde_json::to_string(&tool).map_err(|e| e.to_string())?;
-        Ok(LlmInferenceOutcome {
-            raw_json,
-            tool,
-            generated_tokens: 0,
-            elapsed_ms: 0,
-            tokens_per_sec: 0.0,
-        })
+        let Some(worker) = &self.worker else {
+            return Err(format!(
+                "LLM model not loaded at `{}` ({})",
+                self.info.model_path, self.info.quantized_format
+            ));
+        };
+
+        let (reply_tx, reply_rx) = mpsc::channel();
+        {
+            let guard = worker
+                .tx
+                .lock()
+                .map_err(|_| "inference worker channel mutex poisoned".to_string())?;
+            guard
+                .send(WorkerRequest::Infer {
+                    user_prompt: user_prompt.to_string(),
+                    recent_events: recent_events.to_vec(),
+                    reply: reply_tx,
+                })
+                .map_err(|_| "inference worker thread terminated".to_string())?;
+        }
+
+        reply_rx
+            .recv()
+            .map_err(|_| "inference worker dropped reply channel".to_string())?
     }
 
     fn model_info(&self) -> ModelRuntimeInfo {
-        ModelRuntimeInfo {
-            loaded: false,
-            arch: "phase0-stub".to_string(),
-            model_path: "/models/model.gguf".to_string(),
-            quantized_format: "unloaded".to_string(),
-            pinned_idle_cpus: Vec::new(),
-            system_kv_tokens: 0,
+        self.info.clone()
+    }
+}
+
+fn format_dynamic_turn(user_prompt: &str, recent_events: &[KernelEvent]) -> String {
+    if recent_events.is_empty() {
+        return user_prompt.to_string();
+    }
+    let mut s = String::from("Recent kernel events:\n");
+    for ev in recent_events.iter().take(5) {
+        s.push_str(&format!("- {ev}\n"));
+    }
+    s.push_str("Request: ");
+    s.push_str(user_prompt);
+    s
+}
+
+fn run_inference(
+    state: &mut WorkerState,
+    user_prompt: &str,
+    recent_events: &[KernelEvent],
+) -> Result<LlmInferenceOutcome, String> {
+    let t0 = Instant::now();
+    let dynamic_turn = format_dynamic_turn(user_prompt, recent_events);
+
+    let (raw_json, generated_tokens) = match &state.backend {
+        LoadedBackend::Gemma3(b) => b.generate_constrained(
+            &state.tokenizer,
+            &mut state.masker,
+            &dynamic_turn,
+            DEFAULT_MAX_GEN_TOKENS,
+        )?,
+        LoadedBackend::Gemma4 {
+            base_model,
+            system_kv_tokens,
+        } => generate_gemma4_constrained(
+            base_model,
+            *system_kv_tokens,
+            &state.tokenizer,
+            &mut state.masker,
+            &dynamic_turn,
+            DEFAULT_MAX_GEN_TOKENS,
+        )?,
+    };
+
+    let tool: SysAdminTool = serde_json::from_str(raw_json.trim())
+        .map_err(|e| format!("grammar output `{raw_json}` failed SysAdminTool parse: {e}"))?;
+    tool.validate()
+        .map_err(|e| format!("tool `{raw_json}` failed contract validation: {e}"))?;
+
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    let secs = t0.elapsed().as_secs_f32();
+    let tokens_per_sec = if secs > 0.0 {
+        (generated_tokens as f32) / secs
+    } else {
+        0.0
+    };
+
+    Ok(LlmInferenceOutcome {
+        raw_json,
+        tool,
+        generated_tokens,
+        elapsed_ms,
+        tokens_per_sec,
+    })
+}
+
+fn generate_gemma4_constrained(
+    base_model: &Gemma4Weights,
+    system_kv_tokens: usize,
+    tokenizer: &GemmaTokenizer,
+    masker: &mut SysAdminToolMasker,
+    dynamic_user_turn: &str,
+    max_gen_tokens: usize,
+) -> Result<(String, usize), String> {
+    let mut session = base_model.clone();
+    let suffix_text = tokenizer.format_user_suffix(dynamic_user_turn);
+    let suffix_tokens = tokenizer.encode(&suffix_text, false);
+    if suffix_tokens.is_empty() {
+        return Err("encoded user turn suffix is empty".to_string());
+    }
+
+    let suffix_tensor = Tensor::new(suffix_tokens.as_slice(), &Device::Cpu)
+        .and_then(|t| t.unsqueeze(0))
+        .map_err(|e| format!("gemma4 suffix tensor error: {e}"))?;
+    let mut logits = session
+        .forward(&suffix_tensor, system_kv_tokens)
+        .map_err(|e| format!("gemma4 suffix prefill failed: {e}"))?;
+
+    let mut pos = system_kv_tokens + suffix_tokens.len();
+    let mut dfa_state = masker.start_session();
+    let mut generated = Vec::with_capacity(max_gen_tokens);
+
+    for _step in 0..max_gen_tokens {
+        let mut logits_vec = logits
+            .squeeze(0)
+            .and_then(|t| t.to_dtype(DType::F32))
+            .and_then(|t| t.to_vec1::<f32>())
+            .map_err(|e| format!("failed to extract gemma4 logits: {e}"))?;
+
+        masker.mask_logits(dfa_state, &mut logits_vec);
+
+        let (next_tok, best_logit) = logits_vec
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .ok_or_else(|| "empty vocabulary logits".to_string())?;
+        if !best_logit.is_finite() {
+            return Err("all grammar-masked logits were -inf".to_string());
         }
+
+        let next_tok_u32 = next_tok as u32;
+        match masker.advance(dfa_state, next_tok_u32)? {
+            None => break,
+            Some(next_state) => {
+                dfa_state = next_state;
+                generated.push(next_tok_u32);
+            }
+        }
+
+        let input = Tensor::new(&[next_tok_u32], &Device::Cpu)
+            .and_then(|t| t.unsqueeze(0))
+            .map_err(|e| format!("tensor error: {e}"))?;
+        logits = session
+            .forward(&input, pos)
+            .map_err(|e| format!("gemma4 decode step failed: {e}"))?;
+        pos += 1;
+    }
+
+    if !masker.is_complete(dfa_state) {
+        let partial = tokenizer.decode(&generated, true);
+        return Err(format!(
+            "decode reached max_gen_tokens ({max_gen_tokens}) before completing JSON: `{partial}`"
+        ));
+    }
+
+    Ok((tokenizer.decode(&generated, true), generated.len()))
+}
+
+fn detect_quant_format(ct: &gguf_file::Content) -> String {
+    if let Some(info) = ct.tensor_infos.get("blk.0.ffn_gate.weight") {
+        return format!("{:?}", info.ggml_dtype);
+    }
+    if let Some(ft) = ct
+        .metadata
+        .get("general.file_type")
+        .and_then(|v| v.to_u32().ok())
+    {
+        return format!("gguf_file_type_{ft}");
+    }
+    "gguf".to_string()
+}
+
+/// Pin the current inference worker thread to at most 2 CPU cores and set `SCHED_IDLE`.
+/// Degrades cleanly if `sched_setaffinity` or `sched_setscheduler` is unpermitted.
+fn pin_current_thread_idle_2cores() -> Vec<usize> {
+    let mut avail = Vec::new();
+    // SAFETY: `cpu_set_t` is plain POD bitmask zero-initialized before `sched_getaffinity`.
+    unsafe {
+        let mut cur_set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut cur_set) == 0 {
+            for cpu in 0..libc::CPU_SETSIZE as usize {
+                if libc::CPU_ISSET(cpu, &cur_set) {
+                    avail.push(cpu);
+                }
+            }
+        }
+    }
+    if avail.is_empty() {
+        let n = std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(1);
+        avail.extend(0..n);
+    }
+
+    // Prefer the last up-to-2 cores so core 0 stays completely free for PID 1 and IRQs.
+    let start = avail.len().saturating_sub(2);
+    let selected: Vec<usize> = avail[start..].to_vec();
+
+    let mut pinned = Vec::new();
+    // SAFETY: `target_set` is zeroed and populated with valid online CPU indices; `pid=0` targets current thread.
+    unsafe {
+        let mut target_set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut target_set);
+        for &cpu in &selected {
+            libc::CPU_SET(cpu, &mut target_set);
+        }
+        if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &target_set) == 0 {
+            pinned = selected;
+        }
+    }
+
+    // SAFETY: `sched_param` is POD (`sched_priority: 0` required for `SCHED_IDLE`, zeroed for musl extra fields); `pid=0` targets current thread.
+    unsafe {
+        let mut param: libc::sched_param = std::mem::zeroed();
+        param.sched_priority = 0;
+        let _ = libc::sched_setscheduler(0, libc::SCHED_IDLE, &param);
+    }
+
+    pinned
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn unloaded_harness_returns_clean_error_when_model_absent() {
+        let h = GemmaLlmHarness::unloaded_with_reason("/nonexistent/model.gguf", "absent");
+        let info = h.model_info();
+        assert!(!info.loaded);
+        let err = h.infer_tool("show memory", &[]).unwrap_err();
+        assert!(err.contains("not loaded"));
+    }
+
+    #[test]
+    fn real_functiongemma_270m_constrained_inference_if_present() {
+        let path = PathBuf::from("/home/srgtuszy/projects/svc0-os/artifacts/models/tiny/model.gguf");
+        if !path.exists() {
+            eprintln!("skipping real FunctionGemma test: {} not present", path.display());
+            return;
+        }
+
+        let harness = GemmaLlmHarness::load_from_path(&path).expect("load FunctionGemma-270M");
+        let info = harness.model_info();
+        assert!(info.loaded);
+        assert_eq!(info.arch, "gemma3");
+        assert!(info.system_kv_tokens > 40);
+        assert!(!info.pinned_idle_cpus.is_empty());
+        assert!(info.pinned_idle_cpus.len() <= 2);
+
+        let outcome = harness
+            .infer_tool("what is eating memory right now?", &[])
+            .expect("constrained inference");
+        eprintln!(
+            "FunctionGemma-270M outcome: json={} tool={:?} tokens={} elapsed={}ms tok/s={:.2} cpus={:?}",
+            outcome.raw_json,
+            outcome.tool,
+            outcome.generated_tokens,
+            outcome.elapsed_ms,
+            outcome.tokens_per_sec,
+            info.pinned_idle_cpus
+        );
+        let reparsed: SysAdminTool = serde_json::from_str(&outcome.raw_json).unwrap();
+        assert_eq!(reparsed, outcome.tool);
+        assert!(outcome.tool.validate().is_ok());
     }
 }

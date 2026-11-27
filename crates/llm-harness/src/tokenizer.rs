@@ -1,0 +1,647 @@
+//! Pure-Rust SentencePiece/GGUF tokenizer extracted directly from `gguf_file::Content` metadata.
+//!
+//! Zero external `tokenizer.json`, zero C/C++ FFI (`esaxx-rs` / `onig_sys`).
+
+use candle_core::quantized::gguf_file;
+use std::collections::HashMap;
+
+/// GGUF `tokenizer.ggml.token_type` constants (matching `llama_token_type`).
+pub const TOKEN_TYPE_NORMAL: u32 = 1;
+pub const TOKEN_TYPE_UNKNOWN: u32 = 2;
+pub const TOKEN_TYPE_CONTROL: u32 = 3;
+pub const TOKEN_TYPE_USER_DEFINED: u32 = 4;
+pub const TOKEN_TYPE_UNUSED: u32 = 5;
+pub const TOKEN_TYPE_BYTE: u32 = 6;
+
+const SPIECE_UNDERLINE: char = '\u{2581}'; // '▁'
+
+#[derive(Debug, Clone)]
+struct TrieNode {
+    children: Vec<(char, u32)>,
+    token_id: Option<u32>,
+}
+
+impl TrieNode {
+    fn new() -> Self {
+        Self {
+            children: Vec::new(),
+            token_id: None,
+        }
+    }
+}
+
+/// Pure-Rust SentencePiece tokenizer loaded from GGUF metadata.
+#[derive(Debug, Clone)]
+pub struct GemmaTokenizer {
+    tokens: Vec<String>,
+    scores: Vec<f32>,
+    token_types: Vec<u32>,
+    /// Decoded raw byte sequence for non-special tokens (Normal, UserDefined, Byte).
+    /// `None` for Control/Unknown/Unused tokens.
+    piece_bytes: Vec<Option<Vec<u8>>>,
+    bos_token_id: u32,
+    eos_token_id: u32,
+    unk_token_id: u32,
+    start_of_turn_token: String,
+    end_of_turn_token: String,
+    end_of_turn_id: Option<u32>,
+    add_bos_token: bool,
+    add_space_prefix: bool,
+    trie: Vec<TrieNode>,
+    byte_tokens: [Option<u32>; 256],
+    /// Special/control token literals sorted descending by length for exact matching during encode.
+    special_literals: Vec<(String, u32)>,
+}
+
+fn value_to_u32(v: &gguf_file::Value) -> Option<u32> {
+    use gguf_file::Value::*;
+    match v {
+        U8(x) => Some(*x as u32),
+        I8(x) => (*x >= 0).then_some(*x as u32),
+        U16(x) => Some(*x as u32),
+        I16(x) => (*x >= 0).then_some(*x as u32),
+        U32(x) => Some(*x),
+        I32(x) => (*x >= 0).then_some(*x as u32),
+        U64(x) => u32::try_from(*x).ok(),
+        I64(x) => u32::try_from(*x).ok(),
+        _ => None,
+    }
+}
+
+fn parse_byte_token(tok: &str) -> Option<u8> {
+    if tok.len() == 6 && tok.starts_with("<0x") && tok.ends_with('>') {
+        u8::from_str_radix(&tok[3..5], 16).ok()
+    } else {
+        None
+    }
+}
+
+impl GemmaTokenizer {
+    /// Construct a `GemmaTokenizer` from GGUF metadata (`tokenizer.ggml.*`).
+    pub fn from_gguf(ct: &gguf_file::Content) -> Result<Self, String> {
+        let tokens_val = ct
+            .metadata
+            .get("tokenizer.ggml.tokens")
+            .ok_or_else(|| "missing GGUF key `tokenizer.ggml.tokens`".to_string())?;
+        let tokens_arr = tokens_val
+            .to_vec()
+            .map_err(|e| format!("invalid `tokenizer.ggml.tokens`: {e}"))?;
+
+        let mut tokens = Vec::with_capacity(tokens_arr.len());
+        for (idx, val) in tokens_arr.iter().enumerate() {
+            let s = val
+                .to_string()
+                .map_err(|e| format!("token {idx} is not a string: {e}"))?;
+            tokens.push(s.clone());
+        }
+        let vocab_size = tokens.len();
+        if vocab_size == 0 {
+            return Err("GGUF vocabulary is empty".to_string());
+        }
+
+        let scores: Vec<f32> = match ct.metadata.get("tokenizer.ggml.scores") {
+            Some(v) => {
+                let arr = v
+                    .to_vec()
+                    .map_err(|e| format!("invalid `tokenizer.ggml.scores`: {e}"))?;
+                arr.iter()
+                    .enumerate()
+                    .map(|(i, x)| match x {
+                        gguf_file::Value::F32(f) => *f,
+                        gguf_file::Value::F64(f) => *f as f32,
+                        _ => -(i as f32),
+                    })
+                    .collect()
+            }
+            None => (0..vocab_size).map(|i| -(i as f32)).collect(),
+        };
+        if scores.len() != vocab_size {
+            return Err(format!(
+                "tokenizer.ggml.scores length {} != vocab size {}",
+                scores.len(),
+                vocab_size
+            ));
+        }
+
+        let token_types: Vec<u32> = match ct.metadata.get("tokenizer.ggml.token_type") {
+            Some(v) => {
+                let arr = v
+                    .to_vec()
+                    .map_err(|e| format!("invalid `tokenizer.ggml.token_type`: {e}"))?;
+                arr.iter()
+                    .enumerate()
+                    .map(|(i, x)| value_to_u32(x).unwrap_or_else(|| infer_token_type(&tokens[i])))
+                    .collect()
+            }
+            None => tokens.iter().map(|t| infer_token_type(t)).collect(),
+        };
+        if token_types.len() != vocab_size {
+            return Err(format!(
+                "tokenizer.ggml.token_type length {} != vocab size {}",
+                token_types.len(),
+                vocab_size
+            ));
+        }
+
+        let bos_token_id = ct
+            .metadata
+            .get("tokenizer.ggml.bos_token_id")
+            .and_then(value_to_u32)
+            .unwrap_or(2);
+        let eos_token_id = ct
+            .metadata
+            .get("tokenizer.ggml.eos_token_id")
+            .and_then(value_to_u32)
+            .unwrap_or(1);
+        let unk_token_id = ct
+            .metadata
+            .get("tokenizer.ggml.unknown_token_id")
+            .and_then(value_to_u32)
+            .unwrap_or(3);
+        let add_bos_token = ct
+            .metadata
+            .get("tokenizer.ggml.add_bos_token")
+            .and_then(|v| v.to_bool().ok())
+            .unwrap_or(true);
+        let add_space_prefix = ct
+            .metadata
+            .get("tokenizer.ggml.add_space_prefix")
+            .and_then(|v| v.to_bool().ok())
+            .unwrap_or(false);
+
+        Self::from_parts(
+            tokens,
+            scores,
+            token_types,
+            bos_token_id,
+            eos_token_id,
+            unk_token_id,
+            add_bos_token,
+            add_space_prefix,
+        )
+    }
+
+    /// Construct directly from raw vocabulary vectors (used by `from_gguf` and unit tests).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        tokens: Vec<String>,
+        scores: Vec<f32>,
+        token_types: Vec<u32>,
+        bos_token_id: u32,
+        eos_token_id: u32,
+        unk_token_id: u32,
+        add_bos_token: bool,
+        add_space_prefix: bool,
+    ) -> Result<Self, String> {
+        let vocab_size = tokens.len();
+        let mut piece_bytes = vec![None; vocab_size];
+        let mut byte_tokens = [None; 256];
+        let mut trie = vec![TrieNode::new()];
+        let mut special_map: HashMap<String, u32> = HashMap::new();
+
+        for id in 0..vocab_size {
+            let tok = &tokens[id];
+            let ty = token_types[id];
+            let id_u32 = id as u32;
+
+            match ty {
+                TOKEN_TYPE_BYTE => {
+                    if let Some(b) = parse_byte_token(tok) {
+                        byte_tokens[b as usize].get_or_insert(id_u32);
+                        piece_bytes[id] = Some(vec![b]);
+                    }
+                }
+                TOKEN_TYPE_NORMAL | TOKEN_TYPE_USER_DEFINED => {
+                    if !tok.is_empty() {
+                        let decoded = tok.replace(SPIECE_UNDERLINE, " ");
+                        piece_bytes[id] = Some(decoded.into_bytes());
+                        Self::trie_insert(&mut trie, tok, id_u32);
+                    }
+                }
+                TOKEN_TYPE_CONTROL => {
+                    if !tok.is_empty() && !tok.starts_with("<unused") {
+                        special_map.entry(tok.clone()).or_insert(id_u32);
+                    }
+                }
+                _ => {
+                    // TOKEN_TYPE_UNKNOWN | TOKEN_TYPE_UNUSED -> excluded from piece_bytes and trie
+                }
+            }
+        }
+
+        // Detect Gemma 4 (`<|turn>`/`<turn|>`) vs Gemma 2/3 (`<start_of_turn>`/`<end_of_turn>`)
+        let (start_of_turn_token, end_of_turn_token, end_of_turn_id) =
+            if let (Some(&s), Some(&e)) = (special_map.get("<|turn>"), special_map.get("<turn|>"))
+            {
+                let _ = s;
+                ("<|turn>".to_string(), "<turn|>".to_string(), Some(e))
+            } else if let Some(&e) = special_map.get("<end_of_turn>") {
+                (
+                    "<start_of_turn>".to_string(),
+                    "<end_of_turn>".to_string(),
+                    Some(e),
+                )
+            } else {
+                let e = tokens
+                    .iter()
+                    .position(|t| t == "<end_of_turn>")
+                    .map(|i| i as u32);
+                (
+                    "<start_of_turn>".to_string(),
+                    "<end_of_turn>".to_string(),
+                    e,
+                )
+            };
+
+        let mut special_literals: Vec<(String, u32)> = special_map.into_iter().collect();
+        special_literals.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
+
+        Ok(Self {
+            tokens,
+            scores,
+            token_types,
+            piece_bytes,
+            bos_token_id,
+            eos_token_id,
+            unk_token_id,
+            start_of_turn_token,
+            end_of_turn_token,
+            end_of_turn_id,
+            add_bos_token,
+            add_space_prefix,
+            trie,
+            byte_tokens,
+            special_literals,
+        })
+    }
+
+    fn trie_insert(trie: &mut Vec<TrieNode>, word: &str, id: u32) {
+        let mut cur = 0usize;
+        for ch in word.chars() {
+            if let Some(&(_, next)) = trie[cur].children.iter().find(|&&(c, _)| c == ch) {
+                cur = next as usize;
+            } else {
+                let next_idx = trie.len() as u32;
+                trie.push(TrieNode::new());
+                trie[cur].children.push((ch, next_idx));
+                cur = next_idx as usize;
+            }
+        }
+        // Keep the highest-scoring token if duplicate strings exist in vocab
+        match trie[cur].token_id {
+            None => trie[cur].token_id = Some(id),
+            Some(prev) if id < prev => {}
+            Some(_) => {}
+        }
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        self.tokens.len()
+    }
+
+    pub fn bos_token_id(&self) -> u32 {
+        self.bos_token_id
+    }
+
+    pub fn eos_token_id(&self) -> u32 {
+        self.eos_token_id
+    }
+
+    pub fn end_of_turn_id(&self) -> Option<u32> {
+        self.end_of_turn_id
+    }
+
+    pub fn add_bos_token(&self) -> bool {
+        self.add_bos_token
+    }
+
+    pub fn start_of_turn_token(&self) -> &str {
+        &self.start_of_turn_token
+    }
+
+    pub fn end_of_turn_token(&self) -> &str {
+        &self.end_of_turn_token
+    }
+
+    /// All token IDs that terminate generation cleanly.
+    pub fn stop_token_ids(&self) -> Vec<u32> {
+        let mut ids = vec![self.eos_token_id];
+        if let Some(eot) = self.end_of_turn_id {
+            if !ids.contains(&eot) {
+                ids.push(eot);
+            }
+        }
+        ids
+    }
+
+    pub fn token_str(&self, id: u32) -> Option<&str> {
+        self.tokens.get(id as usize).map(|s| s.as_str())
+    }
+
+    pub fn token_type(&self, id: u32) -> Option<u32> {
+        self.token_types.get(id as usize).copied()
+    }
+
+    /// Raw UTF-8/byte piece emitted by `id` for normal/user-defined/byte tokens.
+    /// Returns `None` for control, unknown, pad, and unused tokens.
+    pub fn piece_bytes(&self, id: usize) -> Option<&[u8]> {
+        self.piece_bytes.get(id).and_then(|o| o.as_deref())
+    }
+
+    /// Format a Gemma chat prompt (`user` turn + open `model` turn).
+    pub fn format_chat_turn(&self, user_content: &str) -> String {
+        format!(
+            "{s}user\n{user_content}{e}\n{s}model\n",
+            s = self.start_of_turn_token,
+            e = self.end_of_turn_token,
+        )
+    }
+
+    /// Format only the `user` turn opening prefix (for splitting system prefix vs dynamic turn).
+    pub fn format_user_prefix(&self, system_prompt: &str) -> String {
+        format!(
+            "{s}user\n{system_prompt}\n",
+            s = self.start_of_turn_token
+        )
+    }
+
+    /// Format the dynamic user message + turn close + `model` start.
+    pub fn format_user_suffix(&self, dynamic_prompt: &str) -> String {
+        format!(
+            "{dynamic_prompt}{e}\n{s}model\n",
+            s = self.start_of_turn_token,
+            e = self.end_of_turn_token,
+        )
+    }
+
+    /// Encode text into token IDs, matching special/control tokens first and running
+    /// score-maximizing SentencePiece Viterbi DP over normal segments.
+    pub fn encode(&self, text: &str, add_bos: bool) -> Vec<u32> {
+        let mut out = Vec::new();
+        if add_bos {
+            out.push(self.bos_token_id);
+        }
+        if text.is_empty() {
+            return out;
+        }
+
+        let mut pos = 0usize;
+        let mut is_first_normal = true;
+        while pos < text.len() {
+            let rest = &text[pos..];
+            // Find earliest matching special token literal
+            let mut next_special: Option<(usize, usize, u32)> = None;
+            for (lit, id) in &self.special_literals {
+                if let Some(rel) = rest.find(lit.as_str()) {
+                    let cand = (rel, lit.len(), *id);
+                    let replace = match next_special {
+                        None => true,
+                        Some((best_rel, best_len, _)) => {
+                            rel < best_rel || (rel == best_rel && lit.len() > best_len)
+                        }
+                    };
+                    if replace {
+                        next_special = Some(cand);
+                        if rel == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            match next_special {
+                Some((0, len, id)) => {
+                    out.push(id);
+                    pos += len;
+                    is_first_normal = false;
+                }
+                Some((rel, len, id)) => {
+                    self.encode_normal_segment(&rest[..rel], is_first_normal, &mut out);
+                    out.push(id);
+                    pos += rel + len;
+                    is_first_normal = false;
+                }
+                None => {
+                    self.encode_normal_segment(rest, is_first_normal, &mut out);
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    fn encode_normal_segment(&self, seg: &str, is_first: bool, out: &mut Vec<u32>) {
+        if seg.is_empty() {
+            return;
+        }
+        let mut normalized = String::with_capacity(seg.len() + 4);
+        if self.add_space_prefix && is_first && !seg.starts_with(' ') && !seg.starts_with('\n') {
+            normalized.push(SPIECE_UNDERLINE);
+        }
+        for ch in seg.chars() {
+            if ch == ' ' {
+                normalized.push(SPIECE_UNDERLINE);
+            } else {
+                normalized.push(ch);
+            }
+        }
+
+        let n = normalized.len();
+        let mut dp_score = vec![f64::NEG_INFINITY; n + 1];
+        // (prev_byte_idx, emitted_tokens: 1..=4 for char fallback)
+        let mut dp_prev: Vec<(usize, u32)> = vec![(0, self.unk_token_id); n + 1];
+        let mut dp_fallback: Vec<Option<[u32; 4]>> = vec![None; n + 1];
+        let mut dp_fallback_len: Vec<u8> = vec![0; n + 1];
+        dp_score[0] = 0.0;
+
+        for (i, ch) in normalized.char_indices() {
+            if !dp_score[i].is_finite() {
+                continue;
+            }
+            let base_score = dp_score[i];
+            let mut cur_node = 0usize;
+            let mut matched_single_char = false;
+
+            for (rel_end, c) in normalized[i..].char_indices() {
+                if let Some(&(_, next)) = self.trie[cur_node]
+                    .children
+                    .iter()
+                    .find(|&&(tc, _)| tc == c)
+                {
+                    cur_node = next as usize;
+                    let end_byte = i + rel_end + c.len_utf8();
+                    if let Some(tok_id) = self.trie[cur_node].token_id {
+                        if rel_end == 0 {
+                            matched_single_char = true;
+                        }
+                        let len_tiebreak = ((end_byte - i) as f64) * 1e-4;
+                        let cand = base_score + (self.scores[tok_id as usize] as f64) + len_tiebreak;
+                        if cand > dp_score[end_byte] {
+                            dp_score[end_byte] = cand;
+                            dp_prev[end_byte] = (i, tok_id);
+                            dp_fallback[end_byte] = None;
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+
+            // Byte fallback if the single character isn't directly in vocab
+            let next_i = i + ch.len_utf8();
+            if !matched_single_char || !dp_score[next_i].is_finite() {
+                let mut buf = [0u8; 4];
+                let bytes = ch.encode_utf8(&mut buf).as_bytes();
+                let mut f_ids = [self.unk_token_id; 4];
+                let mut f_score = base_score;
+                for (k, &b) in bytes.iter().enumerate() {
+                    let bid = self.byte_tokens[b as usize].unwrap_or(self.unk_token_id);
+                    f_ids[k] = bid;
+                    f_score += -1e6;
+                }
+                if f_score > dp_score[next_i] {
+                    dp_score[next_i] = f_score;
+                    dp_prev[next_i] = (i, f_ids[0]);
+                    dp_fallback[next_i] = Some(f_ids);
+                    dp_fallback_len[next_i] = bytes.len() as u8;
+                }
+            }
+        }
+
+        // Backtrack from n to 0
+        let mut reversed_tokens = Vec::new();
+        let mut cursor = n;
+        while cursor > 0 {
+            let (prev, tok_id) = dp_prev[cursor];
+            if let Some(f_ids) = dp_fallback[cursor] {
+                let flen = dp_fallback_len[cursor] as usize;
+                for &id in f_ids[..flen].iter().rev() {
+                    reversed_tokens.push(id);
+                }
+            } else {
+                reversed_tokens.push(tok_id);
+            }
+            if prev >= cursor {
+                break;
+            }
+            cursor = prev;
+        }
+        reversed_tokens.reverse();
+        out.extend(reversed_tokens);
+    }
+
+    /// Decode token IDs back to UTF-8 text.
+    pub fn decode(&self, ids: &[u32], skip_special: bool) -> String {
+        let mut bytes = Vec::with_capacity(ids.len() * 4);
+        for &id in ids {
+            let idx = id as usize;
+            if let Some(Some(piece)) = self.piece_bytes.get(idx) {
+                bytes.extend_from_slice(piece);
+            } else if !skip_special {
+                if let Some(tok) = self.tokens.get(idx) {
+                    bytes.extend_from_slice(tok.as_bytes());
+                }
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+fn infer_token_type(tok: &str) -> u32 {
+    if parse_byte_token(tok).is_some() {
+        TOKEN_TYPE_BYTE
+    } else if matches!(
+        tok,
+        "<pad>" | "<eos>" | "<bos>" | "<unk>" | "<mask>" | "<start_of_turn>" | "<end_of_turn>" | "<|turn>" | "<turn|>"
+    ) {
+        TOKEN_TYPE_CONTROL
+    } else {
+        TOKEN_TYPE_NORMAL
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_tokenizer() -> GemmaTokenizer {
+        let mut tokens = vec![
+            "<pad>".to_string(),           // 0
+            "<eos>".to_string(),           // 1
+            "<bos>".to_string(),           // 2
+            "<unk>".to_string(),           // 3
+            "<start_of_turn>".to_string(), // 4
+            "<end_of_turn>".to_string(),   // 5
+            "\n".to_string(),              // 6
+            "▁memory".to_string(),         // 7
+            "▁is".to_string(),             // 8
+            "what".to_string(),            // 9
+            "▁what".to_string(),           // 10
+            "{".to_string(),               // 11
+            "}".to_string(),               // 12
+            "\"".to_string(),              // 13
+            "tool".to_string(),            // 14
+            ":".to_string(),               // 15
+            "get_memory_stats".to_string(),// 16
+        ];
+        let mut types = vec![
+            TOKEN_TYPE_CONTROL,
+            TOKEN_TYPE_CONTROL,
+            TOKEN_TYPE_CONTROL,
+            TOKEN_TYPE_CONTROL,
+            TOKEN_TYPE_CONTROL,
+            TOKEN_TYPE_CONTROL,
+            TOKEN_TYPE_USER_DEFINED,
+            TOKEN_TYPE_NORMAL,
+            TOKEN_TYPE_NORMAL,
+            TOKEN_TYPE_NORMAL,
+            TOKEN_TYPE_NORMAL,
+            TOKEN_TYPE_NORMAL,
+            TOKEN_TYPE_NORMAL,
+            TOKEN_TYPE_NORMAL,
+            TOKEN_TYPE_NORMAL,
+            TOKEN_TYPE_NORMAL,
+            TOKEN_TYPE_NORMAL,
+        ];
+        let mut scores = vec![-1000.0; tokens.len()];
+        scores[7] = -10.0;
+        scores[8] = -10.0;
+        scores[9] = -10.0;
+        scores[10] = -10.0;
+        scores[16] = -5.0;
+
+        for b in 0u8..=255 {
+            tokens.push(format!("<0x{b:02X}>"));
+            types.push(TOKEN_TYPE_BYTE);
+            scores.push(-2000.0);
+        }
+
+        GemmaTokenizer::from_parts(tokens, scores, types, 2, 1, 3, true, false).unwrap()
+    }
+
+    #[test]
+    fn roundtrip_encode_decode_with_special_and_byte_fallback() {
+        let tok = test_tokenizer();
+        let prompt = tok.format_chat_turn("what is memory?");
+        let ids = tok.encode(&prompt, true);
+        assert_eq!(ids[0], 2); // <bos>
+        assert_eq!(ids[1], 4); // <start_of_turn>
+        let decoded_plain = tok.decode(&ids, true);
+        assert_eq!(decoded_plain, "user\nwhat is memory?\nmodel\n");
+        let decoded_full = tok.decode(&ids, false);
+        assert!(decoded_full.contains("<start_of_turn>user\nwhat is memory?<end_of_turn>"));
+    }
+
+    #[test]
+    fn piece_bytes_distinguishes_normal_byte_and_control() {
+        let tok = test_tokenizer();
+        assert_eq!(tok.piece_bytes(0), None); // <pad>
+        assert_eq!(tok.piece_bytes(1), None); // <eos>
+        assert_eq!(tok.piece_bytes(4), None); // <start_of_turn>
+        assert_eq!(tok.piece_bytes(7), Some(b" memory".as_slice()));
+        assert_eq!(tok.piece_bytes(16), Some(b"get_memory_stats".as_slice()));
+        // Byte token for '{' (0x7B)
+        let brace_byte_id = 17 + 0x7B;
+        assert_eq!(tok.piece_bytes(brace_byte_id), Some(b"{".as_slice()));
+    }
+}

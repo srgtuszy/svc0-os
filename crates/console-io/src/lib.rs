@@ -1,16 +1,17 @@
-//! Raw UART REPL, Tier-0 `!` fast-path parser, and embedded pure-Rust `russh` server.
+//! Raw UART REPL, Tier-0 `!` fast-path parser, and embedded pure-Rust `sunset` SSH2 server.
 //! Owned by `worker-console` during Phase 1 sprints.
 
-use abi_contract::SysAdminTool;
+pub mod repl;
+pub mod ssh;
+pub mod tier0;
+pub mod uart;
 
-/// Minimal Phase-0 Tier-0 parser hook; expanded by `worker-console` in Phase 1.
-pub fn parse_tier0_shortcut(line: &str) -> Option<SysAdminTool> {
-    match line.trim() {
-        "!ps" => Some(SysAdminTool::ListProcesses { limit: Some(15) }),
-        "!mem" => Some(SysAdminTool::GetMemoryStats),
-        "!df" => Some(SysAdminTool::GetDiskUsage { path: None }),
-        "!net" => Some(SysAdminTool::ListNetInterfaces),
-        "!psi" => Some(SysAdminTool::GetPsiPressure),
-        _ => None,
-    }
-}
+pub use repl::{read_uptime_ms, ConsoleContext, ReplOutcome, ReplSession};
+pub use ssh::{
+    generate_host_key, handle_ssh_connection, serve_ssh, serve_ssh_on_listener, SshServerConfig,
+};
+pub use tier0::{help_text, parse_tier0_command, parse_tier0_shortcut, AutoModeAction, Tier0Command};
+pub use uart::{
+    detect_serial_device, ensure_console_stdio, format_boot_banner, run_uart_repl,
+    run_uart_session, BootBannerInfo,
+};

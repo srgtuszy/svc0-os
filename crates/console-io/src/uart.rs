@@ -1,0 +1,304 @@
+//! Raw UART console runner (`/dev/ttyS0`, `/dev/ttyAMA0`, `/dev/console`) with live
+//! `[reflex]` kernel event interleaving.
+
+use std::fmt::Write as _;
+use std::io::{self, BufRead, Write};
+use std::path::Path;
+use std::sync::Arc;
+
+use abi_contract::{KernelEvent, ModelRuntimeInfo};
+use rustix::fs::{open, Mode, OFlags};
+use rustix::io::fcntl_getfd;
+use rustix::stdio::{dup2_stderr, dup2_stdin, dup2_stdout, stderr, stdin, stdout};
+use rustix::termios::isatty;
+use tokio::sync::{broadcast, mpsc};
+
+use crate::repl::{read_uptime_ms, ConsoleContext, ReplSession};
+
+/// Metadata rendered in the `svc0-os` boot banner prior to `SVC0_READY`.
+#[derive(Debug, Clone)]
+pub struct BootBannerInfo {
+    pub mounted_vfs: Vec<String>,
+    pub seccomp_status: String,
+    pub model_info: ModelRuntimeInfo,
+    pub ssh_listen_addr: Option<String>,
+}
+
+/// Format the boot banner, always ending with the `SVC0_READY` readiness marker.
+pub fn format_boot_banner(info: &BootBannerInfo) -> String {
+    let pid = std::process::id();
+    let uptime_ms = read_uptime_ms();
+    let model_state = if info.model_info.loaded {
+        format!(
+            "loaded ({} {} {})",
+            info.model_info.arch, info.model_info.quantized_format, info.model_info.model_path
+        )
+    } else {
+        "unloaded (Tier-0 only)".to_string()
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "================================================================"
+    );
+    let _ = writeln!(
+        out,
+        " svc0-os v0.1.0 | Pure-Rust Bare-Kernel Syscall Agent OS"
+    );
+    let _ = writeln!(
+        out,
+        " arch={} | pid={} | boot_uptime={}ms",
+        std::env::consts::ARCH,
+        pid,
+        uptime_ms
+    );
+    let _ = writeln!(out, " vfs={:?}", info.mounted_vfs);
+    let _ = writeln!(
+        out,
+        " seccomp={} | model={}",
+        info.seccomp_status, model_state
+    );
+    if let Some(addr) = &info.ssh_listen_addr {
+        let _ = writeln!(out, " ssh=sunset-ed25519://{addr}");
+    }
+    let _ = writeln!(
+        out,
+        "================================================================"
+    );
+    let _ = writeln!(out, "SVC0_READY");
+    out
+}
+
+/// Detect the first present Linux serial/console device node.
+pub fn detect_serial_device() -> Option<&'static str> {
+    ["/dev/ttyS0", "/dev/ttyAMA0", "/dev/console"]
+        .into_iter()
+        .find(|path| Path::new(path).exists())
+}
+
+/// Ensure PID 1's stdio (FDs 0, 1, 2) are attached to a live console/UART if not
+/// already bound, trying `/dev/ttyS0`, `/dev/ttyAMA0`, and `/dev/console`.
+pub fn ensure_console_stdio() -> Option<&'static str> {
+    let stdin_ok = fcntl_getfd(stdin()).is_ok();
+    let stdout_ok = fcntl_getfd(stdout()).is_ok();
+    let stderr_ok = fcntl_getfd(stderr()).is_ok();
+    let is_pid1_non_tty = std::process::id() == 1 && !isatty(stdin());
+
+    if stdin_ok && stdout_ok && stderr_ok && !is_pid1_non_tty {
+        return None;
+    }
+
+    for candidate in ["/dev/ttyS0", "/dev/ttyAMA0", "/dev/console"] {
+        if let Ok(fd) = open(
+            candidate,
+            OFlags::RDWR | OFlags::NOCTTY,
+            Mode::empty(),
+        ) {
+            let _ = dup2_stdin(&fd);
+            let _ = dup2_stdout(&fd);
+            let _ = dup2_stderr(&fd);
+            return Some(candidate);
+        }
+    }
+
+    None
+}
+
+/// Drive an interactive console loop over an async line receiver and synchronous writer,
+/// interleaving live `[reflex]` / `[rollback]` broadcast events immediately as they arrive.
+pub async fn run_uart_session<W: Write>(
+    mut line_rx: mpsc::UnboundedReceiver<Option<String>>,
+    mut writer: W,
+    ctx: Arc<ConsoleContext>,
+    mut events: broadcast::Receiver<KernelEvent>,
+) -> io::Result<()> {
+    let mut repl = Some(ReplSession::new(ctx));
+
+    let initial_prompt = repl.as_ref().map(|r| r.prompt()).unwrap_or("svc0# ");
+    writer.write_all(initial_prompt.as_bytes())?;
+    writer.flush()?;
+
+    let mut events_open = true;
+
+    loop {
+        tokio::select! {
+            ev = events.recv(), if events_open => {
+                match ev {
+                    Ok(kernel_event) => {
+                        let prompt = repl.as_ref().map(|r| r.prompt()).unwrap_or("svc0# ");
+                        write!(writer, "\r\n{kernel_event}\n{prompt}")?;
+                        writer.flush()?;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        let prompt = repl.as_ref().map(|r| r.prompt()).unwrap_or("svc0# ");
+                        write!(writer, "\r\n[reflex] ({skipped} buffered events skipped)\n{prompt}")?;
+                        writer.flush()?;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        events_open = false;
+                    }
+                }
+            }
+            maybe_line = line_rx.recv() => {
+                match maybe_line {
+                    None | Some(None) => break,
+                    Some(Some(line)) => {
+                        let mut session = repl.take().expect("repl session present");
+                        let is_fast_path = line.trim().starts_with('!')
+                            || session.has_pending_confirmation()
+                            || line.trim().is_empty();
+
+                        let (returned_session, outcome) = if is_fast_path {
+                            let outcome = session.handle_line(&line);
+                            (session, outcome)
+                        } else {
+                            tokio::task::spawn_blocking(move || {
+                                let outcome = session.handle_line(&line);
+                                (session, outcome)
+                            })
+                            .await
+                            .map_err(|e| io::Error::other(format!("repl task join error: {e}")))?
+                        };
+
+                        repl = Some(returned_session);
+                        if !outcome.output.is_empty() {
+                            writer.write_all(outcome.output.as_bytes())?;
+                        }
+                        if outcome.should_exit {
+                            writer.flush()?;
+                            break;
+                        }
+                        let prompt = repl.as_ref().map(|r| r.prompt()).unwrap_or("svc0# ");
+                        writer.write_all(prompt.as_bytes())?;
+                        writer.flush()?;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Run the primary UART/console REPL on process stdin/stdout, printing the boot banner
+/// (`SVC0_READY`) and streaming live kernel reflex alerts.
+pub async fn run_uart_repl(
+    ctx: Arc<ConsoleContext>,
+    events: broadcast::Receiver<KernelEvent>,
+    boot: BootBannerInfo,
+) -> io::Result<()> {
+    let _ = ensure_console_stdio();
+
+    let banner = format_boot_banner(&boot);
+    {
+        let mut out = io::stdout().lock();
+        out.write_all(banner.as_bytes())?;
+        out.flush()?;
+    }
+
+    // Use a dedicated blocking reader thread so stdin FD 0 is never put into O_NONBLOCK
+    // (which would also set O_NONBLOCK on shared stdout/stderr FDs on /dev/console).
+    let (tx, rx) = mpsc::unbounded_channel();
+    let _ = std::thread::Builder::new()
+        .name("uart-stdin".to_string())
+        .spawn(move || {
+            let stdin_handle = io::stdin();
+            let mut locked = stdin_handle.lock();
+            loop {
+                let mut line = String::new();
+                match locked.read_line(&mut line) {
+                    Ok(0) | Err(_) => {
+                        let _ = tx.send(None);
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(Some(line)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+    run_uart_session(rx, io::stdout(), ctx, events).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repl::test_support::make_test_context;
+    use abi_contract::PsiResource;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn boot_banner_contains_svc0_ready_and_metadata() {
+        let banner = format_boot_banner(&BootBannerInfo {
+            mounted_vfs: vec!["/proc".into(), "/sys".into()],
+            seccomp_status: "LOCKED (execve/execveat -> EPERM)".into(),
+            model_info: ModelRuntimeInfo {
+                loaded: true,
+                arch: "gemma3".into(),
+                model_path: "/models/model.gguf".into(),
+                quantized_format: "Q8_0".into(),
+                pinned_idle_cpus: vec![0, 1],
+                system_kv_tokens: 120,
+            },
+            ssh_listen_addr: Some("0.0.0.0:22".into()),
+        });
+        assert!(banner.contains("SVC0_READY"));
+        assert!(banner.contains("gemma3"));
+        assert!(banner.contains("sunset-ed25519://0.0.0.0:22"));
+    }
+
+    #[tokio::test]
+    async fn uart_session_interleaves_reflex_alerts_and_commands() {
+        let (ctx, _exec, _reflex, _sys) =
+            make_test_context(abi_contract::SysAdminTool::GetMemoryStats);
+        let (event_tx, event_rx) = broadcast::channel(16);
+        let (line_tx, line_rx) = mpsc::unbounded_channel();
+        let buf = SharedBuf(Arc::new(Mutex::new(Vec::new())));
+        let buf_read = buf.clone();
+
+        let task = tokio::spawn(async move {
+            run_uart_session(line_rx, buf, ctx, event_rx)
+                .await
+                .unwrap();
+        });
+
+        // Give the task a tick to print prompt, then push a live KernelEvent alert
+        tokio::task::yield_now().await;
+        event_tx
+            .send(KernelEvent::PsiSpike {
+                resource: PsiResource::Memory,
+                some_avg10: 42.0,
+                full_avg10: 15.0,
+            })
+            .unwrap();
+        tokio::task::yield_now().await;
+
+        line_tx.send(Some("!ping\n".into())).unwrap();
+        line_tx.send(Some("!poweroff\n".into())).unwrap();
+        task.await.unwrap();
+
+        let output = String::from_utf8(buf_read.0.lock().unwrap().clone()).unwrap();
+        assert!(output.contains("svc0# "));
+        assert!(output.contains("[reflex] PSI Memory pressure spike"));
+        assert!(output.contains("PONG pid="));
+        assert!(output.contains("PowerOff"));
+    }
+}

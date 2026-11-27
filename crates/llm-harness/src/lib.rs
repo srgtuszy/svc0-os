@@ -1,13 +1,13 @@
 //! Pure-Rust constrained Gemma inference (`crates/llm-harness`).
 //!
 //! Supports:
-//! - `gemma3` (`FunctionGemma-270M-IT-Q8_0` via `candle_transformers::models::quantized_gemma3`;
-//!   note stock `quantized_gemma3::ModelWeights::from_gguf` materializes the 278 MB weights in
-//!   heap memory, fitting inside a 512 MB VM, while `mmap` backs the GGUF read)
+//! - `gemma3` (`FunctionGemma-270M-IT-Q8_0` with lazy `mmap` single-row `token_embd.weight`
+//!   lookup + tied `lm_head` over `mmap`, keeping anonymous RSS ~100 MiB inside a 512 MB VM)
 //! - `gemma4` (`Gemma 4 E2B` via custom [`quantized_gemma4`] with lazy `mmap` single-row
-//!   `Q4_0`/`Q8_0` dequantization so the 1.32 GB PLE table stays 100% page-cache backed)
+//!   `Q4_0`/`Q8_0` dequantization for both `per_layer_token_embd.weight` and `token_embd.weight`)
 //! - Pure-Rust GGUF SentencePiece tokenizer ([`tokenizer`])
 //! - Deterministic `SysAdminTool` JSON-Schema -> DFA logit masker ([`grammar`])
+//! - Pre-load `MemAvailable` guard against `/proc/meminfo` to prevent OOM panics in PID 1
 //! - System-prompt KV prefix caching and 2-core `SCHED_IDLE` worker thread pinning (including
 //!   `candle-bp-*` / `rayon` thread pools initialized inside the pinned worker)
 
@@ -205,6 +205,8 @@ fn load_worker_state(
         .cloned()
         .unwrap_or_else(|| "gemma3".to_string());
 
+    check_mem_available_before_load(&ct)?;
+
     let quant_format = detect_quant_format(&ct);
     let tokenizer = GemmaTokenizer::from_gguf(&ct)?;
     let masker = SysAdminToolMasker::new(&tokenizer)?;
@@ -229,7 +231,7 @@ fn load_worker_state(
             }
         }
         "gemma3" | "gemma2" | "gemma" => {
-            let b = Gemma3Backend::from_gguf(ct, &mut cursor, &tokenizer)?;
+            let b = Gemma3Backend::from_gguf(mmap.clone(), &ct, &mut cursor, &tokenizer)?;
             LoadedBackend::Gemma3(b)
         }
         other => {
@@ -450,6 +452,56 @@ fn detect_quant_format(ct: &gguf_file::Content) -> String {
     "gguf".to_string()
 }
 
+/// Estimate eager heap RAM required for model weights (excluding `mmap`-backed lazy
+/// `per_layer_token_embd.weight` and `token_embd.weight` when tied) plus 48 MiB runtime
+/// headroom, and refuse cleanly before allocation if `/proc/meminfo` `MemAvailable` is lower.
+fn estimate_eager_heap_bytes(ct: &gguf_file::Content) -> u64 {
+    let has_explicit_output = ct.tensor_infos.contains_key("output.weight");
+    let mut eager_bytes: u64 = 0;
+
+    for (name, info) in &ct.tensor_infos {
+        if name == "per_layer_token_embd.weight" {
+            continue;
+        }
+        if name == "token_embd.weight" && !has_explicit_output {
+            continue;
+        }
+        let elems = info.shape.elem_count() as u64;
+        let bsz = info.ggml_dtype.block_size() as u64;
+        let tsz = info.ggml_dtype.type_size() as u64;
+        if bsz > 0 {
+            eager_bytes = eager_bytes.saturating_add((elems / bsz).saturating_mul(tsz));
+        }
+    }
+    // ~192 MiB headroom for 262k tokenizer/DFA tries, KV caches, and Candle scratch buffers.
+    eager_bytes.saturating_add(192 * 1024 * 1024)
+}
+
+fn read_proc_mem_available_bytes() -> Option<u64> {
+    let content = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kib.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+fn check_mem_available_before_load(ct: &gguf_file::Content) -> Result<(), String> {
+    let estimated = estimate_eager_heap_bytes(ct);
+    if let Some(avail) = read_proc_mem_available_bytes() {
+        if estimated > avail {
+            return Err(format!(
+                "insufficient RAM: model requires ~{} MiB eager heap (excl. lazy mmap embeddings), only {} MiB MemAvailable",
+                estimated / (1024 * 1024),
+                avail / (1024 * 1024)
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Pin the current inference worker thread to at most 2 CPU cores and set `SCHED_IDLE`.
 /// Degrades cleanly if `sched_setaffinity` or `sched_setscheduler` is unpermitted.
 fn pin_current_thread_idle_2cores() -> Vec<usize> {
@@ -570,15 +622,38 @@ mod tests {
         let outcome = harness
             .infer_tool("what is eating memory right now?", &[])
             .expect("constrained inference");
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let parse_status_kib = |prefix: &str| -> u64 {
+            status
+                .lines()
+                .find(|l| l.starts_with(prefix))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        let vm_rss_kib = parse_status_kib("VmRSS:");
+        let rss_anon_kib = parse_status_kib("RssAnon:");
+        let rss_file_kib = parse_status_kib("RssFile:");
         eprintln!(
-            "FunctionGemma-270M outcome: json={} tool={:?} tokens={} elapsed={}ms tok/s={:.2} cpus={:?}",
+            "FunctionGemma-270M outcome: json={} tool={:?} tokens={} elapsed={}ms tok/s={:.2} cpus={:?} VmRSS={}MiB RssAnon={}MiB RssFile={}MiB",
             outcome.raw_json,
             outcome.tool,
             outcome.generated_tokens,
             outcome.elapsed_ms,
             outcome.tokens_per_sec,
-            info.pinned_idle_cpus
+            info.pinned_idle_cpus,
+            vm_rss_kib / 1024,
+            rss_anon_kib / 1024,
+            rss_file_kib / 1024
         );
+        // Verify non-reclaimable anonymous RSS stays well under 350 MiB (fits 512 MB VM cleanly).
+        if rss_anon_kib > 0 {
+            assert!(
+                rss_anon_kib < 350 * 1024,
+                "RssAnon={} MiB exceeded 350 MiB budget",
+                rss_anon_kib / 1024
+            );
+        }
         let reparsed: SysAdminTool = serde_json::from_str(&outcome.raw_json).unwrap();
         assert_eq!(reparsed, outcome.tool);
         assert!(outcome.tool.validate().is_ok());

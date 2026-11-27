@@ -1,12 +1,18 @@
-//! Gemma 3 (`FunctionGemma-270M-IT-Q8_0`) inference backend with zero-copy
-//! system-prompt KV prefix caching.
+//! Gemma 3 (`FunctionGemma-270M-IT-Q8_0`) inference backend with lazy `mmap`
+//! embeddings + tied `lm_head` and zero-copy system-prompt KV prefix caching.
+//!
+//! Avoids `candle_transformers::models::quantized_gemma3::ModelWeights`'s eager
+//! 640 MiB F32 `token_embd.weight` dequantization so the 278 MB model fits comfortably
+//! inside a 512 MB RAM VM (~100 MiB anonymous heap RSS).
 
-use candle_core::quantized::gguf_file;
-use candle_core::{DType, Device, Tensor};
-use candle_transformers::models::quantized_gemma3::ModelWeights;
+use candle_core::quantized::{gguf_file, QMatMul};
+use candle_core::{DType, Device, IndexOp, Module, Result, Tensor};
+use memmap2::Mmap;
 use std::io::Cursor;
+use std::sync::Arc;
 
 use crate::grammar::SysAdminToolMasker;
+use crate::quantized_gemma4::LazyMmapTable;
 use crate::tokenizer::GemmaTokenizer;
 
 /// Static system prompt evaluated once at load time and cached in the KV prefix.
@@ -26,22 +32,375 @@ Map the Linux admin request to ONE JSON SysAdminTool:\n\
 - reboot/poweroff: {\"tool\":\"system_reboot\",\"mode\":\"power_off\"}\n\
 Reply with ONLY raw JSON.";
 
-/// Gemma 3 backend wrapping `candle_transformers::models::quantized_gemma3::ModelWeights`
-/// with a pre-evaluated system-prompt KV cache snapshot.
+const MAX_CACHED_POS: usize = 4096;
+const DEFAULT_SLIDING_WINDOW_TYPE: usize = 6;
+const DEFAULT_ROPE_FREQUENCY: f32 = 1_000_000.0;
+const DEFAULT_ROPE_FREQUENCY_SLIDING: f32 = 10_000.0;
+
+#[derive(Debug, Clone)]
+struct RmsNorm {
+    weight: Tensor,
+    eps: f32,
+}
+
+impl RmsNorm {
+    fn from_qtensor(t: candle_core::quantized::QTensor, eps: f64) -> Result<Self> {
+        let weight = t.dequantize(&Device::Cpu)?.to_dtype(DType::F32)?;
+        Ok(Self {
+            weight,
+            eps: eps as f32,
+        })
+    }
+}
+
+impl Module for RmsNorm {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        candle_nn::ops::rms_norm(x, &self.weight, self.eps)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RotaryEmbedding {
+    sin: Tensor,
+    cos: Tensor,
+}
+
+impl RotaryEmbedding {
+    fn new(head_dim: usize, rope_frequency: f32, device: &Device) -> Result<Self> {
+        let theta: Vec<f32> = (0..head_dim)
+            .step_by(2)
+            .map(|i| 1.0f32 / rope_frequency.powf(i as f32 / head_dim as f32))
+            .collect();
+        let theta = Tensor::new(theta.as_slice(), device)?;
+        let idx_theta = Tensor::arange(0, MAX_CACHED_POS as u32, device)?
+            .to_dtype(DType::F32)?
+            .reshape((MAX_CACHED_POS, 1))?
+            .matmul(&theta.reshape((1, theta.elem_count()))?)?;
+        Ok(Self {
+            sin: idx_theta.sin()?,
+            cos: idx_theta.cos()?,
+        })
+    }
+
+    fn apply_rotary_emb_qkv(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        index_pos: usize,
+    ) -> Result<(Tensor, Tensor)> {
+        let (_b, _h, seq_len, _d) = q.dims4()?;
+        let cos = self.cos.narrow(0, index_pos, seq_len)?;
+        let sin = self.sin.narrow(0, index_pos, seq_len)?;
+        let q_embed = candle_nn::rotary_emb::rope(&q.contiguous()?, &cos, &sin)?;
+        let k_embed = candle_nn::rotary_emb::rope(&k.contiguous()?, &cos, &sin)?;
+        Ok((q_embed, k_embed))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Mlp {
+    gate: QMatMul,
+    up: QMatMul,
+    down: QMatMul,
+}
+
+impl Module for Mlp {
+    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        let gate = candle_nn::ops::silu(&xs.apply(&self.gate)?)?;
+        let up = xs.apply(&self.up)?;
+        (gate * up)?.apply(&self.down)
+    }
+}
+
+fn repeat_kv(x: Tensor, n_rep: usize) -> Result<Tensor> {
+    if n_rep == 1 {
+        return Ok(x);
+    }
+    let (b_sz, n_kv_head, seq_len, head_dim) = x.dims4()?;
+    x.unsqueeze(2)?
+        .expand((b_sz, n_kv_head, n_rep, seq_len, head_dim))?
+        .reshape((b_sz, n_kv_head * n_rep, seq_len, head_dim))
+}
+
+#[derive(Debug, Clone)]
+struct LayerWeights {
+    attention_wq: QMatMul,
+    attention_wk: QMatMul,
+    attention_wv: QMatMul,
+    attention_wo: QMatMul,
+    attention_q_norm: RmsNorm,
+    attention_k_norm: RmsNorm,
+    attention_norm: RmsNorm,
+    post_attention_norm: RmsNorm,
+    ffn_norm: RmsNorm,
+    post_ffn_norm: RmsNorm,
+    mlp: Mlp,
+    n_head: usize,
+    n_kv_head: usize,
+    head_dim: usize,
+    q_dim: usize,
+    sliding_window_size: Option<usize>,
+    rotary_embedding: Arc<RotaryEmbedding>,
+    kv_cache: Option<(Tensor, Tensor)>,
+}
+
+impl LayerWeights {
+    fn prepare_mask(
+        &self,
+        b_sz: usize,
+        seq_len: usize,
+        total_kv_len: usize,
+        index_pos: usize,
+        device: &Device,
+    ) -> Result<Option<Tensor>> {
+        let needs_causal = seq_len > 1;
+        let needs_window = self
+            .sliding_window_size
+            .is_some_and(|w| total_kv_len > w);
+        if !needs_causal && !needs_window {
+            return Ok(None);
+        }
+        let mut data = vec![0.0f32; seq_len * total_kv_len];
+        for i in 0..seq_len {
+            let q_abs = index_pos + i;
+            for j in 0..total_kv_len {
+                let masked = j > q_abs
+                    || self
+                        .sliding_window_size
+                        .is_some_and(|w| q_abs.saturating_sub(j) >= w);
+                if masked {
+                    data[i * total_kv_len + j] = f32::NEG_INFINITY;
+                }
+            }
+        }
+        let mask = Tensor::from_vec(data, (1, 1, seq_len, total_kv_len), device)?
+            .expand((b_sz, 1, seq_len, total_kv_len))?;
+        Ok(Some(mask))
+    }
+
+    fn forward_attn(&mut self, x: &Tensor, index_pos: usize) -> Result<Tensor> {
+        let (b_sz, seq_len, _) = x.dims3()?;
+
+        let q = x
+            .apply(&self.attention_wq)?
+            .reshape((b_sz, seq_len, self.n_head, self.head_dim))?
+            .transpose(1, 2)?;
+        let k = x
+            .apply(&self.attention_wk)?
+            .reshape((b_sz, seq_len, self.n_kv_head, self.head_dim))?
+            .transpose(1, 2)?;
+        let v = x
+            .apply(&self.attention_wv)?
+            .reshape((b_sz, seq_len, self.n_kv_head, self.head_dim))?
+            .transpose(1, 2)?;
+
+        let q = self.attention_q_norm.forward(&q.contiguous()?)?;
+        let k = self.attention_k_norm.forward(&k.contiguous()?)?;
+        let (q, k) = self
+            .rotary_embedding
+            .apply_rotary_emb_qkv(&q, &k, index_pos)?;
+
+        let (k, v) = match &self.kv_cache {
+            Some((k_cache, v_cache)) if index_pos > 0 => (
+                Tensor::cat(&[k_cache, &k], 2)?,
+                Tensor::cat(&[v_cache, &v], 2)?,
+            ),
+            _ => (k, v),
+        };
+        self.kv_cache = Some((k.clone(), v.clone()));
+
+        let total_kv_len = k.dim(2)?;
+        let n_rep = self.n_head / self.n_kv_head;
+        let k = repeat_kv(k, n_rep)?.contiguous()?;
+        let v = repeat_kv(v, n_rep)?.contiguous()?;
+
+        let scale = 1.0 / (self.head_dim as f64).sqrt();
+        let mut attn_weights = (q.matmul(&k.transpose(2, 3)?)? * scale)?;
+        if let Some(mask) =
+            self.prepare_mask(b_sz, seq_len, total_kv_len, index_pos, x.device())?
+        {
+            attn_weights = attn_weights.broadcast_add(&mask)?;
+        }
+
+        let attn_weights = candle_nn::ops::softmax_last_dim(&attn_weights)?;
+        let attn_output = attn_weights
+            .matmul(&v)?
+            .transpose(1, 2)?
+            .reshape((b_sz, seq_len, self.q_dim))?;
+
+        attn_output.apply(&self.attention_wo)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum OutputHead {
+    LazyTied(LazyMmapTable),
+    Owned(QMatMul),
+}
+
+impl OutputHead {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::LazyTied(tbl) => tbl.matvec_f32(x),
+            Self::Owned(qm) => x.apply(qm),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LazyGemma3Model {
+    tok_embeddings: LazyMmapTable,
+    embedding_length: usize,
+    layers: Vec<LayerWeights>,
+    norm: RmsNorm,
+    output: OutputHead,
+}
+
+impl LazyGemma3Model {
+    fn from_gguf(
+        mmap: Arc<Mmap>,
+        ct: &gguf_file::Content,
+        reader: &mut Cursor<&[u8]>,
+        device: &Device,
+    ) -> Result<Self> {
+        let prefix = ["gemma3", "gemma2", "gemma", "gemma-embedding"]
+            .iter()
+            .find(|p| {
+                ct.metadata
+                    .contains_key(&format!("{p}.attention.head_count"))
+            })
+            .copied()
+            .unwrap_or("gemma3");
+
+        let md_get = |s: &str| {
+            let key = format!("{prefix}.{s}");
+            ct.metadata
+                .get(&key)
+                .ok_or_else(|| candle_core::Error::Msg(format!("cannot find {key} in metadata")))
+        };
+
+        let head_count = md_get("attention.head_count")?.to_u32()? as usize;
+        let head_count_kv = md_get("attention.head_count_kv")?.to_u32()? as usize;
+        let block_count = md_get("block_count")?.to_u32()? as usize;
+        let embedding_length = md_get("embedding_length")?.to_u32()? as usize;
+        let key_length = md_get("attention.key_length")?.to_u32()? as usize;
+        let rms_norm_eps = md_get("attention.layer_norm_rms_epsilon")?.to_f32()? as f64;
+        let sliding_window_size = md_get("attention.sliding_window")?.to_u32()? as usize;
+        let sliding_window_type = md_get("attention.sliding_window_type")
+            .and_then(|m| Ok(m.to_u32()? as usize))
+            .unwrap_or(DEFAULT_SLIDING_WINDOW_TYPE);
+        let rope_freq_base = md_get("rope.freq_base")
+            .and_then(|m| m.to_f32())
+            .unwrap_or(DEFAULT_ROPE_FREQUENCY);
+        let rope_freq_base_sliding = md_get("rope.local_freq_base")
+            .and_then(|m| m.to_f32())
+            .unwrap_or(DEFAULT_ROPE_FREQUENCY_SLIDING);
+
+        let q_dim = head_count * key_length;
+        let tok_embeddings = LazyMmapTable::from_gguf(mmap, ct, "token_embd.weight")?;
+        let norm = RmsNorm::from_qtensor(ct.tensor(reader, "output_norm.weight", device)?, rms_norm_eps)?;
+        let output = match ct.tensor(reader, "output.weight", device) {
+            Ok(t) => OutputHead::Owned(QMatMul::from_qtensor(t)?),
+            Err(_) => OutputHead::LazyTied(tok_embeddings.clone()),
+        };
+
+        let rope_global = Arc::new(RotaryEmbedding::new(key_length, rope_freq_base, device)?);
+        let rope_sliding = Arc::new(RotaryEmbedding::new(
+            key_length,
+            rope_freq_base_sliding,
+            device,
+        )?);
+
+        let mut layers = Vec::with_capacity(block_count);
+        for layer_idx in 0..block_count {
+            let p = format!("blk.{layer_idx}");
+            let is_sliding = (layer_idx + 1) % sliding_window_type > 0;
+            let sliding_window_size = is_sliding.then_some(sliding_window_size);
+            let rotary_embedding = if is_sliding {
+                rope_sliding.clone()
+            } else {
+                rope_global.clone()
+            };
+
+            layers.push(LayerWeights {
+                attention_wq: QMatMul::from_qtensor(ct.tensor(reader, &format!("{p}.attn_q.weight"), device)?)?,
+                attention_wk: QMatMul::from_qtensor(ct.tensor(reader, &format!("{p}.attn_k.weight"), device)?)?,
+                attention_wv: QMatMul::from_qtensor(ct.tensor(reader, &format!("{p}.attn_v.weight"), device)?)?,
+                attention_wo: QMatMul::from_qtensor(ct.tensor(reader, &format!("{p}.attn_output.weight"), device)?)?,
+                attention_q_norm: RmsNorm::from_qtensor(ct.tensor(reader, &format!("{p}.attn_q_norm.weight"), device)?, rms_norm_eps)?,
+                attention_k_norm: RmsNorm::from_qtensor(ct.tensor(reader, &format!("{p}.attn_k_norm.weight"), device)?, rms_norm_eps)?,
+                attention_norm: RmsNorm::from_qtensor(ct.tensor(reader, &format!("{p}.attn_norm.weight"), device)?, rms_norm_eps)?,
+                post_attention_norm: RmsNorm::from_qtensor(ct.tensor(reader, &format!("{p}.post_attention_norm.weight"), device)?, rms_norm_eps)?,
+                ffn_norm: RmsNorm::from_qtensor(ct.tensor(reader, &format!("{p}.ffn_norm.weight"), device)?, rms_norm_eps)?,
+                post_ffn_norm: RmsNorm::from_qtensor(ct.tensor(reader, &format!("{p}.post_ffw_norm.weight"), device)?, rms_norm_eps)?,
+                mlp: Mlp {
+                    gate: QMatMul::from_qtensor(ct.tensor(reader, &format!("{p}.ffn_gate.weight"), device)?)?,
+                    up: QMatMul::from_qtensor(ct.tensor(reader, &format!("{p}.ffn_up.weight"), device)?)?,
+                    down: QMatMul::from_qtensor(ct.tensor(reader, &format!("{p}.ffn_down.weight"), device)?)?,
+                },
+                n_head: head_count,
+                n_kv_head: head_count_kv,
+                head_dim: key_length,
+                q_dim,
+                sliding_window_size,
+                rotary_embedding,
+                kv_cache: None,
+            });
+        }
+
+        Ok(Self {
+            tok_embeddings,
+            embedding_length,
+            layers,
+            norm,
+            output,
+        })
+    }
+
+    fn forward(&mut self, x: &Tensor, index_pos: usize) -> Result<Tensor> {
+        let (b_sz, seq_len) = x.dims2()?;
+        let flat_ids = x.flatten_all()?.to_vec1::<u32>()?;
+        let mut layer_in = (self
+            .tok_embeddings
+            .lookup_rows(&flat_ids, x.device())?
+            .reshape((b_sz, seq_len, self.embedding_length))?
+            * (self.embedding_length as f64).sqrt())?;
+
+        for layer in &mut self.layers {
+            let residual = &layer_in;
+            let h = layer.attention_norm.forward(&layer_in)?;
+            let h = layer.forward_attn(&h, index_pos)?;
+            let h = layer.post_attention_norm.forward(&h)?;
+            let h = (h + residual)?;
+
+            let residual = &h;
+            let x_ff = layer.ffn_norm.forward(&h)?;
+            let x_ff = layer.mlp.forward(&x_ff)?;
+            let x_ff = layer.post_ffn_norm.forward(&x_ff)?;
+            layer_in = (x_ff + residual)?;
+        }
+
+        let last = layer_in.i((.., seq_len - 1, ..))?;
+        let normed = self.norm.forward(&last)?;
+        self.output.forward(&normed)
+    }
+}
+
+/// Gemma 3 backend with lazy `mmap` embeddings/lm_head and pre-evaluated system KV cache.
 pub struct Gemma3Backend {
-    base_model: ModelWeights,
+    base_model: LazyGemma3Model,
     system_kv_tokens: usize,
 }
 
 impl Gemma3Backend {
-    /// Load `quantized_gemma3::ModelWeights` from GGUF over `mmap` and evaluate the
-    /// static system prompt once to cache its KV prefix across turns.
+    /// Load lazy `Gemma3` weights over `mmap` and evaluate the static system prompt once.
     pub fn from_gguf(
-        ct: gguf_file::Content,
+        mmap: Arc<Mmap>,
+        ct: &gguf_file::Content,
         cursor: &mut Cursor<&[u8]>,
         tokenizer: &GemmaTokenizer,
-    ) -> Result<Self, String> {
-        let mut base_model = ModelWeights::from_gguf(ct, cursor, &Device::Cpu)
+    ) -> std::result::Result<Self, String> {
+        let mut base_model = LazyGemma3Model::from_gguf(mmap, ct, cursor, &Device::Cpu)
             .map_err(|e| format!("failed to load gemma3 weights: {e}"))?;
 
         let sys_text = tokenizer.format_user_prefix(STATIC_SYSTEM_PROMPT);
@@ -52,7 +411,6 @@ impl Gemma3Backend {
             .and_then(|t| t.unsqueeze(0))
             .map_err(|e| format!("failed to build system prefix tensor: {e}"))?;
 
-        // Populate base_model's internal KV cache once at boot.
         base_model
             .forward(&sys_tensor, 0)
             .map_err(|e| format!("gemma3 system prompt prefill failed: {e}"))?;
@@ -74,7 +432,7 @@ impl Gemma3Backend {
         masker: &mut SysAdminToolMasker,
         dynamic_user_turn: &str,
         max_gen_tokens: usize,
-    ) -> Result<(String, usize), String> {
+    ) -> std::result::Result<(String, usize), String> {
         // O(1) Arc refcount clone of weights + cached system KV tensors.
         let mut session = self.base_model.clone();
 
@@ -84,22 +442,15 @@ impl Gemma3Backend {
             return Err("encoded user turn suffix is empty".to_string());
         }
 
-        // Feed dynamic turn suffix one token at a time (seq_len=1 avoids Candle's
-        // quantized_gemma3::LayerWeights::mask index_pos>0 bug while reusing KV cache).
-        let mut pos = self.system_kv_tokens;
-        let mut last_logits = None;
-        for &tok in &suffix_tokens {
-            let input = Tensor::new(&[tok], &Device::Cpu)
-                .and_then(|t| t.unsqueeze(0))
-                .map_err(|e| format!("tensor error: {e}"))?;
-            let logits = session
-                .forward(&input, pos)
-                .map_err(|e| format!("gemma3 prefill step failed: {e}"))?;
-            pos += 1;
-            last_logits = Some(logits);
-        }
+        // Batch prefill dynamic suffix tokens directly on top of the cached system KV prefix.
+        let suffix_tensor = Tensor::new(suffix_tokens.as_slice(), &Device::Cpu)
+            .and_then(|t| t.unsqueeze(0))
+            .map_err(|e| format!("tensor error: {e}"))?;
+        let mut logits = session
+            .forward(&suffix_tensor, self.system_kv_tokens)
+            .map_err(|e| format!("gemma3 suffix prefill failed: {e}"))?;
 
-        let mut logits = last_logits.ok_or_else(|| "missing prefill logits".to_string())?;
+        let mut pos = self.system_kv_tokens + suffix_tokens.len();
         let mut dfa_state = masker.start_session();
         let mut generated = Vec::with_capacity(max_gen_tokens);
 

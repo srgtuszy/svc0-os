@@ -9,6 +9,7 @@
 //! - Per-Layer Embedding (`inp_gate`, `proj`, `post_norm`), `layer_output_scale`, and
 //!   `final_logit_softcapping = 30.0`.
 
+use candle_core::quantized::k_quants::{BlockQ4_0, BlockQ8_0, GgmlType};
 use candle_core::quantized::{gguf_file, GgmlDType, QMatMul, QTensor};
 use candle_core::{DType, Device, IndexOp, Module, Result, Tensor, D};
 use half::{bf16, f16};
@@ -103,6 +104,10 @@ impl LazyMmapTable {
         self.vocab_size
     }
 
+    pub fn dtype(&self) -> GgmlDType {
+        self.dtype
+    }
+
     /// Dequantize only the rows corresponding to `token_ids` into a `[len, row_elems]` F32 tensor.
     pub fn lookup_rows(&self, token_ids: &[u32], device: &Device) -> Result<Tensor> {
         let mut out = vec![0.0f32; token_ids.len() * self.row_elems];
@@ -120,6 +125,141 @@ impl LazyMmapTable {
             dequantize_row(self.dtype, raw, dst)?;
         }
         Tensor::from_vec(out, (token_ids.len(), self.row_elems), device)
+    }
+
+    /// Compute tied `lm_head` matrix-vector product (`[b, row_elems] @ W^T -> [b, vocab_size]`)
+    /// directly over the read-only `mmap` backing without copying `token_embd.weight` to heap.
+    pub fn matvec_f32(&self, x: &Tensor) -> Result<Tensor> {
+        let x_f32 = x.to_dtype(DType::F32)?.contiguous()?;
+        let dims = x_f32.dims();
+        let (batch, k) = match dims {
+            [b, k] => (*b, *k),
+            [b, s, k] => (*b * *s, *k),
+            _ => candle_core::bail!("unexpected lm_head input shape {:?}", dims),
+        };
+        if k != self.row_elems {
+            candle_core::bail!("lm_head input dim {k} != row_elems {}", self.row_elems);
+        }
+        let x_vec = x_f32.flatten_all()?.to_vec1::<f32>()?;
+        let mut out = vec![0.0f32; batch * self.vocab_size];
+
+        for b in 0..batch {
+            let rhs = &x_vec[b * k..(b + 1) * k];
+            let dst = &mut out[b * self.vocab_size..(b + 1) * self.vocab_size];
+            self.matvec_single_row(rhs, dst)?;
+        }
+
+        match dims {
+            [b, _] => Tensor::from_vec(out, (*b, self.vocab_size), x.device()),
+            [b, s, _] => Tensor::from_vec(out, (*b, *s, self.vocab_size), x.device()),
+            _ => unreachable!(),
+        }
+    }
+
+    fn matvec_single_row(&self, rhs: &[f32], dst: &mut [f32]) -> Result<()> {
+        let k = self.row_elems;
+        let table_bytes = &self.mmap[self.data_offset..self.data_offset + self.vocab_size * self.row_bytes];
+        match self.dtype {
+            GgmlDType::Q8_0 => {
+                let nb = k / 32;
+                let mut rhs_q = vec![BlockQ8_0::zeros(); nb];
+                BlockQ8_0::from_float(rhs, &mut rhs_q);
+                let rhs_q_ref = &rhs_q;
+                let row_bytes = self.row_bytes;
+                let aligned = (table_bytes.as_ptr() as usize)
+                    .is_multiple_of(std::mem::align_of::<BlockQ8_0>())
+                    && row_bytes.is_multiple_of(std::mem::align_of::<BlockQ8_0>());
+
+                let run_chunk = |start_row: usize, out_chunk: &mut [f32]| {
+                    if aligned {
+                        let mut i = 0;
+                        while i + 4 <= out_chunk.len() {
+                            let r0 = &table_bytes[(start_row + i) * row_bytes..];
+                            let r1 = &table_bytes[(start_row + i + 1) * row_bytes..];
+                            let r2 = &table_bytes[(start_row + i + 2) * row_bytes..];
+                            let r3 = &table_bytes[(start_row + i + 3) * row_bytes..];
+                            // SAFETY: `aligned` verifies 2-byte alignment of `table_bytes` and `row_bytes`;
+                            // `table_bytes` length covers `vocab_size * row_bytes` where `row_bytes == nb * size_of::<BlockQ8_0>()`.
+                            let (b0, b1, b2, b3) = unsafe {
+                                (
+                                    std::slice::from_raw_parts(r0.as_ptr() as *const BlockQ8_0, nb),
+                                    std::slice::from_raw_parts(r1.as_ptr() as *const BlockQ8_0, nb),
+                                    std::slice::from_raw_parts(r2.as_ptr() as *const BlockQ8_0, nb),
+                                    std::slice::from_raw_parts(r3.as_ptr() as *const BlockQ8_0, nb),
+                                )
+                            };
+                            let (d0, d1, d2, d3) = BlockQ8_0::vec_dot_4(k, b0, b1, b2, b3, rhs_q_ref);
+                            out_chunk[i] = d0;
+                            out_chunk[i + 1] = d1;
+                            out_chunk[i + 2] = d2;
+                            out_chunk[i + 3] = d3;
+                            i += 4;
+                        }
+                        while i < out_chunk.len() {
+                            let r = &table_bytes[(start_row + i) * row_bytes..];
+                            // SAFETY: Same alignment and bounds invariant as above.
+                            let b = unsafe {
+                                std::slice::from_raw_parts(r.as_ptr() as *const BlockQ8_0, nb)
+                            };
+                            out_chunk[i] = BlockQ8_0::vec_dot(k, b, rhs_q_ref);
+                            i += 1;
+                        }
+                    } else {
+                        let mut scratch = vec![BlockQ8_0::zeros(); nb];
+                        for (i, out_val) in out_chunk.iter_mut().enumerate() {
+                            let r = &table_bytes[(start_row + i) * row_bytes..(start_row + i + 1) * row_bytes];
+                            // SAFETY: `scratch` is a valid aligned `[BlockQ8_0; nb]` buffer of exact byte length `row_bytes`.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    r.as_ptr(),
+                                    scratch.as_mut_ptr() as *mut u8,
+                                    row_bytes,
+                                );
+                            }
+                            *out_val = BlockQ8_0::vec_dot(k, &scratch, rhs_q_ref);
+                        }
+                    }
+                };
+
+                if dst.len() >= 8192 {
+                    let mid = dst.len() / 2;
+                    let (lo, hi) = dst.split_at_mut(mid);
+                    std::thread::scope(|s| {
+                        s.spawn(|| run_chunk(0, lo));
+                        run_chunk(mid, hi);
+                    });
+                } else {
+                    run_chunk(0, dst);
+                }
+            }
+            GgmlDType::Q4_0 => {
+                let nb = k / 32;
+                let mut rhs_q = vec![BlockQ8_0::zeros(); nb];
+                BlockQ8_0::from_float(rhs, &mut rhs_q);
+                let mut scratch = vec![BlockQ4_0::zeros(); nb];
+                for (i, out_val) in dst.iter_mut().enumerate() {
+                    let r = &table_bytes[i * self.row_bytes..(i + 1) * self.row_bytes];
+                    // SAFETY: `scratch` is a valid aligned `[BlockQ4_0; nb]` buffer of exact byte length `row_bytes`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            r.as_ptr(),
+                            scratch.as_mut_ptr() as *mut u8,
+                            self.row_bytes,
+                        );
+                    }
+                    *out_val = BlockQ4_0::vec_dot(k, &scratch, &rhs_q);
+                }
+            }
+            _ => {
+                let mut row_f32 = vec![0.0f32; k];
+                for (i, out_val) in dst.iter_mut().enumerate() {
+                    let r = &table_bytes[i * self.row_bytes..(i + 1) * self.row_bytes];
+                    dequantize_row(self.dtype, r, &mut row_f32)?;
+                    *out_val = row_f32.iter().zip(rhs.iter()).map(|(a, b)| a * b).sum();
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -435,6 +575,21 @@ struct Gemma4Layer {
     rope: Arc<Gemma4RotaryEmbedding>,
 }
 
+#[derive(Debug, Clone)]
+enum TiedOrOwnedHead {
+    LazyTied(LazyMmapTable),
+    Owned(QMatMul),
+}
+
+impl TiedOrOwnedHead {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::LazyTied(tbl) => tbl.matvec_f32(x),
+            Self::Owned(qm) => x.apply(qm),
+        }
+    }
+}
+
 /// Custom pure-Rust Gemma 4 quantized GGUF model with lazy `mmap` PLE lookup and shared-KV cache.
 #[derive(Debug, Clone)]
 pub struct ModelWeights {
@@ -445,7 +600,7 @@ pub struct ModelWeights {
     per_layer_proj_norm: GgufRmsNorm,
     layers: Vec<Gemma4Layer>,
     output_norm: GgufRmsNorm,
-    output: QMatMul,
+    output: TiedOrOwnedHead,
     /// KV cache indexed by `layer_idx` (`0..n_layer_kv_from_start` store `(K, V)`).
     kv_caches: Vec<Option<(Tensor, Tensor)>>,
 }
@@ -472,8 +627,8 @@ impl ModelWeights {
         let output_norm =
             GgufRmsNorm::from_qtensor(ct.tensor(reader, "output_norm.weight", device)?, eps)?;
         let output = match ct.tensor(reader, "output.weight", device) {
-            Ok(t) => QMatMul::from_qtensor(t)?,
-            Err(_) => QMatMul::from_qtensor(ct.tensor(reader, "token_embd.weight", device)?)?,
+            Ok(t) => TiedOrOwnedHead::Owned(QMatMul::from_qtensor(t)?),
+            Err(_) => TiedOrOwnedHead::LazyTied(token_embd_lazy.clone()),
         };
 
         let rope_freqs_vec: Option<Vec<f32>> = match ct.tensor(reader, "rope_freqs.weight", device)
@@ -765,7 +920,7 @@ impl ModelWeights {
         // 3. Final norm, tied output projection & logit softcapping
         let last_hidden = inp_l.i((.., seq_len - 1, ..))?;
         let normed = self.output_norm.forward(&last_hidden)?;
-        let logits = normed.apply(&self.output)?;
+        let logits = self.output.forward(&normed)?;
         match self.config.final_logit_softcapping {
             Some(sc) => (logits / sc)?.tanh()? * sc,
             None => Ok(logits),
@@ -896,6 +1051,46 @@ mod tests {
             let expected = full_dequant.i(tok as usize).unwrap().to_vec1::<f32>().unwrap();
             let actual = lazy_rows.i(i).unwrap().to_vec1::<f32>().unwrap();
             assert_eq!(actual, expected, "row mismatch at token {tok}");
+        }
+    }
+
+    #[test]
+    fn lazy_mmap_q8_0_matvec_matches_qmatmul() {
+        let vocab = 12usize;
+        let k = 64usize;
+        let weights: Vec<f32> = (0..(vocab * k))
+            .map(|i| ((i as f32) * 0.07).cos() * 1.5)
+            .collect();
+        let qtensor = make_q8_0_qtensor(weights, &[vocab, k]);
+
+        let (_guard, mut f) = TempTestFile::create("q8_matvec");
+        gguf_file::write(
+            &mut f,
+            &[("general.architecture", &gguf_file::Value::String("gemma3".into()))],
+            &[("token_embd.weight", &qtensor)],
+        )
+        .unwrap();
+        f.flush().unwrap();
+
+        // SAFETY: Read-only mmap over freshly written temp file.
+        let mmap = Arc::new(unsafe { Mmap::map(&f).unwrap() });
+        let mut cursor = Cursor::new(&mmap[..]);
+        let ct = gguf_file::Content::read(&mut cursor).unwrap();
+        let table = LazyMmapTable::from_gguf(mmap, &ct, "token_embd.weight").unwrap();
+
+        let qm = QMatMul::from_qtensor(qtensor).unwrap();
+        let x = Tensor::from_vec(
+            (0..k).map(|i| ((i as f32) * 0.13).sin()).collect::<Vec<f32>>(),
+            (1, k),
+            &Device::Cpu,
+        )
+        .unwrap();
+
+        let expected = x.apply(&qm).unwrap().squeeze(0).unwrap().to_vec1::<f32>().unwrap();
+        let actual = table.matvec_f32(&x).unwrap().squeeze(0).unwrap().to_vec1::<f32>().unwrap();
+        assert_eq!(actual.len(), expected.len());
+        for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert!((a - e).abs() < 1e-4, "mismatch at {i}: actual={a} expected={e}");
         }
     }
 

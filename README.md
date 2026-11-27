@@ -89,7 +89,7 @@ Prerequisites: Linux host with rootless `podman`, `rustup` (`x86_64-unknown-linu
 podman build -t localhost/svc0-builder:latest -f Containerfile .
 ./scripts/podman-run.sh just kernels
 
-# 2. Boot the 512 MB FunctionGemma-270M Show HN demo under x86_64 KVM (SSH forwarded on 127.0.0.1:2222)
+# 2. Boot the 512 MB FunctionGemma-270M Show HN demo under x86_64 KVM (auto-attaches TTY and publishes SSH on 127.0.0.1:2222, or next free port)
 ./scripts/podman-run.sh just demo
 
 # 3. Or boot the 4 GB Gemma 4 E2B PLE mmap showcase under x86_64 KVM
@@ -122,7 +122,7 @@ svc0# !link lo down
 [rollback] set_link_state auto-reverted (interface lo lost UP state / carrier) -> restored lo (up=true, mtu=65536)
 ```
 
-While the VM is running, connect from another host terminal directly into `PID 1`'s embedded pure-Rust SSH2 server (zero `sshd`, zero `/bin/sh`):
+`./scripts/podman-run.sh just demo` automatically attaches an interactive TTY and publishes the VM's SSH port directly on host `127.0.0.1:2222` (or the next free localhost port printed in the boot banner if `2222` is already in use; override with `SVC0_SSH_PORT`). While the VM is running, connect from another host terminal directly into `PID 1`'s embedded pure-Rust SSH2 server (zero `sshd`, zero `/bin/sh`):
 
 ```bash
 ssh -o StrictHostKeyChecking=no -p 2222 admin@127.0.0.1 '!ping'

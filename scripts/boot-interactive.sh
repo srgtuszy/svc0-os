@@ -6,6 +6,11 @@ PROFILE="${2:-tiny}"
 REPO_ROOT="$(git -C "$(dirname "${BASH_SOURCE[0]}")/.." rev-parse --show-toplevel)"
 ARTIFACTS_DIR="$REPO_ROOT/artifacts"
 SSH_PORT="${SVC0_SSH_PORT:-2222}"
+DEFAULT_BIND="127.0.0.1"
+if [[ -f /run/.containerenv ]]; then
+    DEFAULT_BIND="0.0.0.0"
+fi
+HOSTFWD_IP="${SVC0_QEMU_HOSTFWD_IP:-$DEFAULT_BIND}"
 
 DRIVE_ARGS=()
 if [[ -f "$ARTIFACTS_DIR/model-${PROFILE}.ext4" ]]; then
@@ -37,7 +42,7 @@ case "$ARCH" in
             -device virtio-rng-pci \
             -device i6300esb \
             -watchdog-action reset \
-            -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \
+            -netdev "user,id=net0,hostfwd=tcp:${HOSTFWD_IP}:${SSH_PORT}-:22" \
             -device virtio-net-pci,netdev=net0,romfile= \
             "${DRIVE_ARGS[@]}"
         ;;
@@ -55,7 +60,7 @@ case "$ARCH" in
             -device virtio-rng-pci \
             -device i6300esb \
             -watchdog-action reset \
-            -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \
+            -netdev "user,id=net0,hostfwd=tcp:${HOSTFWD_IP}:${SSH_PORT}-:22" \
             -device virtio-net-pci,netdev=net0,romfile= \
             "${DRIVE_ARGS[@]}"
         ;;

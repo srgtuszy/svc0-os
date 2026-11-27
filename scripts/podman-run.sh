@@ -17,9 +17,50 @@ if [[ -e /dev/kvm ]]; then
     KVM_ARGS+=(--device /dev/kvm --group-add keep-groups)
 fi
 
+IS_DEMO=0
+CMD_STR="$*"
+if [[ "${SVC0_INTERACTIVE:-0}" == "1" ]] \
+    || [[ "$CMD_STR" =~ (^|[[:space:]])just[[:space:]]+demo(-[a-zA-Z0-9_-]+)?([[:space:]]|$) ]] \
+    || [[ "$CMD_STR" =~ boot-interactive\.sh ]]; then
+    IS_DEMO=1
+fi
+
 TTY_ARGS=()
-if [[ -t 0 && -t 1 && "${SVC0_INTERACTIVE:-0}" == "1" ]]; then
-    TTY_ARGS+=(-it)
+PORT_ARGS=()
+if [[ "$IS_DEMO" == "1" ]]; then
+    if [[ -t 0 && -t 1 ]]; then
+        TTY_ARGS+=(-it)
+    elif [[ "${SVC0_INTERACTIVE:-0}" == "1" ]]; then
+        TTY_ARGS+=(-i)
+    fi
+
+    if [[ -n "${SVC0_SSH_PORT:-}" ]]; then
+        SSH_PORT="$SVC0_SSH_PORT"
+    else
+        SSH_PORT="$(python3 -c '
+import socket
+for p in range(2222, 2322):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind(("127.0.0.1", p))
+            print(p)
+            break
+        except OSError:
+            continue
+else:
+    print(2222)
+')"
+    fi
+    # Avoid rootless 10.0.2.0/24 collision with QEMU user-mode slirp (eth0=10.0.2.15/24)
+    if [[ -n "${SVC0_PODMAN_NETWORK:-}" ]]; then
+        PORT_ARGS+=("--network=${SVC0_PODMAN_NETWORK}")
+    elif command -v pasta >/dev/null 2>&1; then
+        PORT_ARGS+=("--network=pasta:-a,10.88.0.2,-n,24,-g,10.88.0.1")
+    elif command -v slirp4netns >/dev/null 2>&1; then
+        PORT_ARGS+=("--network=slirp4netns:cidr=10.88.0.0/24")
+    fi
+
+    PORT_ARGS+=(-p "127.0.0.1:${SSH_PORT}:${SSH_PORT}" -e "SVC0_SSH_PORT=${SSH_PORT}")
 fi
 
 RUST_SYSROOT="$(rustc --print sysroot 2>/dev/null || echo "$HOME/.rustup/toolchains/stable-x86_64-unknown-linux-gnu")"
@@ -29,6 +70,7 @@ exec podman run --rm \
     --userns=keep-id \
     "${KVM_ARGS[@]}" \
     "${TTY_ARGS[@]}" \
+    "${PORT_ARGS[@]}" \
     -e HOME="$HOME" \
     -e PATH="$HOME/.cargo/bin:$RUST_LLD_DIR:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     -e CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$WORK_DIR/target}" \

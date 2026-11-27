@@ -145,7 +145,7 @@ def main():
             ("!mem", r"MemTotal:"), ("!ps", r"\[ok\] list_processes"),
             ("!df", r"\[ok\] get_disk_usage"), ("!psi", r"\[ok\] get_psi_pressure"),
             ("!kmsg 5", r"\[ok\] read_kernel_logs"), ("!hw", r"\[ok\] get_hardware_telemetry"),
-            ("!net", r"\[ok\] list_net_interfaces"), ("!model", r"\[model\]"),
+            ("!net", r"\[ok\] list_net_interfaces"), ("!model", r"\[model\][^\r\n]*\r?\n"),
             ("!events", r"\[reflex\]|\[rollback\]"), ("!help", r"Tier-0"),
         ]:
             vm.expect(cmd_line, pat)
@@ -232,7 +232,7 @@ def main():
                     "wall_ms_incl_warmup": int((time.monotonic() - t1) * 1000)})
                 if "[safety]" in vm.text[mark:]:
                     vm.expect("n", r"cancelled")
-            out, _ = vm.expect("!model", r"\[model\][^\n]*")
+            out, _ = vm.expect("!model", r"\[model\][^\r\n]*\r?\n")
             metrics["model"] = re.search(r"\[model\][^\r\n]*", out).group(0)
             if expect_arch and f"arch={expect_arch}" not in metrics["model"]:
                 vm.fail(f"expected loaded arch={expect_arch}, got {metrics['model']!r}")

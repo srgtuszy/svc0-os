@@ -106,90 +106,8 @@ run_boot_smoke() {
     local arch="$1"
     local max_boot_ms="$2"
     shift 2
-
     echo "=== Booting $arch headless smoke VM ==="
-    python3 - "$arch" "$max_boot_ms" "$@" <<'PY'
-import os, re, select, subprocess, sys, time
-
-arch = sys.argv[1]
-max_boot_ms = int(sys.argv[2])
-cmd = sys.argv[3:]
-proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-
-buf = b""
-sent = False
-deadline = time.monotonic() + 60.0
-fd = proc.stdout.fileno()
-
-def fail(msg):
-    try:
-        proc.kill()
-    except Exception:
-        pass
-    print(f"FAIL ({arch}): {msg}", file=sys.stderr)
-    sys.exit(1)
-
-# Non-blocking read loop: a hung VM can never wedge the gate (readline() would block forever).
-while True:
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        sys.stdout.write(buf.decode(errors="replace")[-4000:])
-        fail("timed out waiting for VM to power off")
-    ready, _, _ = select.select([fd], [], [], min(remaining, 0.5))
-    if ready:
-        chunk = os.read(fd, 65536)
-        if not chunk:
-            break
-        sys.stdout.write(chunk.decode(errors="replace"))
-        sys.stdout.flush()
-        buf += chunk
-        if not sent and b"SVC0_READY" in buf:
-            proc.stdin.write(b"!prove-noshell\n!ping\n!poweroff\n")
-            proc.stdin.flush()
-            sent = True
-    elif proc.poll() is not None:
-        break
-
-try:
-    rc = proc.wait(timeout=10.0)
-except subprocess.TimeoutExpired:
-    fail("QEMU did not exit after !poweroff")
-
-full = buf.decode(errors="replace")
-for needle in ("Kernel panic", "panicked at", "Attempted to kill init", "RUST_BACKTRACE", "Oops:"):
-    if needle in full:
-        fail(f"fatal marker {needle!r} in console output")
-
-for needle, desc in [
-    ("SVC0_READY", "SVC0_READY banner"),
-    ("seccomp=LOCKED", "seccomp LOCKED status in banner"),
-    ("EPERM (blocked by kernel BPF seccomp)", "seccomp execve=EPERM lock"),
-    ("PONG pid=1", "PID 1 PONG reply"),
-]:
-    if needle not in full:
-        fail(f"missing {desc}")
-
-m = re.search(r"vfs=\[([^\]]*)\]", full)
-if not m:
-    fail("missing vfs=[...] mount list in banner")
-mounted = set(re.findall(r'"([^"]+)"', m.group(1)))
-for mp in ("/proc", "/sys", "/sys/fs/cgroup", "/dev", "/tmp"):
-    if mp not in mounted:
-        fail(f"VFS mount {mp} missing from banner {sorted(mounted)}")
-
-m = re.search(r"boot_uptime=(\d+)ms", full)
-if not m:
-    fail("missing boot_uptime=<n>ms in banner")
-boot_ms = int(m.group(1))
-if max_boot_ms > 0 and boot_ms >= max_boot_ms:
-    fail(f"boot_uptime={boot_ms}ms exceeds {max_boot_ms}ms budget")
-
-if rc != 0:
-    fail(f"QEMU exited with status {rc} (expected clean poweroff 0; watchdog reset/crash?)")
-
-budget = f"< {max_boot_ms} ms" if max_boot_ms > 0 else "no budget"
-print(f"PASS ({arch}): PID 1 ready in {boot_ms} ms ({budget}), VFS {sorted(mounted)}, seccomp execve=EPERM, PONG, clean poweroff rc=0.")
-PY
+    python3 "$REPO_ROOT/tests/qemu_functional.py" "$arch" "$max_boot_ms" "$@"
 }
 
 DRIVE_MODEL=()
@@ -204,7 +122,7 @@ run_boot_smoke "x86_64" "$MAX_BOOT_MS" \
     -cpu host \
     -smp 2 \
     -m 512M \
-    -nic none \
+    -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:__SSH_PORT__-:22" \
     -no-reboot \
     -nographic \
     -kernel "$ARTIFACTS_DIR/vmlinuz-x86_64" \
@@ -222,7 +140,7 @@ run_boot_smoke "aarch64" 0 \
     -cpu cortex-a76 \
     -smp 2 \
     -m 512M \
-    -nic none \
+    -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:__SSH_PORT__-:22" \
     -no-reboot \
     -nographic \
     -kernel "$ARTIFACTS_DIR/Image-aarch64" \

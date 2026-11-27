@@ -722,6 +722,20 @@ impl SysAdminToolMasker {
         self.dfa.is_accept(state)
     }
 
+    /// Return all vocabulary token IDs permitted at `state` (including `stop_token_ids` when
+    /// `state` accepts a complete root `{...}` object).
+    pub fn allowed_token_ids(&mut self, state: u16) -> Vec<u32> {
+        self.ensure_allowed_cached(state);
+        let mut ids = Vec::new();
+        if self.dfa.is_accept(state) {
+            ids.extend_from_slice(&self.stop_token_ids);
+        }
+        if let Some(allowed) = self.allowed_cache.get(&state) {
+            ids.extend_from_slice(allowed);
+        }
+        ids
+    }
+
     /// Mask `logits` in-place, setting every invalid token's logit to `f32::NEG_INFINITY`.
     /// Once a complete root `{...}` object is closed, EOS / end-of-turn tokens are permitted.
     pub fn mask_logits(&mut self, state: u16, logits: &mut [f32]) {

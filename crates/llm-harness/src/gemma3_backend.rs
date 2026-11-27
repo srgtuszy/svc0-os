@@ -239,10 +239,16 @@ enum OutputHead {
 }
 
 impl OutputHead {
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+    fn forward_subset(&self, x: &Tensor, allowed_ids: &[u32]) -> Result<Vec<(u32, f32)>> {
         match self {
-            Self::LazyTied(tbl) => tbl.matvec_f32(x),
-            Self::Owned(qm) => x.apply(qm),
+            Self::LazyTied(tbl) => tbl.matvec_subset(x, allowed_ids),
+            Self::Owned(qm) => {
+                let dense = x.apply(qm)?.squeeze(0)?.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+                Ok(allowed_ids
+                    .iter()
+                    .filter_map(|&id| dense.get(id as usize).map(|&v| (id, v)))
+                    .collect())
+            }
         }
     }
 }
@@ -357,7 +363,22 @@ impl LazyGemma3Model {
         })
     }
 
-    fn forward(&mut self, x: &Tensor, index_pos: usize) -> Result<Tensor> {
+    fn forward_prefill_only(&mut self, x: &Tensor, index_pos: usize) -> Result<()> {
+        let _ = self.forward_hidden(x, index_pos)?;
+        Ok(())
+    }
+
+    fn forward_subset(
+        &mut self,
+        x: &Tensor,
+        index_pos: usize,
+        allowed_ids: &[u32],
+    ) -> Result<Vec<(u32, f32)>> {
+        let normed = self.forward_hidden(x, index_pos)?;
+        self.output.forward_subset(&normed, allowed_ids)
+    }
+
+    fn forward_hidden(&mut self, x: &Tensor, index_pos: usize) -> Result<Tensor> {
         let (b_sz, seq_len) = x.dims2()?;
         let flat_ids = x.flatten_all()?.to_vec1::<u32>()?;
         let mut layer_in = (self
@@ -381,8 +402,7 @@ impl LazyGemma3Model {
         }
 
         let last = layer_in.i((.., seq_len - 1, ..))?;
-        let normed = self.norm.forward(&last)?;
-        self.output.forward(&normed)
+        self.norm.forward(&last)
     }
 }
 
@@ -412,7 +432,7 @@ impl Gemma3Backend {
             .map_err(|e| format!("failed to build system prefix tensor: {e}"))?;
 
         base_model
-            .forward(&sys_tensor, 0)
+            .forward_prefill_only(&sys_tensor, 0)
             .map_err(|e| format!("gemma3 system prompt prefill failed: {e}"))?;
 
         Ok(Self {
@@ -442,37 +462,31 @@ impl Gemma3Backend {
             return Err("encoded user turn suffix is empty".to_string());
         }
 
-        // Batch prefill dynamic suffix tokens directly on top of the cached system KV prefix.
+        let mut dfa_state = masker.start_session();
+        let mut allowed_ids = masker.allowed_token_ids(dfa_state);
+
+        // Batch prefill dynamic suffix tokens directly on top of the cached system KV prefix,
+        // computing lm_head ONLY over the DFA-allowed token subset.
         let suffix_tensor = Tensor::new(suffix_tokens.as_slice(), &Device::Cpu)
             .and_then(|t| t.unsqueeze(0))
             .map_err(|e| format!("tensor error: {e}"))?;
-        let mut logits = session
-            .forward(&suffix_tensor, self.system_kv_tokens)
+        let mut logit_pairs = session
+            .forward_subset(&suffix_tensor, self.system_kv_tokens, &allowed_ids)
             .map_err(|e| format!("gemma3 suffix prefill failed: {e}"))?;
 
         let mut pos = self.system_kv_tokens + suffix_tokens.len();
-        let mut dfa_state = masker.start_session();
         let mut generated = Vec::with_capacity(max_gen_tokens);
 
         for _step in 0..max_gen_tokens {
-            let mut logits_vec = logits
-                .squeeze(0)
-                .and_then(|t| t.to_dtype(DType::F32))
-                .and_then(|t| t.to_vec1::<f32>())
-                .map_err(|e| format!("failed to extract logits: {e}"))?;
-
-            masker.mask_logits(dfa_state, &mut logits_vec);
-
-            let (next_tok, best_logit) = logits_vec
+            let (next_tok_u32, best_logit) = logit_pairs
                 .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .ok_or_else(|| "empty vocabulary logits".to_string())?;
+                .copied()
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .ok_or_else(|| "no grammar-allowed logits available".to_string())?;
             if !best_logit.is_finite() {
                 return Err("all grammar-masked logits were -inf".to_string());
             }
 
-            let next_tok_u32 = next_tok as u32;
             match masker.advance(dfa_state, next_tok_u32)? {
                 None => break,
                 Some(next_state) => {
@@ -481,11 +495,12 @@ impl Gemma3Backend {
                 }
             }
 
+            allowed_ids = masker.allowed_token_ids(dfa_state);
             let input = Tensor::new(&[next_tok_u32], &Device::Cpu)
                 .and_then(|t| t.unsqueeze(0))
                 .map_err(|e| format!("tensor error: {e}"))?;
-            logits = session
-                .forward(&input, pos)
+            logit_pairs = session
+                .forward_subset(&input, pos, &allowed_ids)
                 .map_err(|e| format!("gemma3 decode step failed: {e}"))?;
             pos += 1;
         }

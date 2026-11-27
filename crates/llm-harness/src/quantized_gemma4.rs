@@ -156,6 +156,103 @@ impl LazyMmapTable {
         }
     }
 
+    /// Compute tied `lm_head` logits ONLY for `allowed_ids`, leaving all other ~262k vocab rows
+    /// untouched in the page cache (`mmap`) for >200x compute reduction and minimal `RssFile`.
+    pub fn matvec_subset(&self, x: &Tensor, allowed_ids: &[u32]) -> Result<Vec<(u32, f32)>> {
+        let x_f32 = x.to_dtype(DType::F32)?.contiguous()?;
+        let x_vec = x_f32.flatten_all()?.to_vec1::<f32>()?;
+        let k = self.row_elems;
+        if x_vec.len() != k {
+            candle_core::bail!(
+                "matvec_subset expected single hidden vector of len {k}, got {}",
+                x_vec.len()
+            );
+        }
+        let mut out = Vec::with_capacity(allowed_ids.len());
+        let row_bytes = self.row_bytes;
+
+        match self.dtype {
+            GgmlDType::Q8_0 => {
+                let nb = k / 32;
+                let mut rhs_q = vec![BlockQ8_0::zeros(); nb];
+                BlockQ8_0::from_float(&x_vec, &mut rhs_q);
+                let aligned_base = (self.mmap[self.data_offset..].as_ptr() as usize)
+                    .is_multiple_of(std::mem::align_of::<BlockQ8_0>())
+                    && row_bytes.is_multiple_of(std::mem::align_of::<BlockQ8_0>());
+                let mut scratch = if aligned_base {
+                    Vec::new()
+                } else {
+                    vec![BlockQ8_0::zeros(); nb]
+                };
+
+                for &tok_id in allowed_ids {
+                    let idx = tok_id as usize;
+                    if idx >= self.vocab_size {
+                        continue;
+                    }
+                    let start = self.data_offset + idx * row_bytes;
+                    let r = &self.mmap[start..start + row_bytes];
+                    let dot = if aligned_base {
+                        // SAFETY: `aligned_base` guarantees 2-byte alignment and `start + row_bytes <= mmap.len()`.
+                        let blocks = unsafe {
+                            std::slice::from_raw_parts(r.as_ptr() as *const BlockQ8_0, nb)
+                        };
+                        BlockQ8_0::vec_dot(k, blocks, &rhs_q)
+                    } else {
+                        // SAFETY: `scratch` is an aligned `[BlockQ8_0; nb]` buffer of exact byte length `row_bytes`.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                r.as_ptr(),
+                                scratch.as_mut_ptr() as *mut u8,
+                                row_bytes,
+                            );
+                        }
+                        BlockQ8_0::vec_dot(k, &scratch, &rhs_q)
+                    };
+                    out.push((tok_id, dot));
+                }
+            }
+            GgmlDType::Q4_0 => {
+                let nb = k / 32;
+                let mut rhs_q = vec![BlockQ8_0::zeros(); nb];
+                BlockQ8_0::from_float(&x_vec, &mut rhs_q);
+                let mut scratch = vec![BlockQ4_0::zeros(); nb];
+                for &tok_id in allowed_ids {
+                    let idx = tok_id as usize;
+                    if idx >= self.vocab_size {
+                        continue;
+                    }
+                    let start = self.data_offset + idx * row_bytes;
+                    let r = &self.mmap[start..start + row_bytes];
+                    // SAFETY: `scratch` is an aligned `[BlockQ4_0; nb]` buffer of exact byte length `row_bytes`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            r.as_ptr(),
+                            scratch.as_mut_ptr() as *mut u8,
+                            row_bytes,
+                        );
+                    }
+                    out.push((tok_id, BlockQ4_0::vec_dot(k, &scratch, &rhs_q)));
+                }
+            }
+            _ => {
+                let mut row_f32 = vec![0.0f32; k];
+                for &tok_id in allowed_ids {
+                    let idx = tok_id as usize;
+                    if idx >= self.vocab_size {
+                        continue;
+                    }
+                    let start = self.data_offset + idx * row_bytes;
+                    let r = &self.mmap[start..start + row_bytes];
+                    dequantize_row(self.dtype, r, &mut row_f32)?;
+                    let dot: f32 = row_f32.iter().zip(x_vec.iter()).map(|(a, b)| a * b).sum();
+                    out.push((tok_id, dot));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn matvec_single_row(&self, rhs: &[f32], dst: &mut [f32]) -> Result<()> {
         let k = self.row_elems;
         let table_bytes = &self.mmap[self.data_offset..self.data_offset + self.vocab_size * self.row_bytes];
@@ -588,6 +685,19 @@ impl TiedOrOwnedHead {
             Self::Owned(qm) => x.apply(qm),
         }
     }
+
+    fn forward_subset(&self, x: &Tensor, allowed_ids: &[u32]) -> Result<Vec<(u32, f32)>> {
+        match self {
+            Self::LazyTied(tbl) => tbl.matvec_subset(x, allowed_ids),
+            Self::Owned(qm) => {
+                let dense = x.apply(qm)?.squeeze(0)?.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+                Ok(allowed_ids
+                    .iter()
+                    .filter_map(|&id| dense.get(id as usize).map(|&v| (id, v)))
+                    .collect())
+            }
+        }
+    }
 }
 
 /// Custom pure-Rust Gemma 4 quantized GGUF model with lazy `mmap` PLE lookup and shared-KV cache.
@@ -788,6 +898,39 @@ impl ModelWeights {
 
     /// Forward pass returning `[b_sz, vocab_size]` logits for the last token in `tokens`.
     pub fn forward(&mut self, tokens: &Tensor, index_pos: usize) -> Result<Tensor> {
+        let normed = self.forward_hidden(tokens, index_pos)?;
+        let logits = self.output.forward(&normed)?;
+        match self.config.final_logit_softcapping {
+            Some(sc) => (logits / sc)?.tanh()? * sc,
+            None => Ok(logits),
+        }
+    }
+
+    /// Prefill tokens into KV cache without projecting `lm_head` over the 262k vocab.
+    pub fn forward_prefill_only(&mut self, tokens: &Tensor, index_pos: usize) -> Result<()> {
+        let _ = self.forward_hidden(tokens, index_pos)?;
+        Ok(())
+    }
+
+    /// Forward pass computing `lm_head` logits ONLY for `allowed_ids`.
+    pub fn forward_subset(
+        &mut self,
+        tokens: &Tensor,
+        index_pos: usize,
+        allowed_ids: &[u32],
+    ) -> Result<Vec<(u32, f32)>> {
+        let normed = self.forward_hidden(tokens, index_pos)?;
+        let mut pairs = self.output.forward_subset(&normed, allowed_ids)?;
+        if let Some(sc) = self.config.final_logit_softcapping {
+            let sc_f32 = sc as f32;
+            for (_, v) in &mut pairs {
+                *v = (*v / sc_f32).tanh() * sc_f32;
+            }
+        }
+        Ok(pairs)
+    }
+
+    fn forward_hidden(&mut self, tokens: &Tensor, index_pos: usize) -> Result<Tensor> {
         let (b_sz, seq_len) = tokens.dims2()?;
         let device = tokens.device();
         let flat_ids = tokens.flatten_all()?.to_vec1::<u32>()?;
@@ -917,14 +1060,9 @@ impl ModelWeights {
             inp_l = post_ple.broadcast_mul(&layer.layer_output_scale)?;
         }
 
-        // 3. Final norm, tied output projection & logit softcapping
+        // 3. Final norm of last token
         let last_hidden = inp_l.i((.., seq_len - 1, ..))?;
-        let normed = self.output_norm.forward(&last_hidden)?;
-        let logits = self.output.forward(&normed)?;
-        match self.config.final_logit_softcapping {
-            Some(sc) => (logits / sc)?.tanh()? * sc,
-            None => Ok(logits),
-        }
+        self.output_norm.forward(&last_hidden)
     }
 }
 
@@ -1091,6 +1229,17 @@ mod tests {
         assert_eq!(actual.len(), expected.len());
         for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
             assert!((a - e).abs() < 1e-4, "mismatch at {i}: actual={a} expected={e}");
+        }
+
+        let subset_ids = [1u32, 5u32, 10u32];
+        let subset = table.matvec_subset(&x, &subset_ids).unwrap();
+        assert_eq!(subset.len(), 3);
+        for &(id, val) in &subset {
+            assert!(
+                (val - expected[id as usize]).abs() < 1e-4,
+                "subset mismatch at id={id}: actual={val} expected={}",
+                expected[id as usize]
+            );
         }
     }
 

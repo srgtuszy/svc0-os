@@ -1,11 +1,15 @@
 //! Pure-Rust constrained Gemma inference (`crates/llm-harness`).
 //!
 //! Supports:
-//! - `gemma3` (`FunctionGemma-270M-IT-Q8_0` via `candle_transformers::models::quantized_gemma3`)
-//! - `gemma4` (`Gemma 4 E2B` via custom [`quantized_gemma4`] with lazy `mmap` PLE row lookup)
+//! - `gemma3` (`FunctionGemma-270M-IT-Q8_0` via `candle_transformers::models::quantized_gemma3`;
+//!   note stock `quantized_gemma3::ModelWeights::from_gguf` materializes the 278 MB weights in
+//!   heap memory, fitting inside a 512 MB VM, while `mmap` backs the GGUF read)
+//! - `gemma4` (`Gemma 4 E2B` via custom [`quantized_gemma4`] with lazy `mmap` single-row
+//!   `Q4_0`/`Q8_0` dequantization so the 1.32 GB PLE table stays 100% page-cache backed)
 //! - Pure-Rust GGUF SentencePiece tokenizer ([`tokenizer`])
 //! - Deterministic `SysAdminTool` JSON-Schema -> DFA logit masker ([`grammar`])
-//! - System-prompt KV prefix caching and 2-core `SCHED_IDLE` worker thread pinning
+//! - System-prompt KV prefix caching and 2-core `SCHED_IDLE` worker thread pinning (including
+//!   `candle-bp-*` / `rayon` thread pools initialized inside the pinned worker)
 
 pub mod gemma3_backend;
 pub mod grammar;
@@ -21,7 +25,7 @@ use memmap2::MmapOptions;
 use std::fs::File;
 use std::io::Cursor;
 use std::path::Path;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, Once};
 use std::time::Instant;
 
 use gemma3_backend::{Gemma3Backend, STATIC_SYSTEM_PROMPT};
@@ -108,108 +112,66 @@ impl GemmaLlmHarness {
     }
 
     /// Map `path` read-only via `mmap(2)` (no `mlock`), inspect `general.architecture`,
-    /// initialize the tokenizer + DFA grammar masker + KV-cached model backend on a
-    /// dedicated 2-core `SCHED_IDLE` worker thread.
+    /// and initialize the tokenizer + DFA grammar masker + KV-cached model backend entirely
+    /// inside a dedicated 2-core `SCHED_IDLE` worker thread so lazily created `candle-bp-*`
+    /// and `rayon` pool threads inherit the 2-core CPU affinity and `SCHED_IDLE` policy.
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
-        let file = File::open(path)
-            .map_err(|e| format!("failed to open model `{}`: {e}", path.display()))?;
-        // SAFETY: Read-only file mapping (`mmap(2)` without `mlock`) over an immutable GGUF weight disk/file.
-        let mmap = Arc::new(
-            unsafe { MmapOptions::new().map(&file) }
-                .map_err(|e| format!("mmap failed for `{}`: {e}", path.display()))?,
-        );
-
-        let mut cursor = Cursor::new(&mmap[..]);
-        let ct = gguf_file::Content::read(&mut cursor)
-            .map_err(|e| format!("invalid GGUF header in `{}`: {e}", path.display()))?;
-
-        let arch = ct
-            .metadata
-            .get("general.architecture")
-            .and_then(|v| v.to_string().ok())
-            .cloned()
-            .unwrap_or_else(|| "gemma3".to_string());
-
-        let quant_format = detect_quant_format(&ct);
-        let tokenizer = GemmaTokenizer::from_gguf(&ct)?;
-        let masker = SysAdminToolMasker::new(&tokenizer)?;
-
-        let backend = match arch.as_str() {
-            "gemma4" => {
-                let mut base_model =
-                    Gemma4Weights::from_gguf(mmap.clone(), &ct, &mut cursor, &Device::Cpu)
-                        .map_err(|e| format!("failed to load gemma4 weights: {e}"))?;
-                let sys_text = tokenizer.format_user_prefix(STATIC_SYSTEM_PROMPT);
-                let sys_tokens = tokenizer.encode(&sys_text, tokenizer.add_bos_token());
-                let system_kv_tokens = sys_tokens.len();
-                let sys_tensor = Tensor::new(sys_tokens.as_slice(), &Device::Cpu)
-                    .and_then(|t| t.unsqueeze(0))
-                    .map_err(|e| format!("gemma4 system tensor error: {e}"))?;
-                base_model
-                    .forward(&sys_tensor, 0)
-                    .map_err(|e| format!("gemma4 system prompt prefill failed: {e}"))?;
-                LoadedBackend::Gemma4 {
-                    base_model,
-                    system_kv_tokens,
-                }
+        static CANDLE_POOL_CAP: Once = Once::new();
+        CANDLE_POOL_CAP.call_once(|| {
+            let max_threads = std::thread::available_parallelism()
+                .map(|p| p.get().min(2))
+                .unwrap_or(1)
+                .to_string();
+            if std::env::var_os("CANDLE_NUM_THREADS").is_none() {
+                std::env::set_var("CANDLE_NUM_THREADS", &max_threads);
             }
-            "gemma3" | "gemma2" | "gemma" => {
-                let b = Gemma3Backend::from_gguf(ct, &mut cursor, &tokenizer)?;
-                LoadedBackend::Gemma3(b)
+            if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+                std::env::set_var("RAYON_NUM_THREADS", &max_threads);
             }
-            other => {
-                return Err(format!("unsupported GGUF architecture `{other}`"));
-            }
-        };
+        });
 
-        let system_kv_tokens = match &backend {
-            LoadedBackend::Gemma3(b) => b.system_kv_tokens(),
-            LoadedBackend::Gemma4 {
-                system_kv_tokens, ..
-            } => *system_kv_tokens,
-        };
-
+        let path_buf = path.to_path_buf();
         let (req_tx, req_rx) = mpsc::channel::<WorkerRequest>();
-        let (init_tx, init_rx) = mpsc::channel::<Vec<usize>>();
-
-        let mut worker_state = WorkerState {
-            tokenizer,
-            masker,
-            backend,
-        };
+        let (init_tx, init_rx) = mpsc::channel::<Result<ModelRuntimeInfo, String>>();
 
         std::thread::Builder::new()
             .name("gemma-infer".to_string())
             .spawn(move || {
-                let pinned_cpus = pin_current_thread_idle_2cores();
-                let _ = init_tx.send(pinned_cpus);
-                while let Ok(req) = req_rx.recv() {
-                    match req {
-                        WorkerRequest::Infer {
-                            user_prompt,
-                            recent_events,
-                            reply,
-                        } => {
-                            let res = run_inference(&mut worker_state, &user_prompt, &recent_events);
-                            let _ = reply.send(res);
+                // Pin and set SCHED_IDLE BEFORE any Candle/Rayon pools are initialized so
+                // every child pool thread inherits the 2-core CPU mask and SCHED_IDLE policy.
+                let pinned_idle_cpus = pin_current_thread_idle_2cores();
+                let loaded = load_worker_state(&path_buf, pinned_idle_cpus);
+                match loaded {
+                    Ok((mut worker_state, info)) => {
+                        enforce_candle_bp_idle(&info.pinned_idle_cpus);
+                        let _ = init_tx.send(Ok(info));
+                        while let Ok(req) = req_rx.recv() {
+                            match req {
+                                WorkerRequest::Infer {
+                                    user_prompt,
+                                    recent_events,
+                                    reply,
+                                } => {
+                                    let res = run_inference(
+                                        &mut worker_state,
+                                        &user_prompt,
+                                        &recent_events,
+                                    );
+                                    let _ = reply.send(res);
+                                }
+                            }
                         }
+                    }
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
                     }
                 }
             })
             .map_err(|e| format!("failed to spawn inference worker thread: {e}"))?;
 
-        let pinned_idle_cpus = init_rx
+        let info = init_rx
             .recv()
-            .map_err(|e| format!("inference worker failed during initialization: {e}"))?;
-
-        let info = ModelRuntimeInfo {
-            loaded: true,
-            arch,
-            model_path: path.display().to_string(),
-            quantized_format: quant_format,
-            pinned_idle_cpus,
-            system_kv_tokens,
-        };
+            .map_err(|e| format!("inference worker failed during initialization: {e}"))??;
 
         Ok(Self {
             worker: Some(InferenceWorker {
@@ -218,6 +180,87 @@ impl GemmaLlmHarness {
             info,
         })
     }
+}
+
+fn load_worker_state(
+    path: &Path,
+    pinned_idle_cpus: Vec<usize>,
+) -> Result<(WorkerState, ModelRuntimeInfo), String> {
+    let file = File::open(path)
+        .map_err(|e| format!("failed to open model `{}`: {e}", path.display()))?;
+    // SAFETY: Read-only file mapping (`mmap(2)` without `mlock`) over an immutable GGUF weight disk/file.
+    let mmap = Arc::new(
+        unsafe { MmapOptions::new().map(&file) }
+            .map_err(|e| format!("mmap failed for `{}`: {e}", path.display()))?,
+    );
+
+    let mut cursor = Cursor::new(&mmap[..]);
+    let ct = gguf_file::Content::read(&mut cursor)
+        .map_err(|e| format!("invalid GGUF header in `{}`: {e}", path.display()))?;
+
+    let arch = ct
+        .metadata
+        .get("general.architecture")
+        .and_then(|v| v.to_string().ok())
+        .cloned()
+        .unwrap_or_else(|| "gemma3".to_string());
+
+    let quant_format = detect_quant_format(&ct);
+    let tokenizer = GemmaTokenizer::from_gguf(&ct)?;
+    let masker = SysAdminToolMasker::new(&tokenizer)?;
+
+    let backend = match arch.as_str() {
+        "gemma4" => {
+            let mut base_model =
+                Gemma4Weights::from_gguf(mmap.clone(), &ct, &mut cursor, &Device::Cpu)
+                    .map_err(|e| format!("failed to load gemma4 weights: {e}"))?;
+            let sys_text = tokenizer.format_user_prefix(STATIC_SYSTEM_PROMPT);
+            let sys_tokens = tokenizer.encode(&sys_text, tokenizer.add_bos_token());
+            let system_kv_tokens = sys_tokens.len();
+            let sys_tensor = Tensor::new(sys_tokens.as_slice(), &Device::Cpu)
+                .and_then(|t| t.unsqueeze(0))
+                .map_err(|e| format!("gemma4 system tensor error: {e}"))?;
+            base_model
+                .forward(&sys_tensor, 0)
+                .map_err(|e| format!("gemma4 system prompt prefill failed: {e}"))?;
+            LoadedBackend::Gemma4 {
+                base_model,
+                system_kv_tokens,
+            }
+        }
+        "gemma3" | "gemma2" | "gemma" => {
+            let b = Gemma3Backend::from_gguf(ct, &mut cursor, &tokenizer)?;
+            LoadedBackend::Gemma3(b)
+        }
+        other => {
+            return Err(format!("unsupported GGUF architecture `{other}`"));
+        }
+    };
+
+    let system_kv_tokens = match &backend {
+        LoadedBackend::Gemma3(b) => b.system_kv_tokens(),
+        LoadedBackend::Gemma4 {
+            system_kv_tokens, ..
+        } => *system_kv_tokens,
+    };
+
+    let info = ModelRuntimeInfo {
+        loaded: true,
+        arch,
+        model_path: path.display().to_string(),
+        quantized_format: quant_format,
+        pinned_idle_cpus,
+        system_kv_tokens,
+    };
+
+    Ok((
+        WorkerState {
+            tokenizer,
+            masker,
+            backend,
+        },
+        info,
+    ))
 }
 
 impl LlmConstrainedEngine for GemmaLlmHarness {
@@ -456,6 +499,44 @@ fn pin_current_thread_idle_2cores() -> Vec<usize> {
     pinned
 }
 
+/// Best-effort fallback: if a prior caller in the same process (e.g. a sibling unit test)
+/// initialized `candle-bp-*` threads before `GemmaLlmHarness::load_from_path`, ensure those
+/// barrier-pool threads are also constrained to `pinned_cpus` and `SCHED_IDLE`.
+fn enforce_candle_bp_idle(pinned_cpus: &[usize]) {
+    if pinned_cpus.is_empty() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir("/proc/self/task") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(tid_str) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Ok(tid) = tid_str.parse::<libc::pid_t>() else {
+            continue;
+        };
+        let comm_path = entry.path().join("comm");
+        let Ok(comm) = std::fs::read_to_string(comm_path) else {
+            continue;
+        };
+        if comm.trim().starts_with("candle-bp-") {
+            // SAFETY: `tid` is a live kernel thread ID in `/proc/self/task`; POD structs are zeroed before syscalls.
+            unsafe {
+                let mut set: libc::cpu_set_t = std::mem::zeroed();
+                libc::CPU_ZERO(&mut set);
+                for &cpu in pinned_cpus {
+                    libc::CPU_SET(cpu, &mut set);
+                }
+                let _ = libc::sched_setaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &set);
+                let mut param: libc::sched_param = std::mem::zeroed();
+                param.sched_priority = 0;
+                let _ = libc::sched_setscheduler(tid, libc::SCHED_IDLE, &param);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,5 +582,36 @@ mod tests {
         let reparsed: SysAdminTool = serde_json::from_str(&outcome.raw_json).unwrap();
         assert_eq!(reparsed, outcome.tool);
         assert!(outcome.tool.validate().is_ok());
+
+        // Verify `gemma-infer` and any `candle-bp-*` threads are pinned to <=2 CPUs and SCHED_IDLE.
+        for entry in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+            let tid: libc::pid_t = entry.file_name().to_str().unwrap().parse().unwrap();
+            let comm = std::fs::read_to_string(entry.path().join("comm")).unwrap();
+            let comm = comm.trim();
+            if comm == "gemma-infer" || comm.starts_with("candle-bp-") {
+                // SAFETY: `tid` is an active thread in `/proc/self/task`.
+                let policy = unsafe { libc::sched_getscheduler(tid) };
+                assert_eq!(
+                    policy, libc::SCHED_IDLE,
+                    "thread `{comm}` (tid={tid}) policy={policy}, expected SCHED_IDLE ({})",
+                    libc::SCHED_IDLE
+                );
+                // SAFETY: `set` is zeroed POD `cpu_set_t` passed to `sched_getaffinity`.
+                let allowed_count = unsafe {
+                    let mut set: libc::cpu_set_t = std::mem::zeroed();
+                    assert_eq!(
+                        libc::sched_getaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &mut set),
+                        0
+                    );
+                    (0..libc::CPU_SETSIZE as usize)
+                        .filter(|&c| libc::CPU_ISSET(c, &set))
+                        .count()
+                };
+                assert!(
+                    (1..=2).contains(&allowed_count),
+                    "thread `{comm}` (tid={tid}) allowed_cpus={allowed_count}, expected 1..=2"
+                );
+            }
+        }
     }
 }

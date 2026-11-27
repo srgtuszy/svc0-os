@@ -6,6 +6,7 @@
 
 use rustix::fd::{AsRawFd, OwnedFd};
 use rustix::fs::{open, Mode, OFlags};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -33,6 +34,21 @@ struct WatchdogState {
 #[derive(Debug)]
 pub struct WatchdogDriver {
     state: Mutex<WatchdogState>,
+    allow_hardware: AtomicBool,
+    probe_pause_depth: AtomicUsize,
+}
+
+/// RAII guard that pauses background monitor watchdog petting while a
+/// `Reversible` `health_probe` is executing.
+#[derive(Debug)]
+pub struct ProbePetPauseGuard<'a> {
+    driver: &'a WatchdogDriver,
+}
+
+impl Drop for ProbePetPauseGuard<'_> {
+    fn drop(&mut self) {
+        self.driver.probe_pause_depth.fetch_sub(1, Ordering::Release);
+    }
 }
 
 impl Default for WatchdogDriver {
@@ -45,27 +61,25 @@ impl WatchdogDriver {
     /// Attempt to open `/dev/watchdog` (`O_WRONLY | O_CLOEXEC`) and configure its timeout.
     /// Falls back gracefully to software-timer mode if `/dev/watchdog` is absent or inaccessible.
     pub fn open_or_software(timeout_secs: u32) -> Self {
-        let fd = open(
-            "/dev/watchdog",
-            OFlags::WRONLY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .ok();
+        let driver = Self::lazy(timeout_secs);
+        let _ = driver.ensure_opened();
+        driver
+    }
 
-        let driver = Self {
+    /// Construct a handle that stays in software mode until [`WatchdogDriver::ensure_opened`]
+    /// is invoked (e.g., when background monitors are started).
+    pub fn lazy(timeout_secs: u32) -> Self {
+        Self {
             state: Mutex::new(WatchdogState {
-                fd,
+                fd: None,
                 timeout_secs,
                 last_pet: Instant::now(),
                 pet_count: 0,
                 disarmed: false,
             }),
-        };
-
-        if driver.is_hardware() {
-            let _ = driver.set_timeout(timeout_secs);
+            allow_hardware: AtomicBool::new(true),
+            probe_pause_depth: AtomicUsize::new(0),
         }
-        driver
     }
 
     /// Construct a software-only watchdog handle (never touches `/dev/watchdog`).
@@ -78,6 +92,8 @@ impl WatchdogDriver {
                 pet_count: 0,
                 disarmed: false,
             }),
+            allow_hardware: AtomicBool::new(false),
+            probe_pause_depth: AtomicUsize::new(0),
         }
     }
 
@@ -91,7 +107,49 @@ impl WatchdogDriver {
                 pet_count: 0,
                 disarmed: false,
             }),
+            allow_hardware: AtomicBool::new(true),
+            probe_pause_depth: AtomicUsize::new(0),
         }
+    }
+
+    /// Lazily open `/dev/watchdog` (`O_WRONLY | O_CLOEXEC`) if hardware access is allowed
+    /// and the device has not yet been opened or disarmed.
+    pub fn ensure_opened(&self) -> Result<(), String> {
+        if !self.allow_hardware.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let configured_timeout = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| "watchdog mutex poisoned".to_string())?;
+            if guard.disarmed || guard.fd.is_some() {
+                return Ok(());
+            }
+            guard.fd = open(
+                "/dev/watchdog",
+                OFlags::WRONLY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .ok();
+            if guard.fd.is_none() {
+                return Ok(());
+            }
+            guard.timeout_secs
+        };
+        let _ = self.set_timeout(configured_timeout);
+        Ok(())
+    }
+
+    /// Pause background monitor watchdog petting for the lifetime of the returned guard.
+    pub fn pause_background_petting(&self) -> ProbePetPauseGuard<'_> {
+        self.probe_pause_depth.fetch_add(1, Ordering::AcqRel);
+        ProbePetPauseGuard { driver: self }
+    }
+
+    /// Returns `true` while a `Reversible` `health_probe` has paused background petting.
+    pub fn is_background_petting_paused(&self) -> bool {
+        self.probe_pause_depth.load(Ordering::Acquire) > 0
     }
 
     /// Returns `true` if backed by an open `/dev/watchdog` file descriptor.
@@ -265,5 +323,22 @@ mod tests {
         // Write end is now closed, so subsequent read observes EOF (0 bytes).
         let eof = rustix::io::read(&rx, &mut buf).expect("read eof");
         assert_eq!(eof, 0);
+    }
+
+    #[test]
+    fn probe_pause_guard_toggles_and_restores_on_drop() {
+        let wd = WatchdogDriver::lazy(10);
+        assert!(!wd.is_hardware());
+        assert!(!wd.is_background_petting_paused());
+        {
+            let _g1 = wd.pause_background_petting();
+            assert!(wd.is_background_petting_paused());
+            {
+                let _g2 = wd.pause_background_petting();
+                assert!(wd.is_background_petting_paused());
+            }
+            assert!(wd.is_background_petting_paused());
+        }
+        assert!(!wd.is_background_petting_paused());
     }
 }

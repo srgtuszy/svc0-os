@@ -24,12 +24,21 @@ pub const EVENT_RING_CAPACITY: usize = 64;
 pub const BROADCAST_CAPACITY: usize = 64;
 /// Periodic PSI fallback poll interval (ensures `< 1s` detection of `!chaos memhog`).
 pub const PSI_POLL_INTERVAL_MS: u64 = 500;
-/// Minimum PSI `some avg10` percentage required to raise a spike alert.
+/// Minimum PSI `some avg10` percentage required to raise a Memory/IO spike alert.
 pub const PSI_SOME_AVG10_THRESHOLD: f32 = 0.5;
-/// Minimum 500ms `some total` microsecond jump required to raise a spike alert.
+/// Minimum 500ms `some total` microsecond jump required to raise a Memory/IO spike alert.
 pub const PSI_SOME_TOTAL_DELTA_US: u64 = 25_000;
-/// Default deduplication cooldown per PSI resource.
+/// Minimum PSI `some avg10` percentage required to raise a CPU spike alert
+/// (raised above Memory/IO so 2-core `SCHED_IDLE` LLM inference does not spam `[reflex]`).
+pub const CPU_PSI_SOME_AVG10_THRESHOLD: f32 = 5.0;
+/// Minimum 500ms `some total` microsecond jump required to raise a CPU spike alert.
+pub const CPU_PSI_SOME_TOTAL_DELTA_US: u64 = 250_000;
+/// Default deduplication cooldown for Memory/IO PSI resources.
 pub const PSI_ALERT_COOLDOWN: Duration = Duration::from_secs(2);
+/// Default deduplication cooldown for CPU PSI alerts in the background monitor.
+pub const CPU_PSI_ALERT_COOLDOWN: Duration = Duration::from_secs(10);
+/// Read buffer size for `/dev/kmsg` (matches Linux `CONSOLE_EXT_LOG_MAX` = 8192).
+pub const KMSG_READ_BUF_SIZE: usize = 8192;
 
 const TOKEN_STOP: u64 = 1;
 const TOKEN_KMSG: u64 = 2;
@@ -40,6 +49,7 @@ const TOKEN_PSI_MEM: u64 = 6;
 const TOKEN_PSI_IO: u64 = 7;
 
 const PSI_TRIGGER_BYTES: &[u8] = b"some 50000 1000000\0";
+const CPU_PSI_TRIGGER_BYTES: &[u8] = b"some 250000 1000000\0";
 
 /// Thread-safe bounded ring buffer + live broadcast hub for [`KernelEvent`].
 #[derive(Debug)]
@@ -216,6 +226,7 @@ struct PsiResourceState {
 #[derive(Debug)]
 pub struct PsiTracker {
     cooldown: Duration,
+    cpu_cooldown: Duration,
     cpu: PsiResourceState,
     memory: PsiResourceState,
     io: PsiResourceState,
@@ -223,7 +234,13 @@ pub struct PsiTracker {
 
 impl Default for PsiTracker {
     fn default() -> Self {
-        Self::new(PSI_ALERT_COOLDOWN)
+        Self {
+            cooldown: PSI_ALERT_COOLDOWN,
+            cpu_cooldown: CPU_PSI_ALERT_COOLDOWN,
+            cpu: PsiResourceState::default(),
+            memory: PsiResourceState::default(),
+            io: PsiResourceState::default(),
+        }
     }
 }
 
@@ -231,6 +248,7 @@ impl PsiTracker {
     pub fn new(cooldown: Duration) -> Self {
         Self {
             cooldown,
+            cpu_cooldown: cooldown,
             cpu: PsiResourceState::default(),
             memory: PsiResourceState::default(),
             io: PsiResourceState::default(),
@@ -245,10 +263,25 @@ impl PsiTracker {
         sample: PsiSample,
         now: Instant,
     ) -> Option<KernelEvent> {
-        let state = match resource {
-            PsiResource::Cpu => &mut self.cpu,
-            PsiResource::Memory => &mut self.memory,
-            PsiResource::Io => &mut self.io,
+        let (state, avg_thresh, delta_thresh, res_cooldown) = match resource {
+            PsiResource::Cpu => (
+                &mut self.cpu,
+                CPU_PSI_SOME_AVG10_THRESHOLD,
+                CPU_PSI_SOME_TOTAL_DELTA_US,
+                self.cpu_cooldown,
+            ),
+            PsiResource::Memory => (
+                &mut self.memory,
+                PSI_SOME_AVG10_THRESHOLD,
+                PSI_SOME_TOTAL_DELTA_US,
+                self.cooldown,
+            ),
+            PsiResource::Io => (
+                &mut self.io,
+                PSI_SOME_AVG10_THRESHOLD,
+                PSI_SOME_TOTAL_DELTA_US,
+                self.cooldown,
+            ),
         };
 
         let delta_us = state
@@ -257,15 +290,14 @@ impl PsiTracker {
             .unwrap_or(0);
         state.prev_some_total_us = Some(sample.some_total_us);
 
-        let is_spike = sample.some_avg10 >= PSI_SOME_AVG10_THRESHOLD
-            || delta_us >= PSI_SOME_TOTAL_DELTA_US;
+        let is_spike = sample.some_avg10 >= avg_thresh || delta_us >= delta_thresh;
         if !is_spike {
             return None;
         }
 
         let cooldown_ok = state
             .last_alert
-            .map(|last| now.duration_since(last) >= self.cooldown)
+            .map(|last| now.duration_since(last) >= res_cooldown)
             .unwrap_or(true);
         if !cooldown_ok {
             return None;
@@ -341,7 +373,7 @@ pub fn spawn_epoll_monitor(
         );
     }
 
-    let psi_cpu_fd = open_psi_trigger("/proc/pressure/cpu");
+    let psi_cpu_fd = open_psi_trigger("/proc/pressure/cpu", CPU_PSI_TRIGGER_BYTES);
     if let Some(ref fd) = psi_cpu_fd {
         let _ = epoll::add(
             &epoll_fd,
@@ -351,7 +383,7 @@ pub fn spawn_epoll_monitor(
         );
     }
 
-    let psi_mem_fd = open_psi_trigger("/proc/pressure/memory");
+    let psi_mem_fd = open_psi_trigger("/proc/pressure/memory", PSI_TRIGGER_BYTES);
     if let Some(ref fd) = psi_mem_fd {
         let _ = epoll::add(
             &epoll_fd,
@@ -361,7 +393,7 @@ pub fn spawn_epoll_monitor(
         );
     }
 
-    let psi_io_fd = open_psi_trigger("/proc/pressure/io");
+    let psi_io_fd = open_psi_trigger("/proc/pressure/io", PSI_TRIGGER_BYTES);
     if let Some(ref fd) = psi_io_fd {
         let _ = epoll::add(
             &epoll_fd,
@@ -371,15 +403,14 @@ pub fn spawn_epoll_monitor(
         );
     }
 
-    let timer_fd = create_psi_timerfd();
-    if let Some(ref fd) = timer_fd {
-        let _ = epoll::add(
-            &epoll_fd,
-            fd,
-            epoll::EventData::new_u64(TOKEN_TIMER),
-            epoll::EventFlags::IN,
-        );
-    }
+    let timer_fd = create_psi_timerfd()?;
+    epoll::add(
+        &epoll_fd,
+        &timer_fd,
+        epoll::EventData::new_u64(TOKEN_TIMER),
+        epoll::EventFlags::IN,
+    )
+    .map_err(|e| format!("epoll_add timer_fd failed: {e}"))?;
 
     let thread = std::thread::Builder::new()
         .name("kernel-reflex-epoll".to_string())
@@ -454,25 +485,25 @@ fn open_uevent_netlink() -> Option<OwnedFd> {
     Some(owned_fd)
 }
 
-fn open_psi_trigger(path: &str) -> Option<OwnedFd> {
+fn open_psi_trigger(path: &str, trigger_bytes: &[u8]) -> Option<OwnedFd> {
     let fd = open(
         path,
         OFlags::RDWR | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .ok()?;
-    if rustix::io::write(&fd, PSI_TRIGGER_BYTES).is_err() {
+    if rustix::io::write(&fd, trigger_bytes).is_err() {
         return None;
     }
     Some(fd)
 }
 
-fn create_psi_timerfd() -> Option<OwnedFd> {
+fn create_psi_timerfd() -> Result<OwnedFd, String> {
     let fd = timerfd_create(
         TimerfdClockId::Monotonic,
         TimerfdFlags::NONBLOCK | TimerfdFlags::CLOEXEC,
     )
-    .ok()?;
+    .map_err(|e| format!("timerfd_create failed: {e}"))?;
     let interval_ns = (PSI_POLL_INTERVAL_MS * 1_000_000) as _;
     let spec = Itimerspec {
         it_interval: Timespec {
@@ -484,8 +515,9 @@ fn create_psi_timerfd() -> Option<OwnedFd> {
             tv_nsec: interval_ns,
         },
     };
-    timerfd_settime(&fd, TimerfdTimerFlags::empty(), &spec).ok()?;
-    Some(fd)
+    timerfd_settime(&fd, TimerfdTimerFlags::empty(), &spec)
+        .map_err(|e| format!("timerfd_settime failed: {e}"))?;
+    Ok(fd)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -499,11 +531,11 @@ fn run_epoll_loop(
     psi_cpu_fd: Option<OwnedFd>,
     psi_mem_fd: Option<OwnedFd>,
     psi_io_fd: Option<OwnedFd>,
-    timer_fd: Option<OwnedFd>,
+    timer_fd: OwnedFd,
 ) {
     let mut events = epoll::EventVec::with_capacity(16);
     let mut psi_tracker = PsiTracker::default();
-    let mut read_buf = [0u8; 4096];
+    let mut read_buf = [0u8; KMSG_READ_BUF_SIZE];
     let mut timer_ticks: u64 = 0;
 
     loop {
@@ -536,17 +568,15 @@ fn run_epoll_loop(
                     check_psi_resource(PsiResource::Io, &mut psi_tracker, &hub);
                 }
                 TOKEN_TIMER => {
-                    if let Some(ref fd) = timer_fd {
-                        let mut tick_buf = [0u8; 8];
-                        let _ = rustix::io::read(fd, &mut tick_buf);
-                    }
+                    let mut tick_buf = [0u8; 8];
+                    let _ = rustix::io::read(&timer_fd, &mut tick_buf);
                     check_psi_resource(PsiResource::Memory, &mut psi_tracker, &hub);
                     check_psi_resource(PsiResource::Cpu, &mut psi_tracker, &hub);
                     check_psi_resource(PsiResource::Io, &mut psi_tracker, &hub);
                     timer_ticks = timer_ticks.wrapping_add(1);
                     if timer_ticks % 4 == 0 {
                         if let Some(ref wd) = watchdog {
-                            if !wd.is_disarmed() {
+                            if !wd.is_disarmed() && !wd.is_background_petting_paused() {
                                 let _ = wd.pet();
                             }
                         }
@@ -572,6 +602,10 @@ fn drain_kmsg(fd: &OwnedFd, hub: &EventHub, buf: &mut [u8]) {
             }
             Err(Errno::AGAIN) => break,
             Err(Errno::PIPE) => continue,
+            Err(Errno::INVAL) => {
+                let _ = seek(fd, SeekFrom::End(0));
+                break;
+            }
             Err(_) => break,
         }
     }
@@ -732,10 +766,21 @@ mod tests {
             .observe_sample(PsiResource::Memory, high_avg, t0 + Duration::from_millis(3100))
             .is_some());
 
-        // Independent resource (CPU) is not blocked by Memory cooldown
+        // Moderate CPU PSI (e.g. 2-core SCHED_IDLE LLM inference at 0.75%) is suppressed
         assert!(tracker
             .observe_sample(PsiResource::Cpu, cpu, t0 + Duration::from_millis(1100))
+            .is_none());
+
+        // High CPU PSI (>= CPU_PSI_SOME_AVG10_THRESHOLD) still fires independently of Memory cooldown
+        let cpu_heavy = PsiSample {
+            some_avg10: CPU_PSI_SOME_AVG10_THRESHOLD,
+            full_avg10: 0.0,
+            some_total_us: 600_000,
+        };
+        assert!(tracker
+            .observe_sample(PsiResource::Cpu, cpu_heavy, t0 + Duration::from_millis(1200))
             .is_some());
+        assert!(KMSG_READ_BUF_SIZE >= 8192);
     }
 
     #[test]

@@ -24,6 +24,7 @@ pub struct EpollReflexController {
     hub: Arc<EventHub>,
     watchdog: Arc<WatchdogDriver>,
     monitor: Mutex<Option<EpollMonitorHandle>>,
+    last_monitor_error: Mutex<Option<String>>,
     settle_delay: Mutex<Duration>,
 }
 
@@ -34,14 +35,15 @@ impl Default for EpollReflexController {
 }
 
 impl EpollReflexController {
-    /// Construct a new controller backed by `/dev/watchdog` (or software fallback).
+    /// Construct a new controller. `/dev/watchdog` is opened lazily inside
+    /// [`EpollReflexController::start_background_monitors`] once the keepalive
+    /// monitor thread is confirmed running.
     pub fn new() -> Self {
         Self {
             hub: Arc::new(EventHub::new()),
-            watchdog: Arc::new(WatchdogDriver::open_or_software(
-                DEFAULT_WATCHDOG_TIMEOUT_SECS,
-            )),
+            watchdog: Arc::new(WatchdogDriver::lazy(DEFAULT_WATCHDOG_TIMEOUT_SECS)),
             monitor: Mutex::new(None),
+            last_monitor_error: Mutex::new(None),
             settle_delay: Mutex::new(DEFAULT_REVERSIBLE_SETTLE_DELAY),
         }
     }
@@ -52,6 +54,7 @@ impl EpollReflexController {
             hub: Arc::new(EventHub::new()),
             watchdog: Arc::new(WatchdogDriver::software_only(timeout_secs)),
             monitor: Mutex::new(None),
+            last_monitor_error: Mutex::new(None),
             settle_delay: Mutex::new(DEFAULT_REVERSIBLE_SETTLE_DELAY),
         }
     }
@@ -69,19 +72,47 @@ impl EpollReflexController {
         }
     }
 
-    /// Start the background `epoll` monitor thread if not already running.
+    /// Start the background `epoll` monitor thread if not already running, surfacing
+    /// any startup failure as a [`KernelEvent::KernelLogAlert`] and via
+    /// [`EpollReflexController::last_monitor_error`].
     pub fn start_background_monitors(&self) {
-        let Ok(mut guard) = self.monitor.lock() else {
-            return;
-        };
+        if let Err(err) = self.try_start_background_monitors() {
+            if let Ok(mut e) = self.last_monitor_error.lock() {
+                *e = Some(err.clone());
+            }
+            self.hub.push(KernelEvent::KernelLogAlert {
+                level: 3,
+                seq: 0,
+                message: format!("kernel-reflex monitor failed to start: {err}"),
+            });
+        }
+    }
+
+    /// Fallible variant of [`EpollReflexController::start_background_monitors`].
+    /// Opens `/dev/watchdog` only after the `epoll` + `timerfd` monitor thread is running.
+    pub fn try_start_background_monitors(&self) -> Result<(), String> {
+        let mut guard = self
+            .monitor
+            .lock()
+            .map_err(|_| "monitor mutex poisoned".to_string())?;
         if guard.is_some() {
-            return;
+            return Ok(());
         }
-        if let Ok(handle) =
-            spawn_epoll_monitor(Arc::clone(&self.hub), Some(Arc::clone(&self.watchdog)))
-        {
-            *guard = Some(handle);
+        let handle = spawn_epoll_monitor(Arc::clone(&self.hub), Some(Arc::clone(&self.watchdog)))?;
+        *guard = Some(handle);
+        drop(guard);
+        if let Ok(mut e) = self.last_monitor_error.lock() {
+            *e = None;
         }
+        self.watchdog.ensure_opened()
+    }
+
+    /// Returns the most recent background monitor startup error, if any.
+    pub fn last_monitor_error(&self) -> Option<String> {
+        self.last_monitor_error
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
     }
 
     /// Subscribe to live [`KernelEvent`] broadcasts.
@@ -170,12 +201,16 @@ impl ReflexController for EpollReflexController {
                 }
 
                 if let Some(snap) = snapshot {
-                    let delay = self.settle_delay();
-                    if !delay.is_zero() {
-                        std::thread::sleep(delay);
-                    }
+                    let probe_result = {
+                        let _pause_guard = self.watchdog.pause_background_petting();
+                        let delay = self.settle_delay();
+                        if !delay.is_zero() {
+                            std::thread::sleep(delay);
+                        }
+                        executor.health_probe(&snap)
+                    };
 
-                    if let Err(probe_error) = executor.health_probe(&snap) {
+                    if let Err(probe_error) = probe_result {
                         let restored_summary = match executor.restore_snapshot(&snap) {
                             Ok(summary) => summary,
                             Err(restore_err) => format!("rollback failed: {restore_err}"),
@@ -451,9 +486,12 @@ mod tests {
     fn background_monitor_lifecycle_and_synthetic_events() {
         let controller = EpollReflexController::with_software_watchdog(10);
         let mut rx = controller.subscribe();
-        controller.start_background_monitors();
+        controller
+            .try_start_background_monitors()
+            .expect("start monitor");
         // Idempotent second start
         controller.start_background_monitors();
+        assert!(controller.last_monitor_error().is_none());
 
         let synthetic = KernelEvent::Uevent {
             action: "change".into(),
@@ -465,5 +503,55 @@ mod tests {
         let received = rx.try_recv().expect("synthetic broadcast");
         assert_eq!(received, synthetic);
         // Dropping `controller` signals `stop_fd` and joins the epoll thread cleanly.
+    }
+
+    #[test]
+    fn new_defers_watchdog_open_and_probe_pauses_background_petting() {
+        struct ProbePauseCheckExecutor<'a> {
+            controller: &'a EpollReflexController,
+            paused_during_probe: std::sync::atomic::AtomicBool,
+        }
+        impl SyscallExecutor for ProbePauseCheckExecutor<'_> {
+            fn execute(&self, tool: &SysAdminTool) -> ToolResult {
+                ToolResult::success(tool, 1, ToolOutput::Mutated { summary: "ok".into() })
+            }
+            fn snapshot_before(&self, _t: &SysAdminTool) -> Result<Option<StateSnapshot>, String> {
+                Ok(Some(StateSnapshot::Sysctl {
+                    key: "net.ipv4.ip_forward".into(),
+                    previous_value: "0".into(),
+                }))
+            }
+            fn restore_snapshot(&self, _s: &StateSnapshot) -> Result<String, String> {
+                Ok("restored".into())
+            }
+            fn health_probe(&self, _s: &StateSnapshot) -> Result<(), String> {
+                let paused = self.controller.watchdog().is_background_petting_paused();
+                self.paused_during_probe.store(paused, Ordering::SeqCst);
+                Ok(())
+            }
+            fn describe_pid(&self, _pid: u32) -> Option<ProcessSummary> {
+                None
+            }
+        }
+
+        let lazy_ctl = EpollReflexController::new().with_settle_delay(Duration::ZERO);
+        assert!(!lazy_ctl.watchdog().is_hardware());
+        assert!(!lazy_ctl.watchdog().is_background_petting_paused());
+
+        let exec = ProbePauseCheckExecutor {
+            controller: &lazy_ctl,
+            paused_during_probe: std::sync::atomic::AtomicBool::new(false),
+        };
+        let out = lazy_ctl.execute_guarded(
+            &SysAdminTool::WriteSysctl {
+                key: "net.ipv4.ip_forward".into(),
+                value: "1".into(),
+            },
+            &exec,
+            false,
+        );
+        assert!(matches!(out, GuardedExecutionOutcome::Executed(r) if r.ok));
+        assert!(exec.paused_during_probe.load(Ordering::SeqCst));
+        assert!(!lazy_ctl.watchdog().is_background_petting_paused());
     }
 }

@@ -1015,29 +1015,52 @@ impl ModelWeights {
 
             let total_kv_len = k.dim(2)?;
             let n_rep = layer.n_head / layer.n_head_kv;
-            let k_rep = repeat_kv(k, n_rep)?.contiguous()?;
-            let v_rep = repeat_kv(v, n_rep)?.contiguous()?;
 
-            // Gemma 4 attention uses `scale = 1.0` because Q and K are both RMS-normalized.
-            let mut attn_weights = q.matmul(&k_rep.transpose(2, 3)?)?;
+            let attn_out = if seq_len == 1 && layer.n_head_kv == 1 {
+                // Zero-copy GQA fast path: fold `n_head` into M dimension of a single batched GEMM,
+                // avoiding 35x `repeat_kv().contiguous()` copies per decoded token.
+                let q_g = q.reshape((b_sz, 1, layer.n_head, layer.head_dim))?;
+                let mut attn_weights = q_g.matmul(&k.transpose(2, 3)?)?;
+                if let Some(mask) = prepare_gemma4_mask(
+                    b_sz,
+                    1,
+                    total_kv_len,
+                    index_pos,
+                    layer.is_swa.then_some(layer.sliding_window),
+                    device,
+                )? {
+                    attn_weights = attn_weights.broadcast_add(&mask)?;
+                }
+                let attn_probs = candle_nn::ops::softmax_last_dim(&attn_weights)?;
+                attn_probs
+                    .matmul(&v)?
+                    .reshape((b_sz, 1, layer.n_head * layer.head_dim))?
+                    .apply(&layer.attn_output)?
+            } else {
+                let k_rep = repeat_kv(k, n_rep)?.contiguous()?;
+                let v_rep = repeat_kv(v, n_rep)?.contiguous()?;
 
-            if let Some(mask) = prepare_gemma4_mask(
-                b_sz,
-                seq_len,
-                total_kv_len,
-                index_pos,
-                layer.is_swa.then_some(layer.sliding_window),
-                device,
-            )? {
-                attn_weights = attn_weights.broadcast_add(&mask)?;
-            }
+                // Gemma 4 attention uses `scale = 1.0` because Q and K are both RMS-normalized.
+                let mut attn_weights = q.matmul(&k_rep.transpose(2, 3)?)?;
 
-            let attn_probs = candle_nn::ops::softmax_last_dim(&attn_weights)?;
-            let attn_out = attn_probs
-                .matmul(&v_rep)?
-                .transpose(1, 2)?
-                .reshape((b_sz, seq_len, layer.n_head * layer.head_dim))?
-                .apply(&layer.attn_output)?;
+                if let Some(mask) = prepare_gemma4_mask(
+                    b_sz,
+                    seq_len,
+                    total_kv_len,
+                    index_pos,
+                    layer.is_swa.then_some(layer.sliding_window),
+                    device,
+                )? {
+                    attn_weights = attn_weights.broadcast_add(&mask)?;
+                }
+
+                let attn_probs = candle_nn::ops::softmax_last_dim(&attn_weights)?;
+                attn_probs
+                    .matmul(&v_rep)?
+                    .transpose(1, 2)?
+                    .reshape((b_sz, seq_len, layer.n_head * layer.head_dim))?
+                    .apply(&layer.attn_output)?
+            };
             let attn_out = layer.post_attention_norm.forward(&attn_out)?;
             let attn_res = (&inp_l + attn_out)?;
 
@@ -1351,5 +1374,23 @@ mod tests {
         // Verify softcapping bounds (-30.0..=30.0) and finite values
         let vals = logits2.squeeze(0).unwrap().to_vec1::<f32>().unwrap();
         assert!(vals.iter().all(|v| v.is_finite() && v.abs() <= 30.0001));
+    }
+
+    #[test]
+    fn profile_real_gemma4_e2b_decode_if_present() {
+        if std::env::var("SVC0_RUN_GEMMA4_TEST").as_deref() != Ok("1") {
+            return;
+        }
+        let path = PathBuf::from("/home/srgtuszy/projects/svc0-os/artifacts/models/gemma4/model.gguf");
+        if !path.exists() {
+            return;
+        }
+        let harness = crate::GemmaLlmHarness::load_from_path(&path).expect("load Gemma 4 E2B");
+        let info = crate::LlmConstrainedEngine::model_info(&harness);
+        eprintln!("Gemma 4 E2B loaded: {info:?}");
+        for p in ["how much memory is free?", "show network interfaces"] {
+            let res = crate::LlmConstrainedEngine::infer_tool(&harness, p, &[]).expect("infer");
+            eprintln!("Gemma 4 E2B `{p}` -> {} ({} tok, {}ms, {:.2} tok/s)", res.raw_json, res.generated_tokens, res.elapsed_ms, res.tokens_per_sec);
+        }
     }
 }

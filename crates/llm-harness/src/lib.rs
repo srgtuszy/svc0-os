@@ -28,10 +28,27 @@ use std::path::Path;
 use std::sync::{mpsc, Arc, Mutex, Once};
 use std::time::Instant;
 
-use gemma3_backend::{Gemma3Backend, STATIC_SYSTEM_PROMPT};
+use gemma3_backend::Gemma3Backend;
 use grammar::SysAdminToolMasker;
 use quantized_gemma4::ModelWeights as Gemma4Weights;
 use tokenizer::GemmaTokenizer;
+
+/// Compact ~160-token system prompt for Gemma 4 E2B (keeps warmup fast and routing accurate).
+const GEMMA4_SYSTEM_PROMPT: &str = "\
+Map the Linux admin request to ONE JSON SysAdminTool:\n\
+- top processes by memory/CPU: {\"tool\":\"list_processes\",\"limit\":10}\n\
+- RAM/memory stats: {\"tool\":\"get_memory_stats\"}\n\
+- disk/storage space: {\"tool\":\"get_disk_usage\",\"path\":\"/models\"}\n\
+- network interfaces/IPs: {\"tool\":\"list_net_interfaces\"}\n\
+- CPU/mem/IO PSI pressure: {\"tool\":\"get_psi_pressure\"}\n\
+- kernel dmesg/kmsg logs: {\"tool\":\"read_kernel_logs\",\"lines\":15}\n\
+- CPU governor/thermals: {\"tool\":\"get_hardware_telemetry\"}\n\
+- interface up/down/MTU: {\"tool\":\"set_link_state\",\"iface\":\"eth0\",\"up\":false}\n\
+- set CPU governor: {\"tool\":\"set_cpu_governor\",\"governor\":\"performance\"}\n\
+- set sysctl: {\"tool\":\"write_sysctl\",\"key\":\"vm.swappiness\",\"value\":\"10\"}\n\
+- kill PID: {\"tool\":\"kill_process\",\"pid\":42,\"signal\":\"SIGKILL\"}\n\
+- reboot/poweroff: {\"tool\":\"system_reboot\",\"mode\":\"power_off\"}\n\
+Reply with ONLY raw JSON.";
 
 pub const DEFAULT_MODEL_PATH: &str = "/models/model.gguf";
 const DEFAULT_MAX_GEN_TOKENS: usize = 64;
@@ -216,7 +233,7 @@ fn load_worker_state(
             let mut base_model =
                 Gemma4Weights::from_gguf(mmap.clone(), &ct, &mut cursor, &Device::Cpu)
                     .map_err(|e| format!("failed to load gemma4 weights: {e}"))?;
-            let sys_text = tokenizer.format_user_prefix(STATIC_SYSTEM_PROMPT);
+            let sys_text = tokenizer.format_user_prefix(GEMMA4_SYSTEM_PROMPT);
             let sys_tokens = tokenizer.encode(&sys_text, tokenizer.add_bos_token());
             let system_kv_tokens = sys_tokens.len();
             let sys_tensor = Tensor::new(sys_tokens.as_slice(), &Device::Cpu)

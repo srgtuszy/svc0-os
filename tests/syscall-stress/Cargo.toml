@@ -1,0 +1,14 @@
+[package]
+name = "verifier-syscall-stress"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Adversarial black-box tests for crates/syscall-tools (owned by @verifier)."
+
+# Standalone workspace so verifier tests never require edits to the root Cargo.toml.
+[workspace]
+
+[dependencies]
+abi-contract = { path = "../../crates/abi-contract" }
+syscall-tools = { path = "../../crates/syscall-tools" }
+libc = "0.2"

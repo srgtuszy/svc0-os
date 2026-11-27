@@ -14,7 +14,7 @@ fn pending_confirmation_is_cancelled_not_bypassed_by_other_commands() {
     let out = repl.handle_line("!auto on");
     assert!(!repl.has_pending_confirmation());
     assert!(out.output.contains("cancelled"), "{}", out.output);
-    assert!(!ctx.is_auto_approve(), "!auto on executed while a confirmation was pending");
+    assert!(!repl.is_auto_approve(), "!auto on executed while a confirmation was pending");
     assert!(exec.executed.lock().unwrap().is_empty());
     // Whitespace-padded / case variants of yes still confirm; "yess", "Y es" do not.
     for (answer, executes) in [(" YES ", true), ("y", true), ("yess", false), ("Y es", false), ("", false)] {
@@ -25,6 +25,22 @@ fn pending_confirmation_is_cancelled_not_bypassed_by_other_commands() {
         assert!(!repl.has_pending_confirmation());
         assert_eq!(!exec.executed.lock().unwrap().is_empty(), executes, "answer {answer:?}");
     }
+}
+
+#[test]
+fn auto_mode_in_one_session_never_leaks_into_another() {
+    let (ctx, exec, _sys) = real_gate_context(SysAdminTool::GetMemoryStats);
+    let mut remote = ReplSession::new(ctx.clone());
+    let mut uart = ReplSession::new(ctx.clone());
+    remote.handle_line("!auto on");
+    let out = uart.handle_line("!kill 4242 SIGKILL");
+    assert!(uart.has_pending_confirmation(), "auto leaked across sessions: {}", out.output);
+    assert!(exec.executed.lock().unwrap().is_empty());
+    uart.handle_line("n");
+    // A fresh session (e.g. new SSH connection) also starts with auto OFF.
+    let mut fresh = ReplSession::new(ctx);
+    fresh.handle_line("!kill 4242 SIGKILL");
+    assert!(fresh.has_pending_confirmation());
 }
 
 #[test]

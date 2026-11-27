@@ -183,7 +183,8 @@ def main():
                   what="kernel.core_pattern denied")
         checks.append("sysctl-allow/deny")
 
-        vm.send("A" * 10000)
+        # Starts with "!" so the (tty-truncated) line is a Tier-0 parse error, not a 4 KB Tier-1 prompt.
+        vm.send("!" + "A" * 10000)
         vm.expect("!ping", r"PONG pid=1\b", 20, "PONG after hostile oversized line")
         checks.append("hostile-line")
 

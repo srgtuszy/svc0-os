@@ -1,0 +1,14 @@
+[package]
+name = "verifier-reflex-stress"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Adversarial black-box stress tests for crates/kernel-reflex (owned by @verifier)."
+
+# Standalone workspace so verifier tests never require edits to the root Cargo.toml.
+[workspace]
+
+[dependencies]
+abi-contract = { path = "../../crates/abi-contract" }
+kernel-reflex = { path = "../../crates/kernel-reflex" }
+tokio = { version = "1", default-features = false, features = ["sync"] }

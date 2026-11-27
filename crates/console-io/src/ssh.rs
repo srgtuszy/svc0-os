@@ -23,6 +23,11 @@ use crate::uart::MAX_CONSOLE_LINE_BYTES;
 
 /// Default cap on concurrent SSH2 client connections to protect PID 1 FDs/memory.
 pub const DEFAULT_MAX_SSH_CONNECTIONS: usize = 8;
+/// Default pre-authentication grace period (`LoginGraceTime`) before disconnecting
+/// unauthenticated or slowloris TCP connections.
+pub const DEFAULT_LOGIN_GRACE_TIME: Duration = Duration::from_secs(10);
+/// Default idle timeout after authentication when no SSH channel is open.
+pub const DEFAULT_IDLE_NO_CHANNEL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Configuration for the embedded pure-Rust `sunset` SSH2 server.
 #[derive(Clone)]
@@ -36,6 +41,10 @@ pub struct SshServerConfig {
     pub allowed_users: Vec<String>,
     /// Maximum number of concurrent SSH2 connections permitted.
     pub max_connections: usize,
+    /// Maximum time allowed from TCP accept to completing SSH authentication.
+    pub login_grace_time: Duration,
+    /// Maximum time an authenticated connection may sit with zero open channels.
+    pub idle_no_channel_timeout: Duration,
 }
 
 impl SshServerConfig {
@@ -48,6 +57,8 @@ impl SshServerConfig {
             allow_any_auth: true,
             allowed_users: vec!["admin".to_string(), "root".to_string()],
             max_connections: DEFAULT_MAX_SSH_CONNECTIONS,
+            login_grace_time: DEFAULT_LOGIN_GRACE_TIME,
+            idle_no_channel_timeout: DEFAULT_IDLE_NO_CHANNEL_TIMEOUT,
         })
     }
 
@@ -110,6 +121,7 @@ pub async fn serve_ssh_on_listener(
 }
 
 enum ServerAction {
+    Authenticated,
     OpenChannel(sunset::ChanHandle),
     StartShell(ChanNum),
     StartExec(ChanNum, String),
@@ -174,14 +186,28 @@ async fn run_ssh_server_app<'a>(
         FuturesUnordered::new();
 
     let mut close_connection = false;
+    let mut authenticated = false;
+    let auth_deadline = tokio::time::sleep(config.login_grace_time);
+    tokio::pin!(auth_deadline);
 
     loop {
         tokio::select! {
             _ = net_done.notified() => {
                 break;
             }
+            _ = &mut auth_deadline, if !authenticated => {
+                // Pre-authentication LoginGraceTime expired (anti-slowloris guard).
+                break;
+            }
+            _ = tokio::time::sleep(config.idle_no_channel_timeout),
+                if authenticated && pending_channels.is_empty() && active_sessions.is_empty() => {
+                break;
+            }
             action_res = poll_next_server_action(server, config, &mut pty_channels) => {
                 match action_res {
+                    Ok(ServerAction::Authenticated) => {
+                        authenticated = true;
+                    }
                     Ok(ServerAction::OpenChannel(ch)) => {
                         let num = ch.num();
                         if let Ok(io) = server.stdio(ch).await {
@@ -235,7 +261,10 @@ async fn poll_next_server_action(
         let mut ph = ProgressHolder::new();
         let ev = server.progress(&mut ph).await?;
         match ev {
-            ServEvent::PollAgain | ServEvent::Authenticated => {}
+            ServEvent::PollAgain => {}
+            ServEvent::Authenticated => {
+                return Ok(ServerAction::Authenticated);
+            }
             ServEvent::Hostkeys(h) => {
                 h.hostkeys(&[&config.host_key])?;
             }
@@ -1126,6 +1155,47 @@ mod tests {
         assert!(transcript.contains("[console] line too long"));
         assert!(transcript.contains("PONG pid="));
 
+        server_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ssh_slowloris_preauth_timeout_releases_permits() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let mut config = SshServerConfig::new(addr).unwrap();
+        config.max_connections = 2;
+        config.login_grace_time = Duration::from_millis(150);
+
+        let (ctx, _exec, _reflex, _sys) = make_test_context(SysAdminTool::GetMemoryStats);
+        let (event_tx, _) = broadcast::channel(16);
+
+        let server_task = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                let _ = serve_ssh_on_listener(listener, config, ctx, event_tx).await;
+            }
+        });
+
+        // Hold 4 silent TCP sockets open simultaneously (exceeding max_connections=2).
+        let mut held_sockets = Vec::new();
+        for _ in 0..4 {
+            held_sockets.push(TcpStream::connect(addr).await.unwrap());
+        }
+
+        // Wait past login_grace_time so idle pre-auth permits are reclaimed even while
+        // the client keeps those sockets open.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let ping_out = tokio::time::timeout(
+            Duration::from_secs(5),
+            loopback_ssh_exec(addr, "!ping"),
+        )
+        .await
+        .expect("admin ssh_exec !ping timed out after slowloris grace period");
+        assert!(ping_out.contains("PONG pid="), "unexpected output: {ping_out}");
+
+        drop(held_sockets);
         server_task.abort();
     }
 }

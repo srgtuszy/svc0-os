@@ -1,0 +1,203 @@
+//! Hardware `/dev/watchdog` driver with software-timer fallback and Magic Close (`'V'`).
+//!
+//! Opens `/dev/watchdog` (`O_WRONLY | O_CLOEXEC`) when available on the target kernel
+//! (`i6300esb` on x86_64 QEMU, `sp805` on ARM64 QEMU, `TPS3851` on Stage-2 hardware),
+//! or operates in software-timer mode when `/dev/watchdog` is absent (e.g., host unit tests).
+
+use rustix::fd::{AsRawFd, OwnedFd};
+use rustix::fs::{open, Mode, OFlags};
+use std::sync::Mutex;
+use std::time::Instant;
+
+/// Linux `WDIOC_SETTIMEOUT` (`_IOWR('W', 6, int)`).
+pub const WDIOC_SETTIMEOUT: u32 = 0xc004_5706;
+/// Linux `WDIOC_KEEPALIVE` (`_IOR('W', 5, int)`).
+pub const WDIOC_KEEPALIVE: u32 = 0x8004_5705;
+/// Default hardware watchdog timeout in seconds.
+pub const DEFAULT_WATCHDOG_TIMEOUT_SECS: u32 = 10;
+
+#[derive(Debug)]
+struct WatchdogState {
+    fd: Option<OwnedFd>,
+    timeout_secs: u32,
+    last_pet: Instant,
+    pet_count: u64,
+    disarmed: bool,
+}
+
+/// Thread-safe `/dev/watchdog` driver with transparent software fallback.
+///
+/// Dropping this handle WITHOUT calling [`WatchdogDriver::disarm_magic_close`]
+/// closes `/dev/watchdog` without sending `'V'`, intentionally preserving the
+/// hardware dead-man's-switch reset if PID 1 aborts unexpectedly.
+#[derive(Debug)]
+pub struct WatchdogDriver {
+    state: Mutex<WatchdogState>,
+}
+
+impl Default for WatchdogDriver {
+    fn default() -> Self {
+        Self::open_or_software(DEFAULT_WATCHDOG_TIMEOUT_SECS)
+    }
+}
+
+impl WatchdogDriver {
+    /// Attempt to open `/dev/watchdog` (`O_WRONLY | O_CLOEXEC`) and configure its timeout.
+    /// Falls back gracefully to software-timer mode if `/dev/watchdog` is absent or inaccessible.
+    pub fn open_or_software(timeout_secs: u32) -> Self {
+        let fd = open(
+            "/dev/watchdog",
+            OFlags::WRONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok();
+
+        let driver = Self {
+            state: Mutex::new(WatchdogState {
+                fd,
+                timeout_secs,
+                last_pet: Instant::now(),
+                pet_count: 0,
+                disarmed: false,
+            }),
+        };
+
+        if driver.is_hardware() {
+            let _ = driver.set_timeout(timeout_secs);
+        }
+        driver
+    }
+
+    /// Construct a software-only watchdog handle (never touches `/dev/watchdog`).
+    pub fn software_only(timeout_secs: u32) -> Self {
+        Self {
+            state: Mutex::new(WatchdogState {
+                fd: None,
+                timeout_secs,
+                last_pet: Instant::now(),
+                pet_count: 0,
+                disarmed: false,
+            }),
+        }
+    }
+
+    /// Returns `true` if backed by an open `/dev/watchdog` file descriptor.
+    pub fn is_hardware(&self) -> bool {
+        self.state
+            .lock()
+            .map(|s| s.fd.is_some() && !s.disarmed)
+            .unwrap_or(false)
+    }
+
+    /// Returns `true` if [`WatchdogDriver::disarm_magic_close`] has been executed.
+    pub fn is_disarmed(&self) -> bool {
+        self.state.lock().map(|s| s.disarmed).unwrap_or(false)
+    }
+
+    /// Returns the configured watchdog timeout in seconds.
+    pub fn timeout_secs(&self) -> u32 {
+        self.state
+            .lock()
+            .map(|s| s.timeout_secs)
+            .unwrap_or(DEFAULT_WATCHDOG_TIMEOUT_SECS)
+    }
+
+    /// Returns how many times [`WatchdogDriver::pet`] succeeded.
+    pub fn pet_count(&self) -> u64 {
+        self.state.lock().map(|s| s.pet_count).unwrap_or(0)
+    }
+
+    /// Returns the timestamp of the most recent pet (or initialization).
+    pub fn last_pet(&self) -> Instant {
+        self.state
+            .lock()
+            .map(|s| s.last_pet)
+            .unwrap_or_else(|_| Instant::now())
+    }
+
+    /// Configure the hardware watchdog timeout via `WDIOC_SETTIMEOUT` (`0xc0045706`).
+    pub fn set_timeout(&self, secs: u32) -> Result<u32, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "watchdog mutex poisoned".to_string())?;
+        if guard.disarmed {
+            return Err("watchdog already disarmed".to_string());
+        }
+
+        let mut timeout_val: libc::c_int =
+            i32::try_from(secs).map_err(|_| format!("watchdog timeout {secs} out of range"))?;
+
+        if let Some(fd) = guard.fd.as_ref() {
+            // SAFETY: `fd` is an open `/dev/watchdog` descriptor and `timeout_val` is a valid
+            // stack-allocated `c_int` matching Linux `WDIOC_SETTIMEOUT` (`_IOWR('W', 6, int)`).
+            let rc = unsafe {
+                libc::ioctl(
+                    fd.as_raw_fd(),
+                    WDIOC_SETTIMEOUT as _,
+                    &mut timeout_val as *mut libc::c_int,
+                )
+            };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(format!("WDIOC_SETTIMEOUT failed: {err}"));
+            }
+        }
+
+        let applied = u32::try_from(timeout_val.max(0)).unwrap_or(secs);
+        guard.timeout_secs = applied;
+        Ok(applied)
+    }
+
+    /// Pet the watchdog (`WDIOC_KEEPALIVE` with `write(b"1")` fallback) and update software timer.
+    pub fn pet(&self) -> Result<(), String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "watchdog mutex poisoned".to_string())?;
+        if guard.disarmed {
+            return Err("watchdog already disarmed".to_string());
+        }
+
+        if let Some(fd) = guard.fd.as_ref() {
+            let mut dummy: libc::c_int = 0;
+            // SAFETY: `fd` is an open `/dev/watchdog` descriptor and `dummy` is a valid
+            // stack-allocated `c_int` for Linux `WDIOC_KEEPALIVE` (`_IOR('W', 5, int)`).
+            let rc = unsafe {
+                libc::ioctl(
+                    fd.as_raw_fd(),
+                    WDIOC_KEEPALIVE as _,
+                    &mut dummy as *mut libc::c_int,
+                )
+            };
+            if rc < 0 {
+                rustix::io::write(fd, b"1")
+                    .map_err(|e| format!("watchdog keepalive write failed: {e}"))?;
+            }
+        }
+
+        guard.last_pet = Instant::now();
+        guard.pet_count = guard.pet_count.saturating_add(1);
+        Ok(())
+    }
+
+    /// Write the Linux Magic Close byte `'V'` to `/dev/watchdog` before closing the FD
+    /// so clean `!poweroff` / `!reboot` does not trip a hardware reset.
+    pub fn disarm_magic_close(&self) -> Result<(), String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "watchdog mutex poisoned".to_string())?;
+        if guard.disarmed {
+            return Ok(());
+        }
+
+        if let Some(fd) = guard.fd.take() {
+            let write_res = rustix::io::write(&fd, b"V");
+            drop(fd);
+            write_res.map_err(|e| format!("watchdog magic close write('V') failed: {e}"))?;
+        }
+        guard.disarmed = true;
+        Ok(())
+    }
+}

@@ -1478,9 +1478,11 @@ version = "0.0.0"
 dependencies = [
  "abi-contract",
  "candle-core",
+ "candle-nn",
  "candle-transformers",
  "libc",
  "llm-harness",
+ "memmap2",
  "serde_json",
 ]
 

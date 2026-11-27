@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Transparent pass-through when already executing inside svc0-builder container
+if [[ -f /run/.containerenv ]]; then
+    exec "$@"
+fi
+
 IMAGE="${SVC0_BUILDER_IMAGE:-localhost/svc0-builder:latest}"
 REPO_ROOT="$(git -C "$(dirname "${BASH_SOURCE[0]}")/.." rev-parse --show-toplevel)"
 WORK_DIR="$(pwd)"
@@ -25,7 +30,7 @@ exec podman run --rm \
     "${KVM_ARGS[@]}" \
     "${TTY_ARGS[@]}" \
     -e HOME="$HOME" \
-    -e PATH="$HOME/.cargo/bin:$RUST_LLD_DIR:/usr/local/bin:/usr/bin:/bin" \
+    -e PATH="$HOME/.cargo/bin:$RUST_LLD_DIR:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     -e CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$WORK_DIR/target}" \
     -v "$HOME/.rustup:$HOME/.rustup:ro" \
     -v "$HOME/.cargo/bin:$HOME/.cargo/bin:ro" \

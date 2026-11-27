@@ -1,0 +1,21 @@
+[package]
+name = "pid1-init"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pid1-init"
+path = "src/main.rs"
+
+[dependencies]
+abi-contract.workspace = true
+console-io.workspace = true
+kernel-reflex.workspace = true
+libc.workspace = true
+llm-harness.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+syscall-tools.workspace = true
+tokio.workspace = true

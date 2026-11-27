@@ -83,26 +83,27 @@ pub fn kill_process(pid: u32, signal: SignalKind) -> Result<String, String> {
         ));
     }
 
-    if let Ok(proc) = Process::new(raw_pid) {
-        if let Ok(status) = proc.status() {
-            if status.tgid <= 1 {
-                return Err(format!(
-                    "refusing to signal protected thread group tgid={} via tid={pid}",
-                    status.tgid
-                ));
-            }
-            if status.tgid == self_tgid {
-                return Err(format!(
-                    "refusing to signal own thread group tgid={self_tgid} via tid={pid}"
-                ));
-            }
-            if status.tgid != raw_pid {
-                return Err(format!(
-                    "refusing to signal thread TID {pid} (belongs to tgid {})",
-                    status.tgid
-                ));
-            }
-        }
+    let proc = Process::new(raw_pid)
+        .map_err(|e| format!("refusing kill({pid}): unable to inspect /proc/{pid}: {e}"))?;
+    let status = proc.status().map_err(|e| {
+        format!("refusing kill({pid}): unable to read /proc/{pid}/status: {e}")
+    })?;
+    if status.tgid <= 1 {
+        return Err(format!(
+            "refusing to signal protected thread group tgid={} via tid={pid}",
+            status.tgid
+        ));
+    }
+    if status.tgid == self_tgid {
+        return Err(format!(
+            "refusing to signal own thread group tgid={self_tgid} via tid={pid}"
+        ));
+    }
+    if status.tgid != raw_pid {
+        return Err(format!(
+            "refusing to signal thread TID {pid} (belongs to tgid {})",
+            status.tgid
+        ));
     }
 
     let target = rustix::process::Pid::from_raw(raw_pid)

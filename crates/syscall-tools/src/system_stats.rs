@@ -43,13 +43,15 @@ const PSEUDO_FS_TYPES: &[&str] = &[
 
 pub fn get_memory_stats() -> Result<MemoryStats, String> {
     let mem = Meminfo::current().map_err(|e| format!("failed to parse /proc/meminfo: {e}"))?;
+    // NOTE: `procfs::Meminfo` converts `/proc/meminfo` `kB` values into bytes (`* 1024`),
+    // so divide by 1024 here to report true KiB matching `/proc/meminfo`.
     Ok(MemoryStats {
-        total_kib: mem.mem_total,
-        available_kib: mem.mem_available.unwrap_or(mem.mem_free),
-        free_kib: mem.mem_free,
-        cached_kib: mem.cached,
-        anon_pages_kib: mem.anon_pages.unwrap_or(0),
-        slab_kib: mem.slab,
+        total_kib: mem.mem_total / 1024,
+        available_kib: mem.mem_available.unwrap_or(mem.mem_free) / 1024,
+        free_kib: mem.mem_free / 1024,
+        cached_kib: mem.cached / 1024,
+        anon_pages_kib: mem.anon_pages.unwrap_or(0) / 1024,
+        slab_kib: mem.slab / 1024,
     })
 }
 
@@ -535,6 +537,9 @@ const DENIED_SYSCTLS: &[&str] = &[
     "vm.nr_overcommit_hugepages",
     "vm.nr_hugepages_mempolicy",
     "vm.oom_kill_allocating_task",
+    "vm.overcommit_memory",
+    "vm.overcommit_ratio",
+    "vm.min_free_kbytes",
 ];
 
 /// Validate sysctl key against the allowlist (`vm.`, `net.`, `kernel.printk`) and denylist,
@@ -671,6 +676,9 @@ full avg10=1.10 avg60=0.40 avg300=0.05 total=4455
         assert!(validate_sysctl_key("vm.panic_on_oom").is_err());
         assert!(validate_sysctl_key("vm.nr_hugepages").is_err());
         assert!(validate_sysctl_key("vm.nr_overcommit_hugepages").is_err());
+        assert!(validate_sysctl_key("vm.overcommit_memory").is_err());
+        assert!(validate_sysctl_key("vm.overcommit_ratio").is_err());
+        assert!(validate_sysctl_key("vm.min_free_kbytes").is_err());
         assert!(validate_sysctl_key("vm..swappiness").is_err());
         assert!(validate_sysctl_key("vm/swappiness").is_err());
         assert!(validate_sysctl_key("").is_err());
@@ -696,6 +704,18 @@ full avg10=1.10 avg60=0.40 avg300=0.05 total=4455
     fn reads_host_memory_and_disk_and_hw() {
         let mem = get_memory_stats().expect("meminfo");
         assert!(mem.total_kib > 0);
+        let raw_meminfo = fs::read_to_string("/proc/meminfo").expect("read /proc/meminfo");
+        let raw_total_kib: u64 = raw_meminfo
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("MemTotal:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+            .expect("MemTotal line in /proc/meminfo");
+        assert_eq!(mem.total_kib, raw_total_kib);
 
         let disks = get_disk_usage(Some("/")).expect("disk /");
         assert_eq!(disks.len(), 1);

@@ -20,3 +20,7 @@ tokio = { version = "1", default-features = false, features = ["rt-multi-thread"
 # Optimise crypto deps so multi-MiB SSH floods finish quickly in test builds.
 [profile.dev.package."*"]
 opt-level = 3
+
+[patch.crates-io]
+sunset = { path = "../../vendor/sunset" }
+sunset-async = { path = "../../vendor/sunset-async" }

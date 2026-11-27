@@ -56,8 +56,10 @@ async fn flood_shell(addr: SocketAddr) -> (u64, String) {
                             Ok(CliEvent::AgentSign(s)) => { s.skip().unwrap(); 0 }
                             Ok(CliEvent::Authenticated) => 1,
                             Ok(CliEvent::SessionOpened(mut o)) => { o.shell().unwrap(); 2 }
-                            Ok(CliEvent::PollAgain) | Ok(CliEvent::Banner(_)) => 0,
-                            _ => 3,
+                            Ok(CliEvent::PollAgain)
+                            | Ok(CliEvent::Banner(_))
+                            | Ok(CliEvent::SessionExit(_)) => 0,
+                            Ok(CliEvent::Defunct) | Err(_) => 3,
                         }
                     };
                     if action == 1 && pending.is_none() {

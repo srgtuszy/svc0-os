@@ -192,6 +192,7 @@ pub fn shutdown_requested() -> Option<i32> {
 }
 
 /// Total child processes reaped by `reap_zombies()`.
+#[allow(dead_code)]
 pub fn reaped_count() -> u64 {
     REAPED_COUNT.load(Ordering::Relaxed)
 }

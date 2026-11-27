@@ -5,6 +5,7 @@ use crate::signals;
 use abi_contract::{
     ChaosKind, NoShellProof, RebootMode, SysAdminTool, SyscallExecutor, SystemControl, ToolOutput,
 };
+use kernel_reflex::EpollReflexController;
 use rustix::system::{reboot, RebootCommand};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -127,18 +128,33 @@ fn run_memhog_child(megabytes: usize) -> ! {
 /// PID 1 implementation of [`abi_contract::SystemControl`].
 pub struct Pid1SystemControl {
     executor: Arc<dyn SyscallExecutor>,
+    reflex: Option<Arc<EpollReflexController>>,
     chaos_pids: Mutex<Vec<i32>>,
 }
 
 impl Pid1SystemControl {
+    #[allow(dead_code)]
     pub fn new(executor: Arc<dyn SyscallExecutor>) -> Self {
         Self {
             executor,
+            reflex: None,
+            chaos_pids: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn with_reflex(
+        executor: Arc<dyn SyscallExecutor>,
+        reflex: Arc<EpollReflexController>,
+    ) -> Self {
+        Self {
+            executor,
+            reflex: Some(reflex),
             chaos_pids: Mutex::new(Vec::new()),
         }
     }
 
     /// Return currently live tracked chaos child PIDs (pruning any already reaped).
+    #[allow(dead_code)]
     pub fn active_chaos_pids(&self) -> Vec<i32> {
         let mut guard = self.chaos_pids.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|&pid| is_pid_alive(pid));
@@ -341,6 +357,9 @@ impl SystemControl for Pid1SystemControl {
 
     fn request_shutdown(&self, mode: RebootMode) -> Result<(), String> {
         let _ = self.trigger_chaos(ChaosKind::StopAll);
+        if let Some(reflex) = &self.reflex {
+            let _ = reflex.disarm_magic_close();
+        }
         rustix::fs::sync();
         if std::process::id() == 1 {
             let cmd = match mode {

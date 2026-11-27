@@ -1,55 +1,33 @@
 //! Bare-kernel `PID 1` (`/init`) entrypoint for `svc0-os`.
 
 mod chaos;
+mod llm_lazy;
 mod mounts;
 mod seccomp;
 mod signals;
 
-use abi_contract::{ChaosKind, RebootMode, SystemControl};
+use abi_contract::{ChaosKind, KernelEvent, LlmConstrainedEngine, RebootMode, SystemControl};
 use chaos::Pid1SystemControl;
-use std::io::{self, BufRead, Write};
-use std::path::Path;
+use console_io::{BootBannerInfo, ConsoleContext, SshServerConfig};
+use kernel_reflex::EpollReflexController;
+use llm_lazy::LazyGemmaEngine;
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use syscall_tools::KernelSyscallExecutor;
-
-fn read_uptime_ms() -> u64 {
-    std::fs::read_to_string("/proc/uptime")
-        .ok()
-        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
-        .map(|secs| (secs * 1000.0) as u64)
-        .unwrap_or(0)
-}
-
-fn parse_chaos_command(cmd: &str) -> Option<Result<ChaosKind, String>> {
-    let rest = cmd.strip_prefix("!chaos")?.trim();
-    if rest.is_empty() {
-        return Some(Err(
-            "usage: !chaos {memhog [mb]|netdrop|stop}".to_string(),
-        ));
-    }
-    let mut parts = rest.split_whitespace();
-    match parts.next()? {
-        "memhog" => {
-            let mb = match parts.next() {
-                Some(raw) => match raw.parse::<usize>() {
-                    Ok(v) => v,
-                    Err(_) => return Some(Err(format!("invalid memhog size '{raw}'"))),
-                },
-                None => 64,
-            };
-            Some(Ok(ChaosKind::MemHog { megabytes: mb }))
-        }
-        "netdrop" => Some(Ok(ChaosKind::NetDrop)),
-        "stop" => Some(Ok(ChaosKind::StopAll)),
-        other => Some(Err(format!(
-            "unknown chaos kind '{other}' (expected memhog|netdrop|stop)"
-        ))),
-    }
-}
+use tokio::sync::broadcast;
 
 fn main() {
-    let pid = std::process::id();
+    // Set thread pool caps while PID 1 is still single-threaded, before spawning any worker threads.
+    if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+        std::env::set_var("RAYON_NUM_THREADS", "2");
+    }
+    if std::env::var_os("CANDLE_NUM_THREADS").is_none() {
+        std::env::set_var("CANDLE_NUM_THREADS", "2");
+    }
+
     let mounted = mounts::mount_vfs();
+    let _ = console_io::ensure_console_stdio();
 
     if let Err(err) = signals::install_pid1_handlers() {
         eprintln!("[pid1] WARN: failed to install signal handlers (errno={err})");
@@ -63,122 +41,101 @@ fn main() {
         Err(e) => format!("WARN (errno={e})"),
     };
 
+    match syscall_tools::bring_up_default_networking() {
+        Ok(summary) => eprintln!("[net] {summary}"),
+        Err(err) => eprintln!("[net] WARN: {err}"),
+    }
+
     let executor = Arc::new(KernelSyscallExecutor::new());
-    let sys_ctrl = Pid1SystemControl::new(executor);
+    let reflex = Arc::new(EpollReflexController::new());
+    if let Err(err) = reflex.try_start_background_monitors() {
+        eprintln!("[reflex] WARN: {err}");
+    }
 
-    let uptime_ms = read_uptime_ms();
-    let model_present = Path::new("/models/model.gguf").exists();
+    let sys_ctrl = Arc::new(Pid1SystemControl::with_reflex(
+        executor.clone(),
+        reflex.clone(),
+    ));
+    let llm_engine: Arc<dyn LlmConstrainedEngine> = Arc::new(LazyGemmaEngine::spawn_default());
 
-    println!();
-    println!("================================================================");
-    println!(" svc0-os v0.1.0 | Pure-Rust Bare-Kernel Syscall Agent OS");
-    println!(
-        " arch={} | pid={} | boot_uptime={}ms",
-        std::env::consts::ARCH,
-        pid,
-        uptime_ms
-    );
-    println!(" vfs={:?}", mounted);
-    println!(
-        " seccomp={} | model_mounted={}",
-        seccomp_status, model_present
-    );
-    println!("================================================================");
-    println!("SVC0_READY");
-
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
-    loop {
-        let _ = signals::reap_zombies();
-        if let Some(sig) = signals::shutdown_requested() {
-            println!("[svc0] received signal {sig}; shutting down cleanly...");
-            let _ = sys_ctrl.request_shutdown(RebootMode::PowerOff);
-            break;
+    let ssh_bind = SocketAddr::from(([0, 0, 0, 0], 22));
+    let ssh_cfg = match SshServerConfig::new(ssh_bind) {
+        Ok(cfg) => Some(cfg),
+        Err(err) => {
+            eprintln!("[ssh] WARN: host key initialization failed: {err}");
+            None
         }
+    };
+    let ssh_listen_addr = ssh_cfg.as_ref().map(|c| c.bind_addr.to_string());
 
-        print!("svc0# ");
-        let _ = stdout.flush();
-        let mut line = String::new();
-        match stdin.lock().read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {
-                let cmd = line.trim();
-                if cmd.is_empty() {
-                    continue;
-                }
-                match cmd {
-                    "!ping" => println!(
-                        "PONG pid={pid} uptime={}ms reaped={} chaos_active={}",
-                        read_uptime_ms(),
-                        signals::reaped_count(),
-                        sys_ctrl.active_chaos_pids().len(),
-                    ),
-                    "!prove-noshell" => {
-                        let proof = sys_ctrl.prove_no_shell();
-                        println!("[noshell] {}", proof.summary);
+    let ctx = Arc::new(ConsoleContext::new(
+        executor,
+        llm_engine.clone(),
+        reflex.clone(),
+        sys_ctrl.clone(),
+    ));
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("svc0-rt")
+        .enable_all()
+        .build()
+        .expect("failed to build PID 1 tokio runtime");
+
+    if let Some(cfg) = ssh_cfg {
+        let (ssh_event_tx, _) = broadcast::channel::<KernelEvent>(64);
+        let mut reflex_rx = reflex.subscribe();
+        let ssh_tx_fwd = ssh_event_tx.clone();
+        rt.spawn(async move {
+            loop {
+                match reflex_rx.recv().await {
+                    Ok(ev) => {
+                        let _ = ssh_tx_fwd.send(ev);
                     }
-                    "!poweroff" => {
-                        println!("[svc0] syncing filesystems and powering off...");
-                        if let Err(e) = sys_ctrl.request_shutdown(RebootMode::PowerOff) {
-                            eprintln!("[svc0] poweroff error: {e}");
-                        }
-                        break;
-                    }
-                    "!reboot" => {
-                        println!("[svc0] syncing filesystems and rebooting...");
-                        if let Err(e) = sys_ctrl.request_shutdown(RebootMode::Restart) {
-                            eprintln!("[svc0] reboot error: {e}");
-                        }
-                        break;
-                    }
-                    other => {
-                        if let Some(chaos_res) = parse_chaos_command(other) {
-                            match chaos_res {
-                                Ok(kind) => match sys_ctrl.trigger_chaos(kind) {
-                                    Ok(msg) => println!("[chaos] {msg}"),
-                                    Err(e) => eprintln!("[chaos] error: {e}"),
-                                },
-                                Err(e) => eprintln!("[chaos] {e}"),
-                            }
-                        } else if let Some(tool) = console_io::parse_tier0_shortcut(other) {
-                            println!("[tier0] parsed {:?}", tool);
-                        } else {
-                            println!(
-                                "[stage-a] unknown input '{other}' (full Stage-B console/Gemma wiring pending)"
-                            );
-                        }
-                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                if let Some(sig) = signals::shutdown_requested() {
-                    println!("[svc0] received signal {sig}; shutting down cleanly...");
-                    let _ = sys_ctrl.request_shutdown(RebootMode::PowerOff);
-                    break;
-                }
+        });
+
+        let ssh_ctx = Arc::clone(&ctx);
+        rt.spawn(async move {
+            if let Err(err) = console_io::serve_ssh(cfg, ssh_ctx, ssh_event_tx).await {
+                eprintln!("[ssh] server exited: {err}");
             }
-            Err(_) => break,
+        });
+    }
+
+    let boot_info = BootBannerInfo {
+        mounted_vfs: mounted.into_iter().map(str::to_string).collect(),
+        seccomp_status,
+        model_info: llm_engine.model_info(),
+        ssh_listen_addr,
+    };
+
+    let uart_res = rt.block_on(async {
+        let mut sig_poll = tokio::time::interval(Duration::from_millis(100));
+        tokio::select! {
+            res = console_io::run_uart_repl(ctx, reflex.subscribe(), boot_info) => res,
+            _ = async {
+                loop {
+                    sig_poll.tick().await;
+                    if signals::shutdown_requested().is_some() {
+                        break;
+                    }
+                }
+            } => {
+                let _ = sys_ctrl.request_shutdown(RebootMode::PowerOff);
+                Ok(())
+            }
         }
-    }
-}
+    });
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_chaos_commands() {
-        assert_eq!(
-            parse_chaos_command("!chaos memhog 128"),
-            Some(Ok(ChaosKind::MemHog { megabytes: 128 }))
-        );
-        assert_eq!(
-            parse_chaos_command("!chaos memhog"),
-            Some(Ok(ChaosKind::MemHog { megabytes: 64 }))
-        );
-        assert_eq!(parse_chaos_command("!chaos netdrop"), Some(Ok(ChaosKind::NetDrop)));
-        assert_eq!(parse_chaos_command("!chaos stop"), Some(Ok(ChaosKind::StopAll)));
-        assert!(matches!(parse_chaos_command("!chaos"), Some(Err(_))));
-        assert_eq!(parse_chaos_command("!ps"), None);
+    if let Err(err) = uart_res {
+        eprintln!("[console] UART REPL exited with error: {err}");
     }
+
+    let _ = sys_ctrl.trigger_chaos(ChaosKind::StopAll);
+    let _ = reflex.disarm_magic_close();
+    rt.shutdown_timeout(Duration::from_millis(200));
 }

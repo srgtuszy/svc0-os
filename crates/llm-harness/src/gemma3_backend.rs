@@ -16,21 +16,24 @@ use crate::quantized_gemma4::LazyMmapTable;
 use crate::tokenizer::GemmaTokenizer;
 
 /// Static system prompt evaluated once at load time and cached in the KV prefix.
+/// Uses compact FunctionGemma `<start_of_turn>developer` + `<start_function_declaration>`
+/// framing (~320 tokens) so `RssAnon` stays <320 MiB while preserving intent routing.
 pub const STATIC_SYSTEM_PROMPT: &str = "\
-Map the Linux admin request to ONE JSON SysAdminTool:\n\
-- top processes by memory/CPU: {\"tool\":\"list_processes\",\"limit\":10}\n\
-- RAM/memory stats: {\"tool\":\"get_memory_stats\"}\n\
-- disk/storage space: {\"tool\":\"get_disk_usage\",\"path\":\"/models\"}\n\
-- network interfaces/IPs: {\"tool\":\"list_net_interfaces\"}\n\
-- CPU/mem/IO PSI pressure: {\"tool\":\"get_psi_pressure\"}\n\
-- kernel dmesg/kmsg logs: {\"tool\":\"read_kernel_logs\",\"lines\":15}\n\
-- CPU governor/thermals: {\"tool\":\"get_hardware_telemetry\"}\n\
-- interface up/down/MTU: {\"tool\":\"set_link_state\",\"iface\":\"eth0\",\"up\":false}\n\
-- set CPU governor: {\"tool\":\"set_cpu_governor\",\"governor\":\"performance\"}\n\
-- set sysctl: {\"tool\":\"write_sysctl\",\"key\":\"vm.swappiness\",\"value\":\"10\"}\n\
-- kill PID: {\"tool\":\"kill_process\",\"pid\":42,\"signal\":\"SIGKILL\"}\n\
-- reboot/poweroff: {\"tool\":\"system_reboot\",\"mode\":\"power_off\"}\n\
-Reply with ONLY raw JSON.";
+<start_of_turn>developer
+Output JSON {\"tool\":...} matching one declaration:
+<start_function_declaration>declaration:list_processes{description:<escape>list top processes eating memory or CPU by RSS<escape>,parameters:{properties:{limit:{type:<escape>INTEGER<escape>}},type:<escape>OBJECT<escape>}}<end_function_declaration>\
+<start_function_declaration>declaration:get_memory_stats{description:<escape>read free RAM and system memory usage<escape>,parameters:{type:<escape>OBJECT<escape>}}<end_function_declaration>\
+<start_function_declaration>declaration:get_disk_usage{description:<escape>check disk space and storage usage<escape>,parameters:{properties:{path:{type:<escape>STRING<escape>}},type:<escape>OBJECT<escape>}}<end_function_declaration>\
+<start_function_declaration>declaration:list_net_interfaces{description:<escape>show network interfaces and IP addresses<escape>,parameters:{type:<escape>OBJECT<escape>}}<end_function_declaration>\
+<start_function_declaration>declaration:get_psi_pressure{description:<escape>read CPU memory IO pressure stall<escape>,parameters:{type:<escape>OBJECT<escape>}}<end_function_declaration>\
+<start_function_declaration>declaration:read_kernel_logs{description:<escape>read recent kernel dmesg logs<escape>,parameters:{properties:{lines:{type:<escape>INTEGER<escape>}},type:<escape>OBJECT<escape>}}<end_function_declaration>\
+<start_function_declaration>declaration:get_hardware_telemetry{description:<escape>read CPU governor and temperatures<escape>,parameters:{type:<escape>OBJECT<escape>}}<end_function_declaration>\
+<start_function_declaration>declaration:set_link_state{description:<escape>set link state up or down for network interface eth0<escape>,parameters:{properties:{iface:{type:<escape>STRING<escape>},up:{type:<escape>BOOLEAN<escape>}},required:[<escape>iface<escape>,<escape>up<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>\
+<start_function_declaration>declaration:set_cpu_governor{description:<escape>set CPU scaling governor<escape>,parameters:{properties:{governor:{enum:[<escape>performance<escape>,<escape>schedutil<escape>,<escape>powersave<escape>],type:<escape>STRING<escape>}},required:[<escape>governor<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>\
+<start_function_declaration>declaration:write_sysctl{description:<escape>write kernel sysctl key=value<escape>,parameters:{properties:{key:{type:<escape>STRING<escape>},value:{type:<escape>STRING<escape>}},required:[<escape>key<escape>,<escape>value<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>\
+<start_function_declaration>declaration:kill_process{description:<escape>kill process PID with SIGTERM or SIGKILL<escape>,parameters:{properties:{pid:{type:<escape>INTEGER<escape>},signal:{enum:[<escape>SIGTERM<escape>,<escape>SIGKILL<escape>],type:<escape>STRING<escape>}},required:[<escape>pid<escape>,<escape>signal<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>\
+<start_function_declaration>declaration:system_reboot{description:<escape>power off or restart machine<escape>,parameters:{properties:{mode:{enum:[<escape>power_off<escape>,<escape>restart<escape>],type:<escape>STRING<escape>}},required:[<escape>mode<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration><end_of_turn>
+<start_of_turn>user";
 
 const MAX_CACHED_POS: usize = 4096;
 const DEFAULT_SLIDING_WINDOW_TYPE: usize = 6;
@@ -106,7 +109,7 @@ struct Mlp {
 
 impl Module for Mlp {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let gate = candle_nn::ops::silu(&xs.apply(&self.gate)?)?;
+        let gate = xs.apply(&self.gate)?.gelu()?;
         let up = xs.apply(&self.up)?;
         (gate * up)?.apply(&self.down)
     }

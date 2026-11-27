@@ -648,6 +648,39 @@ mod tests {
                 rss_anon_kib / 1024
             );
         }
+
+        let intent_cases = [
+            "how much memory is free?",
+            "list top processes",
+            "check disk space",
+            "show network interfaces",
+            "kill process 4242",
+            "bring eth0 down",
+            "power off the machine",
+        ];
+        let mut routed = Vec::new();
+        for p in intent_cases {
+            let res = harness.infer_tool(p, &[]).expect("intent infer");
+            eprintln!("  INTENT `{p}` -> {:?} ({}ms, {:.1} tok/s)", res.tool, res.elapsed_ms, res.tokens_per_sec);
+            routed.push(res.tool);
+        }
+        assert_eq!(routed[0], SysAdminTool::GetMemoryStats);
+        assert!(matches!(routed[1], SysAdminTool::ListProcesses { .. }));
+        assert!(matches!(routed[2], SysAdminTool::GetDiskUsage { .. }));
+        assert_eq!(routed[3], SysAdminTool::ListNetInterfaces);
+        assert_eq!(
+            routed[4],
+            SysAdminTool::KillProcess {
+                pid: 4242,
+                signal: abi_contract::SignalKind::SIGKILL
+            }
+        );
+        assert_eq!(
+            routed[6],
+            SysAdminTool::SystemReboot {
+                mode: abi_contract::RebootMode::PowerOff
+            }
+        );
         let reparsed: SysAdminTool = serde_json::from_str(&outcome.raw_json).unwrap();
         assert_eq!(reparsed, outcome.tool);
         assert!(outcome.tool.validate().is_ok());

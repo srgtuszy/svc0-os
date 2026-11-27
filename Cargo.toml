@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/abi-contract",
+    "crates/syscall-tools",
+    "crates/llm-harness",
+    "crates/console-io",
+    "crates/kernel-reflex",
+    "crates/pid1-init",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["svc0-os contributors"]
+
+[workspace.dependencies]
+abi-contract = { path = "crates/abi-contract" }
+syscall-tools = { path = "crates/syscall-tools" }
+llm-harness = { path = "crates/llm-harness" }
+console-io = { path = "crates/console-io" }
+kernel-reflex = { path = "crates/kernel-reflex" }
+
+# Core serialization, schemas & error handling
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc", "std"] }
+serde_json = { version = "1.0", default-features = false, features = ["alloc", "std"] }
+schemars = { version = "0.8", default-features = false, features = ["derive"] }
+thiserror = "2.0"
+
+# Low-level Linux syscalls & pure-Rust OS telemetry
+rustix = { version = "0.38", features = ["fs", "mount", "process", "system", "termios", "event", "net", "time", "param", "stdio"] }
+libc = { version = "0.2", default-features = false, features = ["std"] }
+procfs = { version = "0.18", default-features = false }
+rtnetlink = { version = "0.24", default-features = false, features = ["tokio_socket"] }
+
+# Async runtime & 100% pure-Rust embedded SSH2 (Dropbear author's `sunset`; zero ring/aws-lc-rs C/C++)
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "io-std", "sync", "time", "macros"] }
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+sunset = { version = "0.6", features = ["std", "openssh-key"] }
+sunset-async = { version = "0.6", features = ["std", "tokio", "multi-thread"] }
+rand = { version = "0.10", default-features = false, features = ["std", "thread_rng"] }
+
+# 100% Pure-Rust Quantized ML Inference (zero llama.cpp C++)
+candle-core = { version = "0.11.1", default-features = false }
+candle-nn = { version = "0.11.1", default-features = false }
+candle-transformers = { version = "0.11.1", default-features = false }
+memmap2 = "0.9"
+half = "2.4"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"

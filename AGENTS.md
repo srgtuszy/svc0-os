@@ -9,7 +9,7 @@ We are building a single-binary, zero-shell, zero-C/C++, 100% offline AI-native 
   - `initramfs.cpio` contains **strictly one file: `/init`** (zero `.ko` modules, zero `/bin/sh`, zero BusyBox, zero `systemd`, zero `sshd`, zero shared `.so` libraries).
   - `PID 1` installs a kernel BPF `seccomp` filter permanently returning `EPERM` on `SYS_execve` and `SYS_execveat`. NEVER invoke `/bin/sh`, `bash`, or `std::process::Command`. In-binary synthetic fault children (`!chaos`) use `fork()` without `execve()`.
 - **Zero-C/C++ Dependency Invariant:**
-  - Do NOT introduce `llama-cpp-2`, `cc`, `cmake`, `ring`, `aws-lc-rs`, `openssl-sys`, `onig_sys`, or `esaxx-rs`. All crypto (`rustcrypto`), networking (`rtnetlink`, `russh`), syscalls (`rustix`), and quantized ML inference (`candle-core`, `candle-transformers`, `tokenizers` with `fancy-regex`) MUST compile in 100% pure Rust.
+  - Do NOT introduce `llama-cpp-2`, `cc`, `cmake`, `ring`, `aws-lc-rs`, `russh` (which requires `ring`/`aws-lc-rs`), `openssl-sys`, `onig_sys`, or `esaxx-rs` C++ features. All crypto (`rustcrypto`), embedded SSH2 (`sunset` / `sunset-async`), networking (`rtnetlink`), syscalls (`rustix`), and quantized ML inference (`candle-core`, `candle-transformers`) MUST compile in 100% pure Rust.
 - **100% Rootless `podman` Host Execution:**
   - Never require `sudo` on the host. Kernel builds, filesystem image creation (`mke2fs -d`), `initramfs.cpio` packing, and QEMU runs (`--device /dev/kvm --group-add keep-groups`) execute inside `localhost/svc0-builder:latest` via `scripts/podman-run.sh` / `Justfile`.
 - **Target Hardware:**
@@ -28,7 +28,7 @@ This repository uses cross-model multi-agent orchestration (`/swarm`, `/teamwork
 | **`worker-init`** | `gemini-4-hydrogen-high` (or default worker model) | `crates/pid1-init/**` (VFS mounts, `seccomp` `execve` lock, signal handlers, zombie reaper, `!chaos` fork fault injector, `reboot(2)`, main wiring) | All other `crates/*` and root `Cargo.toml` |
 | **`worker-syscalls`** | `gemini-4-hydrogen-high` (or default worker model) | `crates/syscall-tools/**` (`rustix`, `procfs`, `statvfs`, `rtnetlink`, plus `stage2-hw`-gated I2C/GPIO `ioctl` stubs) | All other `crates/*` and root `Cargo.toml` |
 | **`worker-llm`** | `gemini-4-hydrogen-high` (or default worker model) | `crates/llm-harness/**` (Pure-Rust `candle` `quantized_gemma3` + custom `quantized_gemma4` PLE `mmap` GGUF loader, JSON Schema -> DFA logit masker, KV prefix cache, 2-core `SCHED_IDLE` decode) | All other `crates/*` and root `Cargo.toml` |
-| **`worker-console`** | `gemini-4-hydrogen-high` (or default worker model) | `crates/console-io/**` (Auto-detected `/dev/ttyS0` / `/dev/ttyAMA0` / `/dev/console` raw UART REPL, Tier-0 `!` parser, embedded pure-Rust `russh` Ed25519 server) | All other `crates/*` and root `Cargo.toml` |
+| **`worker-console`** | `gemini-4-hydrogen-high` (or default worker model) | `crates/console-io/**` (Auto-detected `/dev/ttyS0` / `/dev/ttyAMA0` / `/dev/console` raw UART REPL, Tier-0 `!` parser, embedded pure-Rust `sunset` Ed25519 SSH2 server) | All other `crates/*` and root `Cargo.toml` |
 | **`worker-reflex`** | `gemini-4-hydrogen-high` (or default worker model) | `crates/kernel-reflex/**` (`epoll` loop over `/dev/kmsg`, `NETLINK_KOBJECT_UEVENT`, cgroup v2 PSI, 3-tier safety gate, state snapshot + `/dev/watchdog` auto-rollback) | All other `crates/*` and root `Cargo.toml` |
 
 ### Model & Swarm Enforcement Rules
@@ -94,7 +94,7 @@ Every agent MUST use Git continuously as a fine-grained safety checkpoint system
 
 ### D. Console, 3-Tier Safety & Kernel Reflexes (`crates/console-io`, `crates/kernel-reflex`)
 - **Tier-0 Fast Path (`< 0.1 ms`):** Prefix `!` commands (`!ps`, `!df`, `!mem`, `!net`, `!gov`, `!kill`, `!prove-noshell`, `!chaos`, `!auto`, `!reboot`) bypass LLM inference and execute `syscall-tools` directly.
-- **Tier-1 Agent Path:** Plain-English input over raw UART (`/dev/ttyS0`, `/dev/ttyAMA0`, or `/dev/console`) or embedded pure-Rust `russh` (`rustcrypto` Ed25519) routes through the DFA-constrained Gemma inference loop.
+- **Tier-1 Agent Path:** Plain-English input over raw UART (`/dev/ttyS0`, `/dev/ttyAMA0`, or `/dev/console`) or embedded pure-Rust `sunset` (`sunset-async` Ed25519 SSH2) routes through the DFA-constrained Gemma inference loop.
 - **3-Tier Syscall Safety & Watchdog Rollback:**
   - `ReadOnly`: Executes immediately.
   - `Reversible` (`rtnetlink` link/addr/MTU, `sysctl`, CPU governor): Captures pre-mutation `StateSnapshot`, arms `/dev/watchdog` + health check probe, and **auto-rolls back** within seconds if connectivity/health fails before `/dev/watchdog` expires.

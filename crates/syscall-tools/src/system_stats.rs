@@ -529,7 +529,16 @@ pub fn probe_cpu_governor() -> Result<(), String> {
 // Sysctl (Allowlisted Read / Write)
 // ---------------------------------------------------------------------------
 
-/// Validate sysctl key against the allowlist (`vm.`, `net.`, `kernel.printk`) and map to `/proc/sys/...`.
+const DENIED_SYSCTLS: &[&str] = &[
+    "vm.panic_on_oom",
+    "vm.nr_hugepages",
+    "vm.nr_overcommit_hugepages",
+    "vm.nr_hugepages_mempolicy",
+    "vm.oom_kill_allocating_task",
+];
+
+/// Validate sysctl key against the allowlist (`vm.`, `net.`, `kernel.printk`) and denylist,
+/// mapping `.` -> `/` under `/proc/sys/`.
 pub fn validate_sysctl_key(key: &str) -> Result<PathBuf, String> {
     if key.is_empty()
         || key.contains("..")
@@ -540,6 +549,12 @@ pub fn validate_sysctl_key(key: &str) -> Result<PathBuf, String> {
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
     {
         return Err(format!("invalid sysctl key '{key}'"));
+    }
+
+    if DENIED_SYSCTLS.contains(&key) {
+        return Err(format!(
+            "denied hazardous sysctl key '{key}' (could panic or OOM host)"
+        ));
     }
 
     let allowed =
@@ -653,6 +668,9 @@ full avg10=1.10 avg60=0.40 avg300=0.05 total=4455
 
         assert!(validate_sysctl_key("kernel.core_pattern").is_err());
         assert!(validate_sysctl_key("kernel.modprobe").is_err());
+        assert!(validate_sysctl_key("vm.panic_on_oom").is_err());
+        assert!(validate_sysctl_key("vm.nr_hugepages").is_err());
+        assert!(validate_sysctl_key("vm.nr_overcommit_hugepages").is_err());
         assert!(validate_sysctl_key("vm..swappiness").is_err());
         assert!(validate_sysctl_key("vm/swappiness").is_err());
         assert!(validate_sysctl_key("").is_err());

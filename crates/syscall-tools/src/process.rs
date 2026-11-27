@@ -48,15 +48,26 @@ pub fn list_processes(limit: Option<usize>) -> Result<Vec<ProcessSummary>, Strin
     Ok(rows)
 }
 
-/// Inspect a single PID for confirmation prompts or health checks.
+/// Inspect a single process TGID for confirmation prompts or health checks.
+///
+/// Rejects non-leader thread IDs (`pid != tgid`) so thread names never masquerade
+/// as independent processes.
 pub fn describe_pid(pid: u32) -> Option<ProcessSummary> {
     let raw_pid = i32::try_from(pid).ok()?;
     let proc = Process::new(raw_pid).ok()?;
+    let status = proc.status().ok()?;
+    if status.tgid != raw_pid {
+        return None;
+    }
     let page_size_bytes = procfs::page_size();
     build_process_summary(&proc, page_size_bytes)
 }
 
-/// Send `SIGTERM` or `SIGKILL` to `pid` (`pid <= 1` is unconditionally rejected).
+/// Send `SIGTERM` or `SIGKILL` to `pid`.
+///
+/// Unconditionally rejects `pid <= 1`, any thread belonging to PID 1 (`tgid <= 1`),
+/// any thread or TGID belonging to the current process (`tgid == getpid()`), and
+/// non-leader thread IDs (`tgid != pid`).
 pub fn kill_process(pid: u32, signal: SignalKind) -> Result<String, String> {
     if pid <= 1 {
         return Err(format!(
@@ -65,6 +76,35 @@ pub fn kill_process(pid: u32, signal: SignalKind) -> Result<String, String> {
     }
     let raw_pid = i32::try_from(pid)
         .map_err(|_| format!("pid {pid} exceeds i32 range"))?;
+    let self_tgid = std::process::id() as i32;
+    if raw_pid == self_tgid {
+        return Err(format!(
+            "refusing to signal current process thread group pid={pid}"
+        ));
+    }
+
+    if let Ok(proc) = Process::new(raw_pid) {
+        if let Ok(status) = proc.status() {
+            if status.tgid <= 1 {
+                return Err(format!(
+                    "refusing to signal protected thread group tgid={} via tid={pid}",
+                    status.tgid
+                ));
+            }
+            if status.tgid == self_tgid {
+                return Err(format!(
+                    "refusing to signal own thread group tgid={self_tgid} via tid={pid}"
+                ));
+            }
+            if status.tgid != raw_pid {
+                return Err(format!(
+                    "refusing to signal thread TID {pid} (belongs to tgid {})",
+                    status.tgid
+                ));
+            }
+        }
+    }
+
     let target = rustix::process::Pid::from_raw(raw_pid)
         .ok_or_else(|| format!("invalid pid {pid}"))?;
     let sig = match signal {
@@ -124,5 +164,38 @@ mod tests {
         let summary = describe_pid(me).expect("current pid should exist in /proc");
         assert_eq!(summary.pid, me);
         assert!(summary.threads >= 1);
+    }
+
+    #[test]
+    fn kill_and_describe_reject_own_thread_group_and_worker_tids() {
+        let me = std::process::id();
+        assert!(kill_process(me, SignalKind::SIGTERM).is_err());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name("tid-guard-test".to_string())
+            .spawn(move || {
+                // SAFETY: `SYS_gettid` takes no arguments and returns the caller's Linux TID.
+                let tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+                let _ = tx.send(tid);
+                let _ = stop_rx.recv();
+            })
+            .expect("spawn worker thread");
+
+        let tid = rx.recv().expect("receive tid");
+        assert_ne!(tid, me, "worker thread TID should differ from TGID");
+        assert!(
+            describe_pid(tid).is_none(),
+            "describe_pid must reject non-leader TID {tid}"
+        );
+        let err = kill_process(tid, SignalKind::SIGTERM).unwrap_err();
+        assert!(
+            err.contains("own thread group") || err.contains("thread TID"),
+            "unexpected error: {err}"
+        );
+
+        let _ = stop_tx.send(());
+        handle.join().expect("join worker thread");
     }
 }

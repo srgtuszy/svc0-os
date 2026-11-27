@@ -210,14 +210,13 @@ fn make_ifreq(iface: &str) -> Result<libc::ifreq, String> {
     Ok(ifr)
 }
 
-/// Set interface UP/DOWN and optional MTU synchronously via `ioctl(SIOCSIFFLAGS / SIOCSIFMTU)`.
-pub fn set_link_state(iface: &str, up: bool, mtu: Option<u32>) -> Result<String, String> {
+fn apply_link_state(iface: &str, up: bool, mtu: Option<u32>) -> Result<(), String> {
     let sock = open_inet_ioctl_socket()?;
     let fd = sock.as_raw_fd();
 
     if let Some(new_mtu) = mtu {
-        if !(68..=65535).contains(&new_mtu) {
-            return Err(format!("MTU {new_mtu} out of valid bounds (68..=65535)"));
+        if new_mtu < 68 || new_mtu > i32::MAX as u32 {
+            return Err(format!("MTU {new_mtu} out of valid kernel bounds (68..={})", i32::MAX));
         }
         let mut ifr = make_ifreq(iface)?;
         ifr.ifr_ifru.ifru_mtu = new_mtu as libc::c_int;
@@ -260,6 +259,18 @@ pub fn set_link_state(iface: &str, up: bool, mtu: Option<u32>) -> Result<String,
         ));
     }
 
+    Ok(())
+}
+
+/// Set interface UP/DOWN and optional MTU synchronously via `ioctl(SIOCSIFFLAGS / SIOCSIFMTU)`.
+pub fn set_link_state(iface: &str, up: bool, mtu: Option<u32>) -> Result<String, String> {
+    if let Some(new_mtu) = mtu {
+        if !(68..=65535).contains(&new_mtu) {
+            return Err(format!("MTU {new_mtu} out of valid bounds (68..=65535)"));
+        }
+    }
+    apply_link_state(iface, up, mtu)?;
+
     let mtu_msg = mtu.map(|m| format!(" mtu={m}")).unwrap_or_default();
     Ok(format!(
         "link {iface} set {}{mtu_msg}",
@@ -289,9 +300,18 @@ pub fn restore_net_interface(
     mtu: u32,
     ipv4_addrs: &[String],
 ) -> Result<String, String> {
-    set_link_state(iface, was_up, Some(mtu))?;
+    let current_mtu = get_net_interface(iface).ok().map(|i| i.mtu);
+    let mtu_to_apply = if current_mtu == Some(mtu) {
+        None
+    } else {
+        Some(mtu)
+    };
+    apply_link_state(iface, was_up, mtu_to_apply)?;
 
-    if !ipv4_addrs.is_empty() {
+    let restore_qemu_default_route =
+        was_up && iface == "eth0" && ipv4_addrs.iter().any(|a| a.starts_with("10.0.2.15/"));
+
+    if !ipv4_addrs.is_empty() || restore_qemu_default_route {
         let iface_owned = iface.to_string();
         let addrs_owned = ipv4_addrs.to_vec();
         run_rtnetlink(async move {
@@ -324,6 +344,24 @@ pub fn restore_net_interface(
                 req.execute()
                     .await
                     .map_err(|e| format!("rtnetlink restore addr {cidr} on {iface_owned} failed: {e}"))?;
+            }
+
+            if restore_qemu_default_route {
+                let gw = Ipv4Addr::new(10, 0, 2, 2);
+                let route_msg = RouteMessageBuilder::<Ipv4Addr>::new()
+                    .destination_prefix(Ipv4Addr::UNSPECIFIED, 0)
+                    .gateway(gw)
+                    .output_interface(idx)
+                    .build();
+                match handle.route().add(route_msg).execute().await {
+                    Ok(()) => {}
+                    Err(e) if is_netlink_eexist(&e) => {}
+                    Err(e) => {
+                        return Err(format!(
+                            "rtnetlink restore default route via {gw} failed: {e}"
+                        ));
+                    }
+                }
             }
             Ok(())
         })?;
@@ -512,5 +550,14 @@ Inter-|   Receive                                                |  Transmit
         assert!(err.contains("lost UP state"));
         assert!(probe_net_interface("nonexistent0", false).is_ok());
         assert!(probe_net_interface("lo", true).is_ok());
+    }
+
+    #[test]
+    fn user_set_link_state_rejects_mtu_over_65535_while_apply_allows_kernel_mtu() {
+        assert!(set_link_state("nonexistent0", true, Some(65536)).is_err());
+        // apply_link_state accepts 65536 without hitting the 65535 request bound;
+        // on nonexistent0 it must fail with an ioctl/ENODEV error, not an MTU bounds error.
+        let err = apply_link_state("nonexistent0", true, Some(65536)).unwrap_err();
+        assert!(err.contains("ioctl("), "unexpected error: {err}");
     }
 }

@@ -32,14 +32,20 @@ fn main() {
     if let Err(err) = signals::install_pid1_handlers() {
         eprintln!("[pid1] WARN: failed to install signal handlers (errno={err})");
     }
-    if let Err(err) = signals::spawn_zombie_reaper() {
-        eprintln!("[pid1] WARN: {err}");
-    }
 
     let seccomp_status = match seccomp::install_execve_seccomp_lock() {
         Ok(()) => "LOCKED (execve/execveat -> EPERM)".to_string(),
         Err(e) => format!("WARN (errno={e})"),
     };
+
+    // Fork the OOM-isolated `gemma-worker` child while PID 1 is still strictly single-threaded,
+    // before starting the zombie reaper, rtnetlink, or Tokio threads.
+    let lazy_gemma = Arc::new(LazyGemmaEngine::spawn_default());
+    let llm_engine: Arc<dyn LlmConstrainedEngine> = lazy_gemma.clone();
+
+    if let Err(err) = signals::spawn_zombie_reaper() {
+        eprintln!("[pid1] WARN: {err}");
+    }
 
     match syscall_tools::bring_up_default_networking() {
         Ok(summary) => eprintln!("[net] {summary}"),
@@ -56,7 +62,6 @@ fn main() {
         executor.clone(),
         reflex.clone(),
     ));
-    let llm_engine: Arc<dyn LlmConstrainedEngine> = Arc::new(LazyGemmaEngine::spawn_default());
 
     let ssh_bind = SocketAddr::from(([0, 0, 0, 0], 22));
     let ssh_cfg = match SshServerConfig::new(ssh_bind) {
@@ -135,6 +140,7 @@ fn main() {
         eprintln!("[console] UART REPL exited with error: {err}");
     }
 
+    lazy_gemma.shutdown();
     let _ = sys_ctrl.trigger_chaos(ChaosKind::StopAll);
     let _ = reflex.disarm_magic_close();
     rt.shutdown_timeout(Duration::from_millis(200));

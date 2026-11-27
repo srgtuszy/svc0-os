@@ -77,7 +77,9 @@ impl EpollReflexController {
         if guard.is_some() {
             return;
         }
-        if let Ok(handle) = spawn_epoll_monitor(Arc::clone(&self.hub)) {
+        if let Ok(handle) =
+            spawn_epoll_monitor(Arc::clone(&self.hub), Some(Arc::clone(&self.watchdog)))
+        {
             *guard = Some(handle);
         }
     }
@@ -203,5 +205,265 @@ impl ReflexController for EpollReflexController {
 
     fn pet_watchdog(&self) -> Result<(), String> {
         self.watchdog.pet()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use abi_contract::{ProcessSummary, RebootMode, SignalKind, StateSnapshot, ToolOutput, ToolResult};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockExecutor {
+        exec_ok: bool,
+        health_probe_result: Result<(), String>,
+        restore_result: Result<String, String>,
+        exec_calls: AtomicUsize,
+        snapshot_calls: AtomicUsize,
+        probe_calls: AtomicUsize,
+        restore_calls: AtomicUsize,
+    }
+
+    impl MockExecutor {
+        fn new(exec_ok: bool, health_probe_result: Result<(), String>) -> Self {
+            Self {
+                exec_ok,
+                health_probe_result,
+                restore_result: Ok("eth0 restored to UP mtu 1500".to_string()),
+                exec_calls: AtomicUsize::new(0),
+                snapshot_calls: AtomicUsize::new(0),
+                probe_calls: AtomicUsize::new(0),
+                restore_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl SyscallExecutor for MockExecutor {
+        fn execute(&self, tool: &SysAdminTool) -> ToolResult {
+            self.exec_calls.fetch_add(1, Ordering::SeqCst);
+            if self.exec_ok {
+                ToolResult::success(
+                    tool,
+                    12,
+                    ToolOutput::Mutated {
+                        summary: format!("executed {}", tool.name()),
+                    },
+                )
+            } else {
+                ToolResult::failure(tool, 12, "simulated syscall failure")
+            }
+        }
+
+        fn snapshot_before(&self, tool: &SysAdminTool) -> Result<Option<StateSnapshot>, String> {
+            self.snapshot_calls.fetch_add(1, Ordering::SeqCst);
+            match tool {
+                SysAdminTool::SetLinkState { iface, .. } => Ok(Some(StateSnapshot::NetInterface {
+                    iface: iface.clone(),
+                    was_up: true,
+                    mtu: 1500,
+                    ipv4_addrs: vec!["10.0.2.15/24".into()],
+                })),
+                _ => Ok(None),
+            }
+        }
+
+        fn restore_snapshot(&self, _snapshot: &StateSnapshot) -> Result<String, String> {
+            self.restore_calls.fetch_add(1, Ordering::SeqCst);
+            self.restore_result.clone()
+        }
+
+        fn health_probe(&self, _snapshot: &StateSnapshot) -> Result<(), String> {
+            self.probe_calls.fetch_add(1, Ordering::SeqCst);
+            self.health_probe_result.clone()
+        }
+
+        fn describe_pid(&self, pid: u32) -> Option<ProcessSummary> {
+            if pid == 4242 {
+                Some(ProcessSummary {
+                    pid,
+                    ppid: 1,
+                    state: 'R',
+                    rss_kib: 65536,
+                    threads: 1,
+                    name: "chaos-memhog".into(),
+                })
+            } else {
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn pid_zero_and_one_are_rejected_without_execution() {
+        let controller = EpollReflexController::with_software_watchdog(10)
+            .with_settle_delay(Duration::ZERO);
+        let exec = MockExecutor::new(true, Ok(()));
+
+        for pid in [0, 1] {
+            let outcome = controller.execute_guarded(
+                &SysAdminTool::KillProcess {
+                    pid,
+                    signal: SignalKind::SIGKILL,
+                },
+                &exec,
+                true,
+            );
+            assert!(matches!(outcome, GuardedExecutionOutcome::Rejected(_)));
+        }
+        assert_eq!(exec.exec_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn readonly_executes_immediately() {
+        let controller = EpollReflexController::with_software_watchdog(10);
+        let exec = MockExecutor::new(true, Ok(()));
+
+        let outcome = controller.execute_guarded(&SysAdminTool::GetMemoryStats, &exec, false);
+        match outcome {
+            GuardedExecutionOutcome::Executed(res) => assert!(res.ok),
+            other => panic!("expected Executed, got {other:?}"),
+        }
+        assert_eq!(exec.exec_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(exec.snapshot_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn destructive_requires_confirmation_and_includes_pid_details() {
+        let controller = EpollReflexController::with_software_watchdog(10);
+        let exec = MockExecutor::new(true, Ok(()));
+        let kill_tool = SysAdminTool::KillProcess {
+            pid: 4242,
+            signal: SignalKind::SIGTERM,
+        };
+
+        let unconfirmed = controller.execute_guarded(&kill_tool, &exec, false);
+        match unconfirmed {
+            GuardedExecutionOutcome::ConfirmationRequired { prompt, .. } => {
+                assert!(prompt.contains("4242"));
+                assert!(prompt.contains("chaos-memhog"));
+                assert!(prompt.contains("65536"));
+                assert!(prompt.contains("[y/N]"));
+            }
+            other => panic!("expected ConfirmationRequired, got {other:?}"),
+        }
+        assert_eq!(exec.exec_calls.load(Ordering::SeqCst), 0);
+
+        let reboot_unconfirmed = controller.execute_guarded(
+            &SysAdminTool::SystemReboot {
+                mode: RebootMode::Restart,
+            },
+            &exec,
+            false,
+        );
+        match reboot_unconfirmed {
+            GuardedExecutionOutcome::ConfirmationRequired { prompt, .. } => {
+                assert!(prompt.contains("Restart"));
+            }
+            other => panic!("expected ConfirmationRequired, got {other:?}"),
+        }
+
+        let confirmed = controller.execute_guarded(&kill_tool, &exec, true);
+        assert!(matches!(confirmed, GuardedExecutionOutcome::Executed(r) if r.ok));
+        assert_eq!(exec.exec_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn reversible_healthy_probe_commits_without_rollback() {
+        let controller = EpollReflexController::with_software_watchdog(10)
+            .with_settle_delay(Duration::ZERO);
+        let exec = MockExecutor::new(true, Ok(()));
+        let link_tool = SysAdminTool::SetLinkState {
+            iface: "eth0".into(),
+            up: true,
+            mtu: Some(1400),
+        };
+
+        let outcome = controller.execute_guarded(&link_tool, &exec, false);
+        assert!(matches!(outcome, GuardedExecutionOutcome::Executed(r) if r.ok));
+        assert_eq!(exec.snapshot_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(exec.exec_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(exec.probe_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(exec.restore_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(controller.watchdog().pet_count(), 1);
+        assert!(controller.recent_events(10).is_empty());
+    }
+
+    #[test]
+    fn reversible_failed_execution_skips_probe_and_rollback() {
+        let controller = EpollReflexController::with_software_watchdog(10)
+            .with_settle_delay(Duration::ZERO);
+        let exec = MockExecutor::new(false, Err("unreachable".into()));
+        let link_tool = SysAdminTool::SetLinkState {
+            iface: "eth0".into(),
+            up: false,
+            mtu: None,
+        };
+
+        let outcome = controller.execute_guarded(&link_tool, &exec, false);
+        assert!(matches!(outcome, GuardedExecutionOutcome::Executed(r) if !r.ok));
+        assert_eq!(exec.probe_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(exec.restore_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn reversible_failed_health_probe_triggers_automatic_rollback_and_broadcast() {
+        let controller = EpollReflexController::with_software_watchdog(10)
+            .with_settle_delay(Duration::ZERO);
+        let mut rx = controller.subscribe();
+        let exec = MockExecutor::new(true, Err("carrier lost on eth0".into()));
+        let link_tool = SysAdminTool::SetLinkState {
+            iface: "eth0".into(),
+            up: false,
+            mtu: None,
+        };
+
+        let outcome = controller.execute_guarded(&link_tool, &exec, false);
+        match outcome {
+            GuardedExecutionOutcome::RolledBack {
+                attempted,
+                probe_error,
+                restored_summary,
+            } => {
+                assert!(attempted.ok);
+                assert_eq!(probe_error, "carrier lost on eth0");
+                assert_eq!(restored_summary, "eth0 restored to UP mtu 1500");
+            }
+            other => panic!("expected RolledBack, got {other:?}"),
+        }
+
+        assert_eq!(exec.snapshot_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(exec.exec_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(exec.probe_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(exec.restore_calls.load(Ordering::SeqCst), 1);
+        // Watchdog petted before execute and after rollback
+        assert_eq!(controller.watchdog().pet_count(), 2);
+
+        let expected_event = KernelEvent::RollbackTriggered {
+            tool_name: "set_link_state".into(),
+            reason: "carrier lost on eth0".into(),
+            restored_summary: "eth0 restored to UP mtu 1500".into(),
+        };
+        assert_eq!(controller.recent_events(5), vec![expected_event.clone()]);
+        assert_eq!(rx.try_recv().expect("broadcast received"), expected_event);
+    }
+
+    #[test]
+    fn background_monitor_lifecycle_and_synthetic_events() {
+        let controller = EpollReflexController::with_software_watchdog(10);
+        let mut rx = controller.subscribe();
+        controller.start_background_monitors();
+        // Idempotent second start
+        controller.start_background_monitors();
+
+        let synthetic = KernelEvent::Uevent {
+            action: "change".into(),
+            subsystem: "net".into(),
+            devpath: "/devices/virtual/net/eth0".into(),
+        };
+        controller.push_synthetic_or_external_event(synthetic.clone());
+        assert!(controller.recent_events(10).contains(&synthetic));
+        let received = rx.try_recv().expect("synthetic broadcast");
+        assert_eq!(received, synthetic);
+        // Dropping `controller` signals `stop_fd` and joins the epoll thread cleanly.
     }
 }

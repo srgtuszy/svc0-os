@@ -2,6 +2,7 @@
 //! and cgroup v2 PSI `/proc/pressure/{memory,cpu,io}`) with a bounded 64-event ring
 //! buffer and live `tokio::sync::broadcast` fan-out.
 
+use crate::watchdog::WatchdogDriver;
 use abi_contract::{KernelEvent, PsiResource};
 use rustix::event::{epoll, eventfd, EventfdFlags};
 use rustix::fd::{AsFd, FromRawFd, OwnedFd};
@@ -296,8 +297,12 @@ impl Drop for EpollMonitorHandle {
     }
 }
 
-/// Spawn the non-blocking `epoll` monitor thread feeding `hub`.
-pub fn spawn_epoll_monitor(hub: Arc<EventHub>) -> Result<EpollMonitorHandle, String> {
+/// Spawn the non-blocking `epoll` monitor thread feeding `hub` and optionally
+/// keeping `watchdog` alive periodically on the 500ms timer tick.
+pub fn spawn_epoll_monitor(
+    hub: Arc<EventHub>,
+    watchdog: Option<Arc<WatchdogDriver>>,
+) -> Result<EpollMonitorHandle, String> {
     let stop_fd = eventfd(0, EventfdFlags::NONBLOCK | EventfdFlags::CLOEXEC)
         .map_err(|e| format!("eventfd failed: {e}"))?;
     let stop_fd_thread = stop_fd
@@ -381,6 +386,7 @@ pub fn spawn_epoll_monitor(hub: Arc<EventHub>) -> Result<EpollMonitorHandle, Str
         .spawn(move || {
             run_epoll_loop(
                 hub,
+                watchdog,
                 epoll_fd,
                 stop_fd_thread,
                 kmsg_fd,
@@ -485,6 +491,7 @@ fn create_psi_timerfd() -> Option<OwnedFd> {
 #[allow(clippy::too_many_arguments)]
 fn run_epoll_loop(
     hub: Arc<EventHub>,
+    watchdog: Option<Arc<WatchdogDriver>>,
     epoll_fd: OwnedFd,
     _stop_fd: OwnedFd,
     kmsg_fd: Option<OwnedFd>,
@@ -497,6 +504,7 @@ fn run_epoll_loop(
     let mut events = epoll::EventVec::with_capacity(16);
     let mut psi_tracker = PsiTracker::default();
     let mut read_buf = [0u8; 4096];
+    let mut timer_ticks: u64 = 0;
 
     loop {
         match epoll::wait(&epoll_fd, &mut events, -1) {
@@ -535,6 +543,14 @@ fn run_epoll_loop(
                     check_psi_resource(PsiResource::Memory, &mut psi_tracker, &hub);
                     check_psi_resource(PsiResource::Cpu, &mut psi_tracker, &hub);
                     check_psi_resource(PsiResource::Io, &mut psi_tracker, &hub);
+                    timer_ticks = timer_ticks.wrapping_add(1);
+                    if timer_ticks % 4 == 0 {
+                        if let Some(ref wd) = watchdog {
+                            if !wd.is_disarmed() {
+                                let _ = wd.pet();
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -591,5 +607,183 @@ fn check_psi_resource(resource: PsiResource, tracker: &mut PsiTracker, hub: &Eve
     };
     if let Some(ev) = tracker.observe_sample(resource, sample, Instant::now()) {
         hub.push(ev);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kmsg_parser_filters_warn_err_and_critical_keywords() {
+        // Level 4 (warn) emits alert
+        let warn = parse_kmsg_line("4,102,551234,-;ext4: filesystem mounted read-only\n")
+            .expect("warn level <= 4");
+        assert_eq!(
+            warn,
+            KernelEvent::KernelLogAlert {
+                level: 4,
+                seq: 102,
+                message: "ext4: filesystem mounted read-only".into(),
+            }
+        );
+
+        // Facility + level (11 = 1*8 + 3 = err) emits alert with level 3
+        let err = parse_kmsg_line("11,200,900000,-;blk_update_request: I/O error\n")
+            .expect("err level 3");
+        assert_eq!(
+            err,
+            KernelEvent::KernelLogAlert {
+                level: 3,
+                seq: 200,
+                message: "blk_update_request: I/O error".into(),
+            }
+        );
+
+        // Info (level 6) with critical keywords emits alert
+        assert!(parse_kmsg_line("6,300,100,-;Out of memory: Killed process 42 (chaos)\n").is_some());
+        assert!(parse_kmsg_line("6,301,100,-;Killed process 42 (chaos) total-vm:512000kB\n").is_some());
+        assert!(parse_kmsg_line("6,302,100,-;i6300esb: watchdog timer expired\n").is_some());
+
+        // Routine info (level 6) without critical keywords is ignored
+        assert!(parse_kmsg_line("6,303,100,-;virtio_net virtio1 eth0: link up\n").is_none());
+        // Malformed line is ignored
+        assert!(parse_kmsg_line("not-a-kmsg-record").is_none());
+    }
+
+    #[test]
+    fn uevent_parser_extracts_action_subsystem_devpath() {
+        let payload = b"add@/devices/pci0000:00/virtio0/block/vda\0ACTION=add\0DEVPATH=/devices/pci0000:00/virtio0/block/vda\0SUBSYSTEM=block\0SEQNUM=17\0";
+        let ev = parse_uevent_payload(payload).expect("valid uevent");
+        assert_eq!(
+            ev,
+            KernelEvent::Uevent {
+                action: "add".into(),
+                subsystem: "block".into(),
+                devpath: "/devices/pci0000:00/virtio0/block/vda".into(),
+            }
+        );
+
+        let missing_devpath = b"ACTION=remove\0SUBSYSTEM=net\0";
+        assert!(parse_uevent_payload(missing_devpath).is_none());
+    }
+
+    #[test]
+    fn psi_parser_and_tracker_detect_spikes_with_cooldown() {
+        let mem_txt = "some avg10=0.00 avg60=0.00 avg300=0.00 total=100000\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=20000\n";
+        let s0 = parse_psi_metrics(mem_txt).expect("parse mem psi");
+        assert_eq!(s0.some_avg10, 0.0);
+        assert_eq!(s0.full_avg10, 0.0);
+        assert_eq!(s0.some_total_us, 100_000);
+
+        let cpu_txt = "some avg10=0.75 avg60=0.20 avg300=0.05 total=500000\n";
+        let cpu = parse_psi_metrics(cpu_txt).expect("parse cpu psi without full line");
+        assert!((cpu.some_avg10 - 0.75).abs() < f32::EPSILON);
+        assert_eq!(cpu.full_avg10, 0.0);
+
+        let mut tracker = PsiTracker::new(Duration::from_secs(2));
+        let t0 = Instant::now();
+
+        // Baseline sample with high cumulative total does not trigger a spike
+        assert!(tracker
+            .observe_sample(PsiResource::Memory, s0, t0)
+            .is_none());
+
+        // Small delta (< 25_000 us) and low avg10 does not trigger
+        let quiet = PsiSample {
+            some_avg10: 0.10,
+            full_avg10: 0.0,
+            some_total_us: 110_000,
+        };
+        assert!(tracker
+            .observe_sample(PsiResource::Memory, quiet, t0 + Duration::from_millis(500))
+            .is_none());
+
+        // Total jump >= 25_000 us triggers PsiSpike even if avg10 is still < 0.5
+        let jump = PsiSample {
+            some_avg10: 0.25,
+            full_avg10: 0.05,
+            some_total_us: 140_000,
+        };
+        let spike = tracker
+            .observe_sample(PsiResource::Memory, jump, t0 + Duration::from_millis(1000))
+            .expect("delta >= 25_000 us triggers spike");
+        assert_eq!(
+            spike,
+            KernelEvent::PsiSpike {
+                resource: PsiResource::Memory,
+                some_avg10: 0.25,
+                full_avg10: 0.05,
+            }
+        );
+
+        // Another spike within cooldown (2s) is deduplicated
+        let high_avg = PsiSample {
+            some_avg10: 3.50,
+            full_avg10: 1.20,
+            some_total_us: 200_000,
+        };
+        assert!(tracker
+            .observe_sample(PsiResource::Memory, high_avg, t0 + Duration::from_millis(1500))
+            .is_none());
+
+        // After cooldown elapses, spike fires again
+        assert!(tracker
+            .observe_sample(PsiResource::Memory, high_avg, t0 + Duration::from_millis(3100))
+            .is_some());
+
+        // Independent resource (CPU) is not blocked by Memory cooldown
+        assert!(tracker
+            .observe_sample(PsiResource::Cpu, cpu, t0 + Duration::from_millis(1100))
+            .is_some());
+    }
+
+    #[test]
+    fn event_hub_caps_ring_buffer_at_64_and_broadcasts() {
+        let hub = EventHub::new();
+        let mut rx = hub.subscribe();
+
+        for seq in 0..80_u64 {
+            hub.push(KernelEvent::KernelLogAlert {
+                level: 4,
+                seq,
+                message: format!("msg-{seq}"),
+            });
+        }
+
+        let all = hub.recent(100);
+        assert_eq!(all.len(), EVENT_RING_CAPACITY);
+        assert_eq!(
+            all.first(),
+            Some(&KernelEvent::KernelLogAlert {
+                level: 4,
+                seq: 16,
+                message: "msg-16".into(),
+            })
+        );
+        assert_eq!(
+            all.last(),
+            Some(&KernelEvent::KernelLogAlert {
+                level: 4,
+                seq: 79,
+                message: "msg-79".into(),
+            })
+        );
+
+        let tail5 = hub.recent(5);
+        assert_eq!(tail5.len(), 5);
+        assert_eq!(
+            tail5.first(),
+            Some(&KernelEvent::KernelLogAlert {
+                level: 4,
+                seq: 75,
+                message: "msg-75".into(),
+            })
+        );
+        assert!(hub.recent(0).is_empty());
+
+        // Broadcast channel received the events pushed while subscribed (lagged or live)
+        let first_recv = rx.try_recv();
+        assert!(first_recv.is_ok() || matches!(first_recv, Err(broadcast::error::TryRecvError::Lagged(_))));
     }
 }

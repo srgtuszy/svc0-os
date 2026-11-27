@@ -81,6 +81,19 @@ impl WatchdogDriver {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_fd(fd: OwnedFd, timeout_secs: u32) -> Self {
+        Self {
+            state: Mutex::new(WatchdogState {
+                fd: Some(fd),
+                timeout_secs,
+                last_pet: Instant::now(),
+                pet_count: 0,
+                disarmed: false,
+            }),
+        }
+    }
+
     /// Returns `true` if backed by an open `/dev/watchdog` file descriptor.
     pub fn is_hardware(&self) -> bool {
         self.state
@@ -199,5 +212,58 @@ impl WatchdogDriver {
         }
         guard.disarmed = true;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn software_watchdog_pet_timeout_and_magic_close() {
+        let wd = WatchdogDriver::software_only(10);
+        assert!(!wd.is_hardware());
+        assert!(!wd.is_disarmed());
+        assert_eq!(wd.timeout_secs(), 10);
+        assert_eq!(wd.pet_count(), 0);
+
+        wd.pet().expect("pet succeeds in software mode");
+        assert_eq!(wd.pet_count(), 1);
+
+        let applied = wd.set_timeout(15).expect("set_timeout succeeds");
+        assert_eq!(applied, 15);
+        assert_eq!(wd.timeout_secs(), 15);
+
+        wd.disarm_magic_close().expect("magic close succeeds");
+        assert!(wd.is_disarmed());
+        assert!(wd.pet().is_err());
+        assert!(wd.set_timeout(20).is_err());
+        // Idempotent second call
+        wd.disarm_magic_close().expect("second magic close is ok");
+    }
+
+    #[test]
+    fn fd_watchdog_writes_keepalive_and_magic_v_before_closing() {
+        let (rx, tx) = std::os::unix::net::UnixStream::pair().expect("unix socket pair");
+        let write_fd = OwnedFd::from(tx);
+        let wd = WatchdogDriver::from_fd(write_fd, 10);
+        assert!(wd.is_hardware());
+
+        wd.pet().expect("pet writes keepalive byte");
+        let mut buf = [0u8; 8];
+        let n = rustix::io::read(&rx, &mut buf).expect("read keepalive");
+        assert_eq!(&buf[..n], b"1");
+
+        wd.disarm_magic_close()
+            .expect("magic close writes 'V' and closes fd");
+        assert!(!wd.is_hardware());
+        assert!(wd.is_disarmed());
+
+        let n = rustix::io::read(&rx, &mut buf).expect("read magic close");
+        assert_eq!(&buf[..n], b"V");
+
+        // Write end is now closed, so subsequent read observes EOF (0 bytes).
+        let eof = rustix::io::read(&rx, &mut buf).expect("read eof");
+        assert_eq!(eof, 0);
     }
 }

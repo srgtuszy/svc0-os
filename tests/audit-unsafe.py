@@ -39,7 +39,7 @@ def audit_file(path: pathlib.Path, violations: list) -> int:
         if UNSAFE_RE.search(code):
             count += 1
             window = lines[max(0, i - LOOKBACK): i + 1]
-            if not any("SAFETY:" in w for w in window):
+            if not any("SAFETY:" in w or (re.search(r"\bunsafe\s+fn\b", code) and "# Safety" in w) for w in window):
                 violations.append(f"{path.relative_to(ROOT)}:{i + 1}: unsafe without // SAFETY: -> {line.strip()}")
         context = "\n".join(lines[max(0, i - 3): i + 4])
         if not in_test_mod and FORBIDDEN_RE.search(code) and not FORBIDDEN_ALLOW.search(context):

@@ -116,7 +116,9 @@ if [[ -f "$ARTIFACTS_DIR/model-tiny.ext4" ]]; then
 fi
 
 echo "=== [3/4] QEMU x86_64 KVM Boot Smoke ==="
-run_boot_smoke "x86_64" "$MAX_BOOT_MS" \
+X86_EXPECT_ARCH=""
+[[ ${#DRIVE_MODEL[@]} -gt 0 ]] && X86_EXPECT_ARCH="gemma3"
+SVC0_SMOKE_EXPECT_ARCH="$X86_EXPECT_ARCH" run_boot_smoke "x86_64" "$MAX_BOOT_MS" \
     qemu-system-x86_64 \
     -enable-kvm \
     -cpu host \
@@ -150,5 +152,32 @@ run_boot_smoke "aarch64" 0 \
     -device i6300esb \
     -watchdog-action reset \
     "${DRIVE_MODEL[@]}"
+
+# Optional Gemma 4 E2B showcase (4 GB VM, lazy-mmap PLE): SVC0_SMOKE_GEMMA4=1.
+if [[ "${SVC0_SMOKE_GEMMA4:-0}" == "1" ]]; then
+    if [[ ! -f "$ARTIFACTS_DIR/model-gemma4.ext4" ]]; then
+        echo "FAIL: SVC0_SMOKE_GEMMA4=1 but $ARTIFACTS_DIR/model-gemma4.ext4 is missing (just models gemma4)" >&2
+        exit 1
+    fi
+    echo "=== [extra] QEMU x86_64 KVM Gemma 4 E2B (4 GB) Smoke ==="
+    # AnonPages must stay < 2 GiB: the 1.32 GB PLE table must remain page-cache mmap-backed.
+    SVC0_SMOKE_EXPECT_ARCH=gemma4 SVC0_SMOKE_TIER1_TIMEOUT="${SVC0_SMOKE_GEMMA4_TIMEOUT:-900}" \
+    SVC0_SMOKE_MAX_ANON_KIB=2097152 run_boot_smoke "x86_64" "$MAX_BOOT_MS" \
+        qemu-system-x86_64 \
+        -enable-kvm \
+        -cpu host \
+        -smp 4 \
+        -m 4G \
+        -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:__SSH_PORT__-:22" \
+        -no-reboot \
+        -nographic \
+        -kernel "$ARTIFACTS_DIR/vmlinuz-x86_64" \
+        -initrd "$INITRAMFS_DIR/initramfs-x86_64.cpio" \
+        -append "console=ttyS0 quiet panic=-1 init=/init" \
+        -device virtio-rng-pci \
+        -device i6300esb \
+        -watchdog-action reset \
+        -drive "file=$ARTIFACTS_DIR/model-gemma4.ext4,format=raw,readonly=on,if=virtio"
+fi
 
 echo "ALL 4 VERIFICATION GATES PASSED."

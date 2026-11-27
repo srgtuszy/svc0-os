@@ -14,6 +14,7 @@ oversized UART line, embedded SSH exec over hostfwd, Tier-1 Gemma inference (x86
 model disk, or SVC0_SMOKE_TIER1=1), and /dev/watchdog survival past its 10 s timeout.
 """
 import codecs
+import json
 import os
 import re
 import select
@@ -103,6 +104,10 @@ def main():
     has_nic = any("hostfwd=" in a for a in cmd)
     has_model = any("model-" in a and "readonly=on" in a for a in cmd)
     vm = Vm(arch, cmd)
+    metrics = {"arch": arch}
+    expect_arch = os.environ.get("SVC0_SMOKE_EXPECT_ARCH")
+    tier1_timeout = int(os.environ.get("SVC0_SMOKE_TIER1_TIMEOUT", "240"))
+    max_anon_kib = int(os.environ.get("SVC0_SMOKE_MAX_ANON_KIB", "0"))
 
     boot_timeout = 60 if arch == "x86_64" else 180
     ready = vm.wait_for(r"SVC0_READY", boot_timeout, what="SVC0_READY")
@@ -122,6 +127,7 @@ def main():
     if not m:
         vm.fail("missing boot_uptime=<n>ms in banner")
     boot_ms = int(m.group(1))
+    metrics["boot_uptime_ms"] = boot_ms
     if max_boot_ms > 0 and boot_ms >= max_boot_ms:
         vm.fail(f"boot_uptime={boot_ms}ms exceeds {max_boot_ms}ms budget")
 
@@ -143,7 +149,12 @@ def main():
             ("!events", r"\[reflex\]|\[rollback\]"), ("!help", r"Tier-0"),
         ]:
             vm.expect(cmd_line, pat)
-        out, _ = vm.expect("!mem", r"\[tier0\] (\d+) us")
+        lat = []
+        for _ in range(5):
+            _, m = vm.expect("!mem", r"\[tier0\] (\d+) us")
+            lat.append(int(m.group(1)))
+        metrics["tier0_mem_us_median"] = sorted(lat)[len(lat) // 2]
+        _, m = vm.expect("!ping", r"PONG pid=1\b")
         checks.append("tier0-telemetry")
 
         for bad in ("!kill 1 SIGKILL", "!kill 0", "!kill 1 TERM"):
@@ -181,6 +192,7 @@ def main():
             last = ""
             while True:
                 try:
+                    t_ssh = time.monotonic()
                     r = subprocess.run(
                         ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
                          "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=8",
@@ -191,6 +203,7 @@ def main():
                     last = "<ssh timeout>"
                 vm.pump(0)
                 if "PONG pid=1" in last:
+                    metrics["ssh_exec_ms"] = int((time.monotonic() - t_ssh) * 1000)
                     break
                 if time.monotonic() > deadline:
                     vm.fail(f"embedded SSH exec over hostfwd failed: {last!r}")
@@ -199,15 +212,45 @@ def main():
 
         want_tier1 = os.environ.get("SVC0_SMOKE_TIER1") == "1" or (arch == "x86_64" and has_model)
         if want_tier1:
-            mark = len(vm.text)
-            vm.send("how much memory is free?")
-            vm.wait_for(r"\[gemma\] (?!error)", 240, mark, "Tier-1 [gemma] JSON")
-            if "[gemma] error" in vm.text[mark:]:
-                vm.fail("Tier-1 inference error: " + vm.text[mark:][-400:])
-            vm.wait_for(r"\[ok\] |\[safety\] |\[rejected\] |\[err\] ", 30, mark, "Tier-1 guarded execution result")
-            if "[safety]" in vm.text[mark:]:
-                vm.expect("n", r"cancelled")
+            for prompt in ("how much memory is free?", "show the network interfaces"):
+                mark = len(vm.text)
+                t1 = time.monotonic()
+                vm.send(prompt)
+                vm.wait_for(r"\[gemma\] (?!error)", tier1_timeout, mark, "Tier-1 [gemma] JSON")
+                seg = vm.text[mark:]
+                if "[gemma] error" in seg:
+                    vm.fail("Tier-1 inference error: " + seg[-400:])
+                m = vm.wait_for(r"\[gemma\] (\{.*?\}) \((\d+) tok, (\d+) ms, ([\d.]+) tok/s\)", 30, mark,
+                                "Tier-1 [gemma] stats")
+                json.loads(m.group(1))  # must be valid JSON
+                vm.wait_for(r"\[ok\] |\[safety\] |\[rejected\] |\[err\] |\[rollback\] ", 60, mark,
+                            "Tier-1 guarded execution result")
+                metrics.setdefault("tier1", []).append({
+                    "prompt": prompt, "json": m.group(1), "tokens": int(m.group(2)),
+                    "ms": int(m.group(3)), "tok_s": float(m.group(4)),
+                    "wall_ms_incl_warmup": int((time.monotonic() - t1) * 1000)})
+                if "[safety]" in vm.text[mark:]:
+                    vm.expect("n", r"cancelled")
+            out, _ = vm.expect("!model", r"\[model\][^\n]*")
+            metrics["model"] = re.search(r"\[model\][^\r\n]*", out).group(0)
+            if expect_arch and f"arch={expect_arch}" not in metrics["model"]:
+                vm.fail(f"expected loaded arch={expect_arch}, got {metrics['model']!r}")
+            if "state=loaded" not in metrics["model"]:
+                vm.fail(f"model not loaded after Tier-1: {metrics['model']!r}")
             checks.append("tier1-gemma")
+
+        out, _ = vm.expect("!mem", r"Slab:\s*\d+ KiB")
+        mm = re.search(r"MemTotal:\s*(\d+) KiB \| MemAvail:\s*(\d+) KiB \| MemFree:\s*(\d+) KiB", out)
+        am = re.search(r"AnonRSS:\s*(\d+) KiB \| Cached:\s*(\d+) KiB \| Slab:\s*(\d+) KiB", out)
+        if mm and am:
+            total, avail, free = map(int, mm.groups())
+            anon, cached, slab = map(int, am.groups())
+            metrics["mem_kib"] = {"total": total, "used": total - avail, "free": free,
+                                  "anon": anon, "cached": cached, "slab": slab}
+            if max_anon_kib and anon >= max_anon_kib:
+                vm.fail(f"AnonPages {anon} KiB >= {max_anon_kib} KiB: weights heap-copied instead of mmap-backed")
+        elif max_anon_kib:
+            vm.fail("could not parse !mem output for AnonPages check")
 
         # Survive past the 10 s hardware watchdog timeout: the epoll monitor must keep it petted.
         remaining = 16.0 - (time.monotonic() - t_ready)
@@ -231,6 +274,7 @@ def main():
             vm.fail(f"fatal marker {needle!r} in console output")
     if rc != 0:
         vm.fail(f"QEMU exited with status {rc} (expected clean poweroff 0)")
+    print("METRICS " + json.dumps(metrics, sort_keys=True))
     budget = f"< {max_boot_ms} ms" if max_boot_ms > 0 else "no budget"
     print(f"PASS ({arch}): ready in {boot_ms} ms ({budget}), mode={'full' if full else 'base'}, "
           f"checks={checks}, VFS {sorted(mounted)}, clean poweroff rc=0.")

@@ -90,13 +90,13 @@ podman build -t localhost/svc0-builder:latest -f Containerfile .
 ./scripts/podman-run.sh just kernels
 
 # 2. Boot the 512 MB FunctionGemma-270M VM under x86_64 KVM (auto-attaches TTY and publishes SSH on 127.0.0.1:2222, or next free port)
-./scripts/podman-run.sh just demo
+./scripts/podman-run.sh just boot
 
 # 3. Or boot the 4 GB Gemma 4 E2B PLE mmap profile under x86_64 KVM
-./scripts/podman-run.sh just demo-gemma4
+./scripts/podman-run.sh just boot-gemma4
 
 # 4. Or boot the ARM64 static binary under qemu-system-aarch64 (cortex-a76)
-./scripts/podman-run.sh just demo-arm64
+./scripts/podman-run.sh just boot-arm64
 ```
 
 ### Interactive Self-Healing Walkthrough
@@ -122,7 +122,7 @@ svc0# !link lo down
 [rollback] set_link_state auto-reverted (interface lo lost UP state / carrier) -> restored lo (up=true, mtu=65536)
 ```
 
-`./scripts/podman-run.sh just demo` automatically attaches an interactive TTY and publishes the VM's SSH port directly on host `127.0.0.1:2222` (or the next free localhost port printed in the boot banner if `2222` is already in use; override with `SVC0_SSH_PORT`). While the VM is running, connect from another host terminal directly into `PID 1`'s embedded pure-Rust SSH2 server (zero `sshd`, zero `/bin/sh`):
+`./scripts/podman-run.sh just boot` automatically attaches an interactive TTY and publishes the VM's SSH port directly on host `127.0.0.1:2222` (or the next free localhost port printed in the boot banner if `2222` is already in use; override with `SVC0_SSH_PORT`). While the VM is running, connect from another host terminal directly into `PID 1`'s embedded pure-Rust SSH2 server (zero `sshd`, zero `/bin/sh`):
 
 ```bash
 ssh -o StrictHostKeyChecking=no -p 2222 admin@127.0.0.1 '!ping'

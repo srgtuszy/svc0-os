@@ -17,17 +17,17 @@ if [[ -e /dev/kvm ]]; then
     KVM_ARGS+=(--device /dev/kvm --group-add keep-groups)
 fi
 
-IS_DEMO=0
+IS_INTERACTIVE=0
 CMD_STR="$*"
 if [[ "${SVC0_INTERACTIVE:-0}" == "1" ]] \
-    || [[ "$CMD_STR" =~ (^|[[:space:]])just[[:space:]]+demo(-[a-zA-Z0-9_-]+)?([[:space:]]|$) ]] \
+    || [[ "$CMD_STR" =~ (^|[[:space:]])just[[:space:]]+boot(-[a-zA-Z0-9_-]+)?([[:space:]]|$) ]] \
     || [[ "$CMD_STR" =~ boot-interactive\.sh ]]; then
-    IS_DEMO=1
+    IS_INTERACTIVE=1
 fi
 
 TTY_ARGS=()
 PORT_ARGS=()
-if [[ "$IS_DEMO" == "1" ]]; then
+if [[ "$IS_INTERACTIVE" == "1" ]]; then
     if [[ -t 0 && -t 1 ]]; then
         TTY_ARGS+=(-it)
     elif [[ "${SVC0_INTERACTIVE:-0}" == "1" ]]; then

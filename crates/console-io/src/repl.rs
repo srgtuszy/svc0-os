@@ -57,6 +57,22 @@ impl ReplOutcome {
             should_exit: true,
         }
     }
+
+    /// Exit code (`0` on success, `1` if the command/tool was rejected, malformed, or errored).
+    pub fn exit_code(&self) -> u32 {
+        let failed = self.output.lines().any(|line| {
+            line.starts_with("[err]")
+                || line.starts_with("[rejected]")
+                || line.starts_with("[gemma] error:")
+                || line.starts_with("[chaos] error:")
+                || line.starts_with("[svc0] shutdown error:")
+                || line.starts_with("[tier0] unknown ")
+                || line.starts_with("[tier0] usage:")
+                || line.starts_with("[tier0] invalid ")
+                || line.starts_with("[tier0] unsupported ")
+        });
+        u32::from(failed)
+    }
 }
 
 /// Stateful per-connection REPL session tracking pending `[y/N]` destructive confirmations

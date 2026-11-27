@@ -2141,8 +2141,6 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "sunset"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b52312b804ac95f10d3963f6ef5889117ad678bd6ce977be4aa4cf491bad78f"
 dependencies = [
  "aes",
  "ascii",
@@ -2171,8 +2169,6 @@ dependencies = [
 [[package]]
 name = "sunset-async"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c48a4197d9b5a2f74eeebc7a11524b2264e6ffbd9d9fc4a01aeefbc4535515fb"
 dependencies = [
  "embassy-futures",
  "embassy-sync",

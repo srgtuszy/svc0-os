@@ -129,7 +129,7 @@ enum ServerAction {
 }
 
 struct SessionFinish {
-    close_connection: bool,
+    drain_connection: bool,
 }
 
 /// Handle a single accepted SSH2 TCP connection through `sunset_async::SSHServer`.
@@ -185,10 +185,10 @@ async fn run_ssh_server_app<'a>(
     let mut active_sessions: FuturesUnordered<Pin<Box<dyn Future<Output = SessionFinish> + Send + 'a>>> =
         FuturesUnordered::new();
 
-    let mut close_connection = false;
     let mut authenticated = false;
     let auth_deadline = tokio::time::sleep(config.login_grace_time);
     tokio::pin!(auth_deadline);
+    let mut drain_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
 
     loop {
         tokio::select! {
@@ -199,8 +199,16 @@ async fn run_ssh_server_app<'a>(
                 // Pre-authentication LoginGraceTime expired (anti-slowloris guard).
                 break;
             }
+            _ = async {
+                if let Some(d) = drain_deadline.as_mut() {
+                    d.as_mut().await;
+                }
+            }, if drain_deadline.is_some() => {
+                // Fallback drain timeout after server already sent ChannelClose.
+                break;
+            }
             _ = tokio::time::sleep(config.idle_no_channel_timeout),
-                if authenticated && pending_channels.is_empty() && active_sessions.is_empty() => {
+                if authenticated && drain_deadline.is_none() && active_sessions.is_empty() => {
                 break;
             }
             action_res = poll_next_server_action(server, config, &mut pty_channels) => {
@@ -209,6 +217,7 @@ async fn run_ssh_server_app<'a>(
                         authenticated = true;
                     }
                     Ok(ServerAction::OpenChannel(ch)) => {
+                        drain_deadline = None;
                         let num = ch.num();
                         if let Ok(io) = server.stdio(ch).await {
                             pending_channels.insert(num, io);
@@ -216,17 +225,19 @@ async fn run_ssh_server_app<'a>(
                     }
                     Ok(ServerAction::StartShell(num)) => {
                         if let Some(io) = pending_channels.remove(&num) {
+                            drain_deadline = None;
                             let is_pty = pty_channels.remove(&num);
                             let rx = event_rx.resubscribe();
                             let ctx = ctx.clone();
-                            active_sessions.push(Box::pin(run_ssh_shell(io, is_pty, ctx, rx)));
+                            active_sessions.push(Box::pin(run_ssh_shell(server, io, is_pty, ctx, rx)));
                         }
                     }
                     Ok(ServerAction::StartExec(num, cmd)) => {
                         if let Some(io) = pending_channels.remove(&num) {
+                            drain_deadline = None;
                             let is_pty = pty_channels.remove(&num);
                             let ctx = ctx.clone();
-                            active_sessions.push(Box::pin(run_ssh_exec(io, is_pty, cmd, ctx)));
+                            active_sessions.push(Box::pin(run_ssh_exec(server, io, is_pty, cmd, ctx)));
                         }
                     }
                     Ok(ServerAction::Defunct) | Err(_) => {
@@ -235,19 +246,13 @@ async fn run_ssh_server_app<'a>(
                 }
             }
             Some(finish) = active_sessions.next(), if !active_sessions.is_empty() => {
-                if finish.close_connection && active_sessions.is_empty() {
-                    close_connection = true;
-                    break;
+                if finish.drain_connection && active_sessions.is_empty() && pending_channels.is_empty() {
+                    drain_deadline = Some(Box::pin(tokio::time::sleep(Duration::from_secs(2))));
                 }
             }
         }
     }
 
-    if close_connection {
-        // Allow `sunset-async` output_loop to flush encrypted ChannelData packets
-        // onto the TCP stream before closing the transport socket.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
     close_signal.notify_waiters();
     Ok(())
 }
@@ -322,12 +327,14 @@ async fn poll_next_server_action(
 }
 
 async fn run_ssh_exec(
+    server: &SSHServer<'_>,
     io: ChanInOut<'_>,
     is_pty: bool,
     cmd: String,
     ctx: Arc<ConsoleContext>,
 ) -> SessionFinish {
     let (chan_in, mut chan_out) = io.split();
+    let chan_num = chan_out.num();
     drop(chan_in);
     drop(io);
 
@@ -337,9 +344,11 @@ async fn run_ssh_exec(
         );
         let payload = format_for_channel(&msg, is_pty);
         let _ = write_chan_all(&mut chan_out, &payload).await;
+        let _ = server.send_exit_status(chan_num, 1).await;
+        let _ = server.close_channel(chan_num).await;
         drop(chan_out);
         return SessionFinish {
-            close_connection: true,
+            drain_connection: true,
         };
     }
 
@@ -349,14 +358,21 @@ async fn run_ssh_exec(
     })
     .await;
 
-    if let Ok(outcome) = outcome {
-        let payload = format_for_channel(&outcome.output, is_pty);
-        let _ = write_chan_all(&mut chan_out, &payload).await;
-    }
+    let exit_code = match outcome {
+        Ok(outcome) => {
+            let code = outcome.exit_code();
+            let payload = format_for_channel(&outcome.output, is_pty);
+            let _ = write_chan_all(&mut chan_out, &payload).await;
+            code
+        }
+        Err(_) => 1,
+    };
 
+    let _ = server.send_exit_status(chan_num, exit_code).await;
+    let _ = server.close_channel(chan_num).await;
     drop(chan_out);
     SessionFinish {
-        close_connection: true,
+        drain_connection: true,
     }
 }
 
@@ -368,12 +384,14 @@ enum EscState {
 }
 
 async fn run_ssh_shell(
+    server: &SSHServer<'_>,
     io: ChanInOut<'_>,
     is_pty: bool,
     ctx: Arc<ConsoleContext>,
     mut events: broadcast::Receiver<KernelEvent>,
 ) -> SessionFinish {
     let (mut chan_in, mut chan_out) = io.split();
+    let chan_num = chan_out.num();
     drop(io);
 
     let mut repl = Some(ReplSession::new(ctx));
@@ -388,7 +406,7 @@ async fn run_ssh_shell(
     init_bytes.extend_from_slice(repl.as_ref().unwrap().prompt().as_bytes());
     if write_chan_all(&mut chan_out, &init_bytes).await.is_err() {
         return SessionFinish {
-            close_connection: false,
+            drain_connection: false,
         };
     }
 
@@ -408,7 +426,7 @@ async fn run_ssh_shell(
                         let msg = format!("\n{kernel_event}\n{prompt}");
                         let bytes = format_for_channel(&msg, is_pty);
                         if write_chan_all(&mut chan_out, &bytes).await.is_err() {
-                            return SessionFinish { close_connection: false };
+                            return SessionFinish { drain_connection: false };
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -416,7 +434,7 @@ async fn run_ssh_shell(
                         let msg = format!("\n[reflex] ({skipped} buffered events skipped)\n{prompt}");
                         let bytes = format_for_channel(&msg, is_pty);
                         if write_chan_all(&mut chan_out, &bytes).await.is_err() {
-                            return SessionFinish { close_connection: false };
+                            return SessionFinish { drain_connection: false };
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => {
@@ -427,7 +445,7 @@ async fn run_ssh_shell(
             read_res = chan_in.read(&mut read_buf) => {
                 match read_res {
                     Ok(0) | Err(_) => {
-                        return SessionFinish { close_connection: false };
+                        return SessionFinish { drain_connection: false };
                     }
                     Ok(n) => {
                         enum LineAction {
@@ -540,13 +558,15 @@ async fn run_ssh_shell(
                         if !echo_bytes.is_empty()
                             && write_chan_all(&mut chan_out, &echo_bytes).await.is_err()
                         {
-                            return SessionFinish { close_connection: false };
+                            return SessionFinish { drain_connection: false };
                         }
 
                         if ctrl_d_exit {
                             let bye = format_for_channel("\n[svc0] closing SSH session\n", is_pty);
                             let _ = write_chan_all(&mut chan_out, &bye).await;
-                            return SessionFinish { close_connection: true };
+                            let _ = server.send_exit_status(chan_num, 0).await;
+                            let _ = server.close_channel(chan_num).await;
+                            return SessionFinish { drain_connection: true };
                         }
 
                         for action in actions {
@@ -560,7 +580,7 @@ async fn run_ssh_shell(
                                         is_pty,
                                     );
                                     if write_chan_all(&mut chan_out, &warn).await.is_err() {
-                                        return SessionFinish { close_connection: false };
+                                        return SessionFinish { drain_connection: false };
                                     }
                                 }
                                 LineAction::Execute(line) => {
@@ -571,7 +591,9 @@ async fn run_ssh_shell(
                                     {
                                         let bye = format_for_channel("[svc0] closing SSH session\n", is_pty);
                                         let _ = write_chan_all(&mut chan_out, &bye).await;
-                                        return SessionFinish { close_connection: true };
+                                        let _ = server.send_exit_status(chan_num, 0).await;
+                                        let _ = server.close_channel(chan_num).await;
+                                        return SessionFinish { drain_connection: true };
                                     }
 
                                     let (returned_session, outcome) = if trimmed.is_empty() {
@@ -586,7 +608,7 @@ async fn run_ssh_shell(
                                         {
                                             Ok(pair) => pair,
                                             Err(_) => {
-                                                return SessionFinish { close_connection: false };
+                                                return SessionFinish { drain_connection: false };
                                             }
                                         }
                                     };
@@ -595,12 +617,14 @@ async fn run_ssh_shell(
                                     let mut resp = format_for_channel(&outcome.output, is_pty);
                                     if outcome.should_exit {
                                         let _ = write_chan_all(&mut chan_out, &resp).await;
-                                        return SessionFinish { close_connection: true };
+                                        let _ = server.send_exit_status(chan_num, 0).await;
+                                        let _ = server.close_channel(chan_num).await;
+                                        return SessionFinish { drain_connection: true };
                                     }
                                     let prompt = repl.as_ref().map(|r| r.prompt()).unwrap_or("svc0# ");
                                     resp.extend_from_slice(prompt.as_bytes());
                                     if write_chan_all(&mut chan_out, &resp).await.is_err() {
-                                        return SessionFinish { close_connection: false };
+                                        return SessionFinish { drain_connection: false };
                                     }
                                 }
                             }
@@ -665,12 +689,23 @@ mod tests {
     use sunset_async::SSHClient;
 
     async fn loopback_ssh_exec(addr: SocketAddr, cmd: &str) -> String {
+        let (out, exit) = loopback_ssh_exec_inner(addr, cmd, false).await;
+        assert_eq!(exit, Some(0), "expected SSH exit-status 0, got {exit:?}");
+        out
+    }
+
+    async fn loopback_ssh_exec_inner(
+        addr: SocketAddr,
+        cmd: &str,
+        send_immediate_eof: bool,
+    ) -> (String, Option<u32>) {
         let stream = TcpStream::connect(addr).await.expect("connect loopback ssh");
         let (mut rsock, mut wsock) = tokio::io::split(stream);
         let client = SSHClient::new_owned();
         let done = Notify::new();
         let ready = Notify::new();
         let chan_slot: tokio::sync::Mutex<Option<ChanInOut<'_>>> = tokio::sync::Mutex::new(None);
+        let exit_status_slot: tokio::sync::Mutex<Option<u32>> = tokio::sync::Mutex::new(None);
 
         let net_fut = async {
             tokio::select! {
@@ -709,8 +744,13 @@ mod tests {
                                     opener.exec(cmd).unwrap();
                                     2
                                 }
+                                Ok(CliEvent::SessionExit(sunset::CliSessionExit::Status(code))) => {
+                                    *exit_status_slot.lock().await = Some(code);
+                                    0
+                                }
+                                Ok(CliEvent::SessionExit(_)) => 0,
                                 Ok(CliEvent::PollAgain) | Ok(CliEvent::Banner(_)) => 0,
-                                Ok(CliEvent::SessionExit(_)) | Ok(CliEvent::Defunct) | Err(_) => 3,
+                                Ok(CliEvent::Defunct) | Err(_) => 3,
                                 Ok(CliEvent::AgentSign(s)) => {
                                     s.skip().unwrap();
                                     0
@@ -722,6 +762,11 @@ mod tests {
                             let (io, _stderr) = client.open_session_nopty().await.unwrap();
                             pending_io = Some(io);
                         } else if action == 2 {
+                            if send_immediate_eof {
+                                if let Some(io) = pending_io.as_ref() {
+                                    client.send_channel_eof(io.num()).await.unwrap();
+                                }
+                            }
                             *chan_slot.lock().await = pending_io.take();
                             ready.notify_one();
                         } else if action == 3 {
@@ -750,7 +795,8 @@ mod tests {
         };
 
         let (_net_res, _prog_res, output) = tokio::join!(net_fut, progress_fut, io_fut);
-        output
+        let exit_code = *exit_status_slot.lock().await;
+        (output, exit_code)
     }
 
     #[tokio::test]
@@ -829,8 +875,11 @@ mod tests {
                                     opener.shell().unwrap();
                                     2
                                 }
-                                Ok(CliEvent::PollAgain) | Ok(CliEvent::Banner(_)) => 0,
-                                _ => 3,
+                                Ok(CliEvent::PollAgain)
+                                | Ok(CliEvent::Banner(_))
+                                | Ok(CliEvent::SessionExit(_)) => 0,
+                                Ok(CliEvent::Defunct) | Err(_) => 3,
+                                _ => 0,
                             }
                         };
                         if action == 1 && pending_io.is_none() {
@@ -972,8 +1021,11 @@ mod tests {
                                     opener.shell().unwrap();
                                     2
                                 }
-                                Ok(CliEvent::PollAgain) | Ok(CliEvent::Banner(_)) => 0,
-                                _ => 3,
+                                Ok(CliEvent::PollAgain)
+                                | Ok(CliEvent::Banner(_))
+                                | Ok(CliEvent::SessionExit(_)) => 0,
+                                Ok(CliEvent::Defunct) | Err(_) => 3,
+                                _ => 0,
                             }
                         };
                         if action == 1 && pending_io.is_none() {
@@ -1090,8 +1142,11 @@ mod tests {
                                     opener.shell().unwrap();
                                     2
                                 }
-                                Ok(CliEvent::PollAgain) | Ok(CliEvent::Banner(_)) => 0,
-                                _ => 3,
+                                Ok(CliEvent::PollAgain)
+                                | Ok(CliEvent::Banner(_))
+                                | Ok(CliEvent::SessionExit(_)) => 0,
+                                Ok(CliEvent::Defunct) | Err(_) => 3,
+                                _ => 0,
                             }
                         };
                         if action == 1 && pending_io.is_none() {
@@ -1196,6 +1251,50 @@ mod tests {
         assert!(ping_out.contains("PONG pid="), "unexpected output: {ping_out}");
 
         drop(held_sockets);
+        server_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ssh_exec_immediate_client_eof_delivers_output_and_exit_status_zero() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let config = SshServerConfig::new(addr).unwrap();
+        let (ctx, _exec, _reflex, _sys) = make_test_context(SysAdminTool::GetMemoryStats);
+        let (event_tx, _) = broadcast::channel(16);
+
+        let server_task = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                let _ = serve_ssh_on_listener(listener, config, ctx, event_tx).await;
+            }
+        });
+
+        for _ in 0..5 {
+            let (out, exit) = tokio::time::timeout(
+                Duration::from_secs(5),
+                loopback_ssh_exec_inner(addr, "!ping", true),
+            )
+            .await
+            .expect("ssh exec with immediate EOF timed out");
+            assert!(out.contains("PONG pid="), "missing PONG output: {out:?}");
+            assert_eq!(exit, Some(0), "expected exit-status 0, got {exit:?}");
+
+            // Also test Tier-1 plain-English query with immediate client EOF
+            let (llm_out, llm_exit) = tokio::time::timeout(
+                Duration::from_secs(5),
+                loopback_ssh_exec_inner(addr, "check memory", true),
+            )
+            .await
+            .expect("ssh exec Tier-1 with immediate EOF timed out");
+            assert!(llm_out.contains("[gemma] "), "missing [gemma] output: {llm_out:?}");
+            assert!(
+                llm_out.contains("[ok] get_memory_stats"),
+                "missing memory stats: {llm_out:?}"
+            );
+            assert_eq!(llm_exit, Some(0));
+        }
+
         server_task.abort();
     }
 }

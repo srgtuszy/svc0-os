@@ -16,9 +16,13 @@ use sunset_async::embedded_io_async::{Read as AsyncChanRead, Write as AsyncChanW
 use sunset_async::{ChanInOut, ChanOut, ProgressHolder, SSHServer};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, Notify};
+use tokio::sync::{broadcast, Notify, Semaphore};
 
 use crate::repl::{ConsoleContext, ReplSession};
+use crate::uart::MAX_CONSOLE_LINE_BYTES;
+
+/// Default cap on concurrent SSH2 client connections to protect PID 1 FDs/memory.
+pub const DEFAULT_MAX_SSH_CONNECTIONS: usize = 8;
 
 /// Configuration for the embedded pure-Rust `sunset` SSH2 server.
 #[derive(Clone)]
@@ -30,6 +34,8 @@ pub struct SshServerConfig {
     pub allow_any_auth: bool,
     /// When `allow_any_auth` is `false`, restricts login to these usernames.
     pub allowed_users: Vec<String>,
+    /// Maximum number of concurrent SSH2 connections permitted.
+    pub max_connections: usize,
 }
 
 impl SshServerConfig {
@@ -41,6 +47,7 @@ impl SshServerConfig {
             host_key: generate_host_key()?,
             allow_any_auth: true,
             allowed_users: vec!["admin".to_string(), "root".to_string()],
+            max_connections: DEFAULT_MAX_SSH_CONNECTIONS,
         })
     }
 
@@ -84,12 +91,19 @@ pub async fn serve_ssh_on_listener(
     ctx: Arc<ConsoleContext>,
     event_tx: broadcast::Sender<KernelEvent>,
 ) -> io::Result<()> {
+    let limit = config.max_connections.max(1);
+    let permits = Arc::new(Semaphore::new(limit));
     loop {
         let (stream, _peer) = listener.accept().await?;
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
         let cfg = config.clone();
         let ctx = ctx.clone();
         let rx = event_tx.subscribe();
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = handle_ssh_connection(stream, cfg, ctx, rx).await;
         });
     }
@@ -288,6 +302,18 @@ async fn run_ssh_exec(
     drop(chan_in);
     drop(io);
 
+    if cmd.len() > MAX_CONSOLE_LINE_BYTES {
+        let msg = format!(
+            "[console] line too long (max {MAX_CONSOLE_LINE_BYTES} bytes); dropped\n"
+        );
+        let payload = format_for_channel(&msg, is_pty);
+        let _ = write_chan_all(&mut chan_out, &payload).await;
+        drop(chan_out);
+        return SessionFinish {
+            close_connection: true,
+        };
+    }
+
     let outcome = tokio::task::spawn_blocking(move || {
         let mut repl = ReplSession::new(ctx);
         repl.handle_line(&cmd)
@@ -339,6 +365,7 @@ async fn run_ssh_shell(
 
     let mut read_buf = [0u8; 256];
     let mut line_buf: Vec<u8> = Vec::new();
+    let mut line_overflowed = false;
     let mut events_open = true;
     let mut esc_state = EscState::Normal;
     let mut last_was_cr = false;
@@ -374,7 +401,12 @@ async fn run_ssh_shell(
                         return SessionFinish { close_connection: false };
                     }
                     Ok(n) => {
-                        let mut submitted_lines: Vec<String> = Vec::new();
+                        enum LineAction {
+                            Execute(String),
+                            OverflowWarning,
+                        }
+
+                        let mut actions: Vec<LineAction> = Vec::new();
                         let mut echo_bytes: Vec<u8> = Vec::new();
                         let mut ctrl_d_exit = false;
 
@@ -412,39 +444,67 @@ async fn run_ssh_shell(
                                 match b {
                                     b'\r' | b'\n' => {
                                         echo_bytes.extend_from_slice(b"\r\n");
-                                        let line = String::from_utf8_lossy(&line_buf).into_owned();
-                                        line_buf.clear();
-                                        submitted_lines.push(line);
+                                        if line_overflowed {
+                                            line_overflowed = false;
+                                            actions.push(LineAction::OverflowWarning);
+                                        } else {
+                                            let line = String::from_utf8_lossy(&line_buf).into_owned();
+                                            line_buf.clear();
+                                            actions.push(LineAction::Execute(line));
+                                        }
                                     }
                                     0x7f | 0x08 => {
-                                        if pop_utf8_char(&mut line_buf) {
+                                        if !line_overflowed && pop_utf8_char(&mut line_buf) {
                                             echo_bytes.extend_from_slice(b"\x08 \x08");
                                         }
                                     }
                                     0x03 => {
                                         line_buf.clear();
+                                        line_buf.shrink_to(256);
+                                        line_overflowed = false;
                                         let prompt = repl.as_ref().map(|r| r.prompt()).unwrap_or("svc0# ");
                                         echo_bytes.extend_from_slice(b"^C\r\n");
                                         echo_bytes.extend_from_slice(prompt.as_bytes());
                                     }
                                     0x04 => {
-                                        if line_buf.is_empty() {
+                                        if line_buf.is_empty() && !line_overflowed {
                                             ctrl_d_exit = true;
                                             break;
                                         }
                                     }
                                     byte if byte >= 0x20 => {
-                                        line_buf.push(byte);
-                                        echo_bytes.push(byte);
+                                        if line_overflowed {
+                                            // Discard remainder of oversized line until CR/LF.
+                                        } else if line_buf.len() >= MAX_CONSOLE_LINE_BYTES {
+                                            line_buf.clear();
+                                            line_buf.shrink_to(256);
+                                            line_overflowed = true;
+                                        } else {
+                                            line_buf.push(byte);
+                                            echo_bytes.push(byte);
+                                        }
                                     }
                                     _ => {}
                                 }
                             } else if b == b'\n' {
-                                let line = String::from_utf8_lossy(&line_buf).into_owned();
-                                line_buf.clear();
-                                submitted_lines.push(line);
+                                if line_overflowed {
+                                    line_overflowed = false;
+                                    actions.push(LineAction::OverflowWarning);
+                                } else {
+                                    let line = String::from_utf8_lossy(&line_buf).into_owned();
+                                    line_buf.clear();
+                                    actions.push(LineAction::Execute(line));
+                                }
                             } else if b != b'\r' {
-                                line_buf.push(b);
+                                if line_overflowed {
+                                    // Discard remainder of oversized line until '\n'.
+                                } else if line_buf.len() >= MAX_CONSOLE_LINE_BYTES {
+                                    line_buf.clear();
+                                    line_buf.shrink_to(256);
+                                    line_overflowed = true;
+                                } else {
+                                    line_buf.push(b);
+                                }
                             }
                         }
 
@@ -460,48 +520,60 @@ async fn run_ssh_shell(
                             return SessionFinish { close_connection: true };
                         }
 
-                        for line in submitted_lines {
-                            let mut session = repl.take().expect("repl session present");
-                            let trimmed = line.trim();
-                            if !session.has_pending_confirmation()
-                                && (trimmed == "exit" || trimmed == "quit")
-                            {
-                                let bye = format_for_channel("[svc0] closing SSH session\n", is_pty);
-                                let _ = write_chan_all(&mut chan_out, &bye).await;
-                                return SessionFinish { close_connection: true };
-                            }
-
-                            let is_fast_path = trimmed.starts_with('!')
-                                || session.has_pending_confirmation()
-                                || trimmed.is_empty();
-
-                            let (returned_session, outcome) = if is_fast_path {
-                                let outcome = session.handle_line(&line);
-                                (session, outcome)
-                            } else {
-                                match tokio::task::spawn_blocking(move || {
-                                    let outcome = session.handle_line(&line);
-                                    (session, outcome)
-                                })
-                                .await
-                                {
-                                    Ok(pair) => pair,
-                                    Err(_) => {
+                        for action in actions {
+                            match action {
+                                LineAction::OverflowWarning => {
+                                    let prompt = repl.as_ref().map(|r| r.prompt()).unwrap_or("svc0# ");
+                                    let warn = format_for_channel(
+                                        &format!(
+                                            "[console] line too long (max {MAX_CONSOLE_LINE_BYTES} bytes); dropped\n{prompt}"
+                                        ),
+                                        is_pty,
+                                    );
+                                    if write_chan_all(&mut chan_out, &warn).await.is_err() {
                                         return SessionFinish { close_connection: false };
                                     }
                                 }
-                            };
-                            repl = Some(returned_session);
+                                LineAction::Execute(line) => {
+                                    let mut session = repl.take().expect("repl session present");
+                                    let trimmed = line.trim();
+                                    if !session.has_pending_confirmation()
+                                        && (trimmed == "exit" || trimmed == "quit")
+                                    {
+                                        let bye = format_for_channel("[svc0] closing SSH session\n", is_pty);
+                                        let _ = write_chan_all(&mut chan_out, &bye).await;
+                                        return SessionFinish { close_connection: true };
+                                    }
 
-                            let mut resp = format_for_channel(&outcome.output, is_pty);
-                            if outcome.should_exit {
-                                let _ = write_chan_all(&mut chan_out, &resp).await;
-                                return SessionFinish { close_connection: true };
-                            }
-                            let prompt = repl.as_ref().map(|r| r.prompt()).unwrap_or("svc0# ");
-                            resp.extend_from_slice(prompt.as_bytes());
-                            if write_chan_all(&mut chan_out, &resp).await.is_err() {
-                                return SessionFinish { close_connection: false };
+                                    let (returned_session, outcome) = if trimmed.is_empty() {
+                                        let outcome = session.handle_line(&line);
+                                        (session, outcome)
+                                    } else {
+                                        match tokio::task::spawn_blocking(move || {
+                                            let outcome = session.handle_line(&line);
+                                            (session, outcome)
+                                        })
+                                        .await
+                                        {
+                                            Ok(pair) => pair,
+                                            Err(_) => {
+                                                return SessionFinish { close_connection: false };
+                                            }
+                                        }
+                                    };
+                                    repl = Some(returned_session);
+
+                                    let mut resp = format_for_channel(&outcome.output, is_pty);
+                                    if outcome.should_exit {
+                                        let _ = write_chan_all(&mut chan_out, &resp).await;
+                                        return SessionFinish { close_connection: true };
+                                    }
+                                    let prompt = repl.as_ref().map(|r| r.prompt()).unwrap_or("svc0# ");
+                                    resp.extend_from_slice(prompt.as_bytes());
+                                    if write_chan_all(&mut chan_out, &resp).await.is_err() {
+                                        return SessionFinish { close_connection: false };
+                                    }
+                                }
                             }
                         }
                     }
@@ -933,6 +1005,126 @@ mod tests {
         assert!(transcript.contains("PONG pid="));
         assert!(transcript.contains("^C\r\n"));
         assert!(transcript.contains("closing SSH session"));
+
+        server_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ssh_flood_oversized_line_is_bounded_and_recovers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let config = SshServerConfig::new(addr).unwrap();
+        let (ctx, _exec, _reflex, _sys) = make_test_context(SysAdminTool::GetMemoryStats);
+        let (event_tx, _) = broadcast::channel(16);
+
+        let server_task = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                let _ = serve_ssh_on_listener(listener, config, ctx, event_tx).await;
+            }
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (mut rsock, mut wsock) = tokio::io::split(stream);
+        let client = SSHClient::new_owned();
+        let done = Notify::new();
+        let ready = Notify::new();
+        let chan_slot: tokio::sync::Mutex<Option<ChanInOut<'_>>> = tokio::sync::Mutex::new(None);
+
+        let net_fut = async {
+            tokio::select! {
+                res = client.run_tokio(&mut rsock, &mut wsock) => res,
+                _ = done.notified() => Ok(()),
+            }
+        };
+
+        let progress_fut = async {
+            tokio::select! {
+                _ = done.notified() => {}
+                _ = async {
+                    let mut pending_io: Option<ChanInOut<'_>> = None;
+                    loop {
+                        let action = {
+                            let mut ph = ProgressHolder::new();
+                            match client.progress(&mut ph).await {
+                                Ok(CliEvent::Hostkey(h)) => {
+                                    h.accept().unwrap();
+                                    0
+                                }
+                                Ok(CliEvent::Username(u)) => {
+                                    u.username("attacker").unwrap();
+                                    0
+                                }
+                                Ok(CliEvent::Authenticated) => 1,
+                                Ok(CliEvent::SessionOpened(mut opener)) => {
+                                    opener.shell().unwrap();
+                                    2
+                                }
+                                Ok(CliEvent::PollAgain) | Ok(CliEvent::Banner(_)) => 0,
+                                _ => 3,
+                            }
+                        };
+                        if action == 1 && pending_io.is_none() {
+                            let (ch, _) = client.open_session_nopty().await.unwrap();
+                            pending_io = Some(ch);
+                        } else if action == 2 {
+                            *chan_slot.lock().await = pending_io.take();
+                            ready.notify_one();
+                        } else if action == 3 {
+                            break;
+                        }
+                    }
+                } => {}
+            }
+        };
+
+        let flood_session = async {
+            ready.notified().await;
+            let mut io = chan_slot.lock().await.take().unwrap();
+            let mut collected = String::new();
+            let mut buf = [0u8; 4096];
+
+            while !collected.contains("svc0# ") {
+                let n = io.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+
+            // Stream 128 KiB without newline
+            let chunk = vec![b'A'; 4096];
+            for _ in 0..32 {
+                io.write_all(&chunk).await.unwrap();
+            }
+
+            io.write_all(b"\n!ping\n").await.unwrap();
+            while !collected.contains("PONG pid=") {
+                let n = io.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+
+            io.write_all(b"exit\n").await.unwrap();
+            while let Ok(n) = io.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+
+            done.notify_waiters();
+            collected
+        };
+
+        let (_net_res, _prog_res, transcript) =
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(net_fut, progress_fut, flood_session)
+            })
+            .await
+            .expect("ssh flood test timed out");
+
+        assert!(transcript.contains("[console] line too long"));
+        assert!(transcript.contains("PONG pid="));
 
         server_task.abort();
     }

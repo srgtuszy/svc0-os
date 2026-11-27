@@ -1,7 +1,6 @@
 //! Unified stateful REPL engine shared by raw UART and embedded SSH2 consoles.
 
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -18,12 +17,10 @@ pub struct ConsoleContext {
     pub llm_engine: Arc<dyn LlmConstrainedEngine>,
     pub reflex: Arc<dyn ReflexController>,
     pub system_control: Arc<dyn SystemControl>,
-    pub auto_approve: AtomicBool,
 }
 
 impl ConsoleContext {
-    /// Construct a new [`ConsoleContext`] with autonomous destructive confirmation
-    /// disabled (`auto_approve = false`) by default.
+    /// Construct a new [`ConsoleContext`] shared across UART and SSH sessions.
     pub fn new(
         syscall_executor: Arc<dyn SyscallExecutor>,
         llm_engine: Arc<dyn LlmConstrainedEngine>,
@@ -35,22 +32,7 @@ impl ConsoleContext {
             llm_engine,
             reflex,
             system_control,
-            auto_approve: AtomicBool::new(false),
         }
-    }
-
-    pub fn is_auto_approve(&self) -> bool {
-        self.auto_approve.load(Ordering::Acquire)
-    }
-
-    pub fn set_auto_approve(&self, enabled: bool) -> bool {
-        self.auto_approve.store(enabled, Ordering::Release);
-        enabled
-    }
-
-    pub fn toggle_auto_approve(&self) -> bool {
-        let prev = self.auto_approve.fetch_xor(true, Ordering::AcqRel);
-        !prev
     }
 }
 
@@ -77,10 +59,12 @@ impl ReplOutcome {
     }
 }
 
-/// Stateful per-connection REPL session tracking pending `[y/N]` destructive confirmations.
+/// Stateful per-connection REPL session tracking pending `[y/N]` destructive confirmations
+/// and per-session `!auto` approval mode (`false` by default).
 pub struct ReplSession {
     ctx: Arc<ConsoleContext>,
     pending_confirmation: Option<SysAdminTool>,
+    auto_approve: bool,
 }
 
 impl ReplSession {
@@ -88,11 +72,26 @@ impl ReplSession {
         Self {
             ctx,
             pending_confirmation: None,
+            auto_approve: false,
         }
     }
 
     pub fn context(&self) -> &Arc<ConsoleContext> {
         &self.ctx
+    }
+
+    pub fn is_auto_approve(&self) -> bool {
+        self.auto_approve
+    }
+
+    pub fn set_auto_approve(&mut self, enabled: bool) -> bool {
+        self.auto_approve = enabled;
+        self.auto_approve
+    }
+
+    pub fn toggle_auto_approve(&mut self) -> bool {
+        self.auto_approve = !self.auto_approve;
+        self.auto_approve
     }
 
     pub fn has_pending_confirmation(&self) -> bool {
@@ -162,12 +161,12 @@ impl ReplSession {
             },
             Tier0Command::Auto(action) => {
                 let enabled = match action {
-                    AutoModeAction::Toggle => self.ctx.toggle_auto_approve(),
-                    AutoModeAction::Set(val) => self.ctx.set_auto_approve(val),
+                    AutoModeAction::Toggle => self.toggle_auto_approve(),
+                    AutoModeAction::Set(val) => self.set_auto_approve(val),
                 };
                 let state = if enabled { "ON" } else { "OFF" };
                 ReplOutcome::text(format!(
-                    "[auto] autonomous destructive confirmation: {state}\n"
+                    "[auto] session autonomous destructive confirmation: {state}\n"
                 ))
             }
             Tier0Command::Events { limit } => {
@@ -202,7 +201,7 @@ impl ReplSession {
                 }
             }
             Tier0Command::Tool(tool) => {
-                let auto = self.ctx.is_auto_approve();
+                let auto = self.auto_approve;
                 let outcome = self.ctx.reflex.execute_guarded(
                     &tool,
                     self.ctx.syscall_executor.as_ref(),
@@ -227,7 +226,7 @@ impl ReplSession {
             inf.raw_json, inf.generated_tokens, inf.elapsed_ms, inf.tokens_per_sec
         );
 
-        let auto = self.ctx.is_auto_approve();
+        let auto = self.auto_approve;
         let guarded = self.ctx.reflex.execute_guarded(
             &inf.tool,
             self.ctx.syscall_executor.as_ref(),
@@ -277,6 +276,7 @@ pub(crate) mod test_support {
         ChaosKind, KernelEvent, MemoryStats, ModelRuntimeInfo, NoShellProof, PsiResource,
         RebootMode, StateSnapshot, ToolOutput, ToolResult, ToolSafetyClass,
     };
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
     pub struct MockSyscallExecutor {
@@ -523,6 +523,7 @@ mod tests {
     use super::test_support::*;
     use super::*;
     use abi_contract::{ChaosKind, RebootMode, SignalKind};
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn ping_noshell_model_events_chaos_and_shutdown() {
@@ -616,6 +617,25 @@ mod tests {
 
         let auto_off = repl.handle_line("!auto off");
         assert!(auto_off.output.contains("OFF"));
+    }
+
+    #[test]
+    fn auto_mode_is_isolated_per_session() {
+        let (ctx, _exec, _reflex, _sys) = make_test_context(SysAdminTool::GetMemoryStats);
+        let mut ssh_session = ReplSession::new(ctx.clone());
+        let mut uart_session = ReplSession::new(ctx);
+
+        assert!(!ssh_session.is_auto_approve());
+        assert!(!uart_session.is_auto_approve());
+
+        let on = ssh_session.handle_line("!auto on");
+        assert!(on.output.contains("ON"));
+        assert!(ssh_session.is_auto_approve());
+        assert!(!uart_session.is_auto_approve());
+
+        let uart_kill = uart_session.handle_line("!kill 42 SIGKILL");
+        assert!(uart_kill.output.contains("[safety]"));
+        assert!(uart_session.has_pending_confirmation());
     }
 
     #[test]

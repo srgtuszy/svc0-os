@@ -15,6 +15,75 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::repl::{read_uptime_ms, ConsoleContext, ReplSession};
 
+/// Maximum line length (in bytes) accepted on UART/SSH consoles before dropping
+/// the line to protect PID 1 memory against unbounded newline-free floods.
+pub const MAX_CONSOLE_LINE_BYTES: usize = 4096;
+
+/// Input read from a bounded line reader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConsoleLineInput {
+    Line(String),
+    TooLong,
+}
+
+/// Read at most `max_bytes` for a single `\n`-terminated line from `reader`,
+/// draining any remaining bytes until `\n` or EOF on overflow without growing memory.
+pub fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<Option<ConsoleLineInput>> {
+    let mut buf = Vec::new();
+    let mut overflowed = false;
+
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if buf.is_empty() && !overflowed {
+                return Ok(None);
+            }
+            return if overflowed {
+                Ok(Some(ConsoleLineInput::TooLong))
+            } else {
+                Ok(Some(ConsoleLineInput::Line(
+                    String::from_utf8_lossy(&buf).into_owned(),
+                )))
+            };
+        }
+
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if !overflowed {
+                if buf.len() + take <= max_bytes {
+                    buf.extend_from_slice(&available[..take]);
+                } else {
+                    overflowed = true;
+                    buf.clear();
+                }
+            }
+            reader.consume(take);
+            return if overflowed {
+                Ok(Some(ConsoleLineInput::TooLong))
+            } else {
+                Ok(Some(ConsoleLineInput::Line(
+                    String::from_utf8_lossy(&buf).into_owned(),
+                )))
+            };
+        }
+
+        let avail_len = available.len();
+        if !overflowed {
+            if buf.len() + avail_len <= max_bytes {
+                buf.extend_from_slice(available);
+            } else {
+                overflowed = true;
+                buf.clear();
+                buf.shrink_to(0);
+            }
+        }
+        reader.consume(avail_len);
+    }
+}
+
 /// Metadata rendered in the `svc0-os` boot banner prior to `SVC0_READY`.
 #[derive(Debug, Clone)]
 pub struct BootBannerInfo {
@@ -145,12 +214,30 @@ pub async fn run_uart_session<W: Write>(
                 match maybe_line {
                     None | Some(None) => break,
                     Some(Some(line)) => {
-                        let mut session = repl.take().expect("repl session present");
-                        let is_fast_path = line.trim().starts_with('!')
-                            || session.has_pending_confirmation()
-                            || line.trim().is_empty();
+                        if line.len() > MAX_CONSOLE_LINE_BYTES {
+                            writeln!(
+                                writer,
+                                "[console] line too long (max {MAX_CONSOLE_LINE_BYTES} bytes); dropped"
+                            )?;
+                            let prompt = repl.as_ref().map(|r| r.prompt()).unwrap_or("svc0# ");
+                            writer.write_all(prompt.as_bytes())?;
+                            writer.flush()?;
+                            continue;
+                        }
 
-                        let (returned_session, outcome) = if is_fast_path {
+                        let mut session = repl.take().expect("repl session present");
+                        let trimmed = line.trim();
+                        let run_inline = trimmed.is_empty()
+                            || (trimmed.starts_with('!')
+                                && !matches!(
+                                    trimmed.split_whitespace().next(),
+                                    Some("!gov" | "!link" | "!sysctl" | "!chaos" | "!prove-noshell" | "!reboot" | "!poweroff")
+                                ))
+                            || (session.has_pending_confirmation()
+                                && !trimmed.eq_ignore_ascii_case("y")
+                                && !trimmed.eq_ignore_ascii_case("yes"));
+
+                        let (returned_session, outcome) = if run_inline {
                             let outcome = session.handle_line(&line);
                             (session, outcome)
                         } else {
@@ -207,14 +294,20 @@ pub async fn run_uart_repl(
             let stdin_handle = io::stdin();
             let mut locked = stdin_handle.lock();
             loop {
-                let mut line = String::new();
-                match locked.read_line(&mut line) {
-                    Ok(0) | Err(_) => {
+                match read_bounded_line(&mut locked, MAX_CONSOLE_LINE_BYTES) {
+                    Ok(None) | Err(_) => {
                         let _ = tx.send(None);
                         break;
                     }
-                    Ok(_) => {
+                    Ok(Some(ConsoleLineInput::Line(line))) => {
                         if tx.send(Some(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Some(ConsoleLineInput::TooLong)) => {
+                        // Trigger the bounded-line error message in `run_uart_session`.
+                        let marker = "x".repeat(MAX_CONSOLE_LINE_BYTES + 1);
+                        if tx.send(Some(marker)).is_err() {
                             break;
                         }
                     }
@@ -300,5 +393,25 @@ mod tests {
         assert!(output.contains("[reflex] PSI Memory pressure spike"));
         assert!(output.contains("PONG pid="));
         assert!(output.contains("PowerOff"));
+    }
+
+    #[test]
+    fn uart_bounded_line_drops_oversized_input_and_recovers() {
+        let mut payload = vec![b'A'; MAX_CONSOLE_LINE_BYTES * 4];
+        payload.extend_from_slice(b"\n!ping\n");
+        let mut cursor = io::Cursor::new(payload);
+
+        assert_eq!(
+            read_bounded_line(&mut cursor, MAX_CONSOLE_LINE_BYTES).unwrap(),
+            Some(ConsoleLineInput::TooLong)
+        );
+        assert_eq!(
+            read_bounded_line(&mut cursor, MAX_CONSOLE_LINE_BYTES).unwrap(),
+            Some(ConsoleLineInput::Line("!ping\n".to_string()))
+        );
+        assert_eq!(
+            read_bounded_line(&mut cursor, MAX_CONSOLE_LINE_BYTES).unwrap(),
+            None
+        );
     }
 }

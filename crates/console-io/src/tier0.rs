@@ -266,8 +266,8 @@ fn parse_chaos(rest: &str) -> Result<ChaosKind, String> {
                 let mb = mb_str
                     .parse::<usize>()
                     .map_err(|_| format!("invalid megabytes '{mb_str}'"))?;
-                if mb == 0 {
-                    return Err("!chaos memhog megabytes must be >= 1".to_string());
+                if mb == 0 || mb > 2048 {
+                    return Err("!chaos memhog megabytes must be in 1..=2048".to_string());
                 }
                 mb
             } else {

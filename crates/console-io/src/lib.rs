@@ -12,6 +12,6 @@ pub use ssh::{
 };
 pub use tier0::{help_text, parse_tier0_command, parse_tier0_shortcut, AutoModeAction, Tier0Command};
 pub use uart::{
-    detect_serial_device, ensure_console_stdio, format_boot_banner, run_uart_repl,
-    run_uart_session, BootBannerInfo,
+    detect_serial_device, ensure_console_stdio, format_boot_banner, read_bounded_line,
+    run_uart_repl, run_uart_session, BootBannerInfo, ConsoleLineInput, MAX_CONSOLE_LINE_BYTES,
 };

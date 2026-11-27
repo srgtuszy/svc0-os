@@ -9,7 +9,7 @@ Verified empirically against `ggml-org/functiongemma-270m-it-GGUF` (`functiongem
 | Profile | File on `/models/model.gguf` | `general.architecture` | Loader in `crates/llm-harness` |
 | :--- | :--- | :--- | :--- |
 | **`tiny` (Default)** | `functiongemma-270m-it-q8_0.gguf` (278 MB) | `gemma3` | `candle_transformers::models::quantized_gemma3::ModelWeights` |
-| **`gemma4` (Showcase)** | `gemma-4-E2B-it-Q4_0.gguf` (2.71 GB) | `gemma4` | Custom `quantized_gemma4` in `crates/llm-harness` |
+| **`gemma4` (Edge)** | `gemma-4-E2B-it-Q4_0.gguf` (2.71 GB) | `gemma4` | Custom `quantized_gemma4` in `crates/llm-harness` |
 
 Both GGUF files embed the full SentencePiece/BPE vocabulary inside GGUF metadata (`tokenizer.ggml.tokens`, `tokenizer.ggml.scores`, `tokenizer.ggml.token_type`, `tokenizer.ggml.bos_token_id = 2`, `tokenizer.ggml.eos_token_id = 1`), so **no external `tokenizer.json` file is required**.
 

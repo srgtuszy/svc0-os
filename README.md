@@ -1,6 +1,6 @@
 # `svc0-os` — Bare-Kernel Pure-Rust `PID 1` Syscall Agent OS
 
-`svc0-os` is an experimental bare-kernel Linux userland written in **100% memory-safe Rust** (`zero C/C++`, `zero glibc`, `zero /bin/sh`) where `initramfs.cpio` contains **strictly one static ELF binary: `/init` (`PID 1`)**.
+`svc0-os` is a bare-kernel Linux userland written in **100% memory-safe Rust** (`zero C/C++`, `zero glibc`, `zero /bin/sh`) where `initramfs.cpio` contains **strictly one static ELF binary: `/init` (`PID 1`)**.
 
 On boot, `/init` mounts VFS, installs a classic BPF `seccomp` filter permanently returning `EPERM` on `execve(2)` and `execveat(2)` across the entire machine, brings up networking via `rtnetlink`, starts an embedded pure-Rust Ed25519 SSH2 server (`sunset`), and runs Google's **`FunctionGemma-270M`** and **`Gemma 4 E2B`** 100% offline off a read-only `mmap`'d `virtio-blk` drive—constrained by a deterministic 531-state JSON-Schema DFA logit masker and guarded by a dead-man's-switch `/dev/watchdog` rollback loop.
 
@@ -89,17 +89,17 @@ Prerequisites: Linux host with rootless `podman`, `rustup` (`x86_64-unknown-linu
 podman build -t localhost/svc0-builder:latest -f Containerfile .
 ./scripts/podman-run.sh just kernels
 
-# 2. Boot the 512 MB FunctionGemma-270M Show HN demo under x86_64 KVM (auto-attaches TTY and publishes SSH on 127.0.0.1:2222, or next free port)
+# 2. Boot the 512 MB FunctionGemma-270M VM under x86_64 KVM (auto-attaches TTY and publishes SSH on 127.0.0.1:2222, or next free port)
 ./scripts/podman-run.sh just demo
 
-# 3. Or boot the 4 GB Gemma 4 E2B PLE mmap showcase under x86_64 KVM
+# 3. Or boot the 4 GB Gemma 4 E2B PLE mmap profile under x86_64 KVM
 ./scripts/podman-run.sh just demo-gemma4
 
 # 4. Or boot the ARM64 static binary under qemu-system-aarch64 (cortex-a76)
 ./scripts/podman-run.sh just demo-arm64
 ```
 
-### Try the 45-Second Self-Healing Walkthrough Inside `just demo`
+### Interactive Self-Healing Walkthrough
 
 ```text
 svc0# !prove-noshell

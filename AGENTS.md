@@ -76,7 +76,7 @@ Every agent MUST use Git continuously as a fine-grained safety checkpoint system
 - Mount `/proc` (`proc`), `/sys` (`sysfs`), `/sys/fs/cgroup` (`cgroup2`), `/dev` (`devtmpfs`), `/tmp` (`tmpfs`), and `/models` (`ext4`, `MS_RDONLY` if `/dev/vda` present) via `rustix::fs::mount` on startup.
 - Install BPF `seccomp` filter (`PR_SET_NO_NEW_PRIVS` + `SECCOMP_SET_MODE_FILTER`) returning `SECCOMP_RET_ERRNO | EPERM` on `SYS_execve` and `SYS_execveat` while permitting all other syscalls (including `clone`/`fork` for in-binary `!chaos` fault children).
 - Register explicit handlers for `SIGTERM`, `SIGINT`, and `SIGCHLD`; run a non-blocking zombie reaper (`waitpid(-1, WNOHANG)`).
-- Provide `!prove-noshell` (attempts `execve("/bin/sh")` in a forked child to demonstrate live `EPERM`) and `!chaos {memhog|netdrop|stop}` fault-injection triggers for the Show HN self-healing demo.
+- Provide `!prove-noshell` (attempts `execve("/bin/sh")` in a forked child to demonstrate live `EPERM`) and `!chaos {memhog|netdrop|stop}` fault-injection triggers for live self-healing verification.
 - Execute clean shutdown/restart via `rustix::fs::sync()` + `reboot(2)`.
 
 ### B. Syscall-Native Tooling (`crates/syscall-tools`)
@@ -84,9 +84,9 @@ Every agent MUST use Git continuously as a fine-grained safety checkpoint system
 - Pre-filter, sort, and cap outputs in Rust (e.g., max 15 processes sorted by RSS) so raw tables never bloat LLM KV-cache prefill.
 
 ### C. Pure-Rust Constrained Gemma Inference (`crates/llm-harness`)
-- **Two-Tier Google Gemma Showcase:**
+- **Two-Tier Google Gemma Model Profiles:**
   1. **Default (`FunctionGemma-270M`, 278 MB `Q8_0`):** `ggml-org/functiongemma-270m-it-GGUF` (`gemma3` arch) via `candle_transformers::models::quantized_gemma3`, fitting inside a 512 MB RAM VM.
-  2. **Edge Showcase (`Gemma 4 E2B`, 2.71 GB `Q4_0`):** `ggml-org/gemma-4-E2B-it-GGUF` (`gemma4` arch) via a custom pure-Rust **`quantized_gemma4`** GGUF loader in `crates/llm-harness` porting `candle_transformers::models::gemma4::text` geometry + Per-Layer Embeddings (PLE) onto `gguf_file` / `QMatMul`.
+  2. **Edge Profile (`Gemma 4 E2B`, 2.71 GB `Q4_0`):** `ggml-org/gemma-4-E2B-it-GGUF` (`gemma4` arch) via a custom pure-Rust **`quantized_gemma4`** GGUF loader in `crates/llm-harness` porting `candle_transformers::models::gemma4::text` geometry + Per-Layer Embeddings (PLE) onto `gguf_file` / `QMatMul`.
 - Map GGUF weights read-only via `memmap2` (`mmap(2)` **without `mlock`**) so inactive PLE rows and weights remain lazily paged by the Linux page cache over `virtio-blk`.
 - Compile `SysAdminTool`'s `schemars::JsonSchema` into a **deterministic pure-Rust DFA/FSM token logit masker** so invalid JSON or hallucinated tools have `-inf` logit (`0.0` probability).
 - Evaluate the ~120-token system prompt once at boot and cache its KV-cache prefix across turns.

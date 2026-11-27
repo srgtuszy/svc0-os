@@ -34,7 +34,7 @@ pub const DEFAULT_IDLE_NO_CHANNEL_TIMEOUT: Duration = Duration::from_secs(15);
 pub struct SshServerConfig {
     pub bind_addr: SocketAddr,
     pub host_key: SignKey,
-    /// When `true` (default appliance/demo mode), accepts any username and allows
+    /// When `true` (default local appliance mode), accepts any username and allows
     /// `"none"`, password, or pubkey authentication without pre-provisioned keys.
     pub allow_any_auth: bool,
     /// When `allow_any_auth` is `false`, restricts login to these usernames.

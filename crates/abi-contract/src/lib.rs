@@ -536,7 +536,7 @@ pub enum StateSnapshot {
     },
 }
 
-/// Built-in fork-only chaos injectors for the Show HN self-healing demonstration.
+/// Built-in fork-only fault injectors for live self-healing and resilience verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChaosKind {

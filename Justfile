@@ -37,14 +37,14 @@ build:
 smoke: build
     ./scripts/podman-run.sh ./scripts/qemu-smoke.sh
 
-# Launch interactive Show HN demo on x86_64 KVM with FunctionGemma-270M (512 MB RAM VM)
+# Boot interactive x86_64 KVM VM with FunctionGemma-270M (512 MB RAM)
 demo: build (models "tiny")
     SVC0_INTERACTIVE=1 ./scripts/podman-run.sh ./scripts/boot-interactive.sh x86_64 tiny
 
-# Launch interactive Gemma 4 E2B PLE mmap showcase on x86_64 KVM (4 GB RAM VM)
+# Boot interactive x86_64 KVM VM with Gemma 4 E2B PLE mmap profile (4 GB RAM)
 demo-gemma4: build (models "gemma4")
     SVC0_INTERACTIVE=1 ./scripts/podman-run.sh ./scripts/boot-interactive.sh x86_64 gemma4
 
-# Launch interactive ARM64 QEMU TCG demo with FunctionGemma-270M
+# Boot interactive ARM64 QEMU TCG VM with FunctionGemma-270M
 demo-arm64: build (models "tiny")
     SVC0_INTERACTIVE=1 ./scripts/podman-run.sh ./scripts/boot-interactive.sh aarch64 tiny

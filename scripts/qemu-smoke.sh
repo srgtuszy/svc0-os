@@ -153,7 +153,7 @@ run_boot_smoke "aarch64" 0 \
     -watchdog-action reset \
     "${DRIVE_MODEL[@]}"
 
-# Optional Gemma 4 E2B showcase (4 GB VM, lazy-mmap PLE): SVC0_SMOKE_GEMMA4=1.
+# Optional Gemma 4 E2B edge profile (4 GB VM, lazy-mmap PLE): SVC0_SMOKE_GEMMA4=1.
 if [[ "${SVC0_SMOKE_GEMMA4:-0}" == "1" ]]; then
     if [[ ! -f "$ARTIFACTS_DIR/model-gemma4.ext4" ]]; then
         echo "FAIL: SVC0_SMOKE_GEMMA4=1 but $ARTIFACTS_DIR/model-gemma4.ext4 is missing (just models gemma4)" >&2

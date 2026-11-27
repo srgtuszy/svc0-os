@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 abi-contract.workspace = true
+critical-section.workspace = true
 futures.workspace = true
 libc.workspace = true
 rand.workspace = true

@@ -39,6 +39,7 @@ tokio = { version = "1", default-features = false, features = ["rt-multi-thread"
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 sunset = { version = "0.6", features = ["std", "openssh-key"] }
 sunset-async = { version = "0.6", features = ["std", "tokio", "multi-thread"] }
+critical-section = { version = "1.2", features = ["std"] }
 rand = { version = "0.10", default-features = false, features = ["std", "thread_rng"] }
 
 # 100% Pure-Rust Quantized ML Inference (zero llama.cpp C++)

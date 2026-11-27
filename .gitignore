@@ -1,0 +1,17 @@
+# Build outputs & worker targets
+/target/
+/target-*/
+
+# Cached kernels, initramfs archives, and VM model disks
+/artifacts/
+*.cpio
+*.cpio.gz
+*.img
+*.qcow2
+*.gguf
+
+# Ephemeral QEMU / SSH runtime state
+*.sock
+*.pid
+*.log
+/.ssh-ephemeral/

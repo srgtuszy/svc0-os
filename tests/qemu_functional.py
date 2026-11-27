@@ -189,25 +189,36 @@ def main():
         checks.append("hostile-line")
 
         if has_nic:
+            # Strict by default: non-interactive `ssh host cmd` (stdin=/dev/null, as in scripts/cron)
+            # must print the reply AND exit 0. SVC0_SMOKE_SSH_RELAXED=1 (diagnostics only) holds
+            # stdin open and ignores the exit status.
+            relaxed = os.environ.get("SVC0_SMOKE_SSH_RELAXED") == "1"
             deadline = time.monotonic() + 40
             last = ""
             while True:
+                t_ssh = time.monotonic()
                 try:
-                    t_ssh = time.monotonic()
-                    r = subprocess.run(
+                    pr = subprocess.Popen(
                         ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
                          "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=8",
                          "-p", str(ssh_port), "admin@127.0.0.1", "!ping"],
-                        capture_output=True, text=True, timeout=30)
-                    last = (r.stdout + r.stderr).strip()
+                        stdin=subprocess.PIPE if relaxed else subprocess.DEVNULL,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    if relaxed:
+                        time.sleep(2)
+                        pr.stdin.close()
+                    so, se = pr.stdout.read(), pr.stderr.read()
+                    rc = pr.wait(timeout=30)
+                    last = f"rc={rc} out={(so + se).strip()!r}"
                 except subprocess.TimeoutExpired:
-                    last = "<ssh timeout>"
+                    pr.kill()
+                    rc, so, last = -1, "", "<ssh timeout>"
                 vm.pump(0)
-                if "PONG pid=1" in last:
+                if "PONG pid=1" in so and (relaxed or rc == 0):
                     metrics["ssh_exec_ms"] = int((time.monotonic() - t_ssh) * 1000)
                     break
                 if time.monotonic() > deadline:
-                    vm.fail(f"embedded SSH exec over hostfwd failed: {last!r}")
+                    vm.fail(f"embedded SSH exec (`ssh host '!ping'` with stdin=/dev/null) failed: {last}")
                 vm.idle(2.0)
             checks.append("ssh-exec")
 

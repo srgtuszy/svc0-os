@@ -4,6 +4,7 @@
 /tests/prompt-eval-py/.venv/
 /tests/prompt-eval-py/__pycache__/
 /tests/prompt-eval-py/.pytest_cache/
+**/.adk/
 **/__pycache__/
 
 # Cached kernels, initramfs archives, and VM model disks

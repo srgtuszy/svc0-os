@@ -4,6 +4,7 @@
 //! (`rustix`, `procfs`, `rtnetlink`, `libc` `ioctl`/`getifaddrs`) with zero subprocesses.
 
 pub mod bench;
+pub mod ble;
 pub mod dhcp;
 pub mod iot;
 pub mod managed_files;
@@ -11,6 +12,7 @@ pub mod net;
 pub mod process;
 pub mod system_stats;
 
+pub use ble::{ensure_ble_background_agent, vhci::VhciTestController};
 pub use net::{
     acquire_dhcp_on_interface, bring_up_default_networking, ensure_etc_network_files,
     get_net_interface, set_link_state, spawn_background_dhcp_watcher,
@@ -177,9 +179,7 @@ impl KernelSyscallExecutor {
             | SysAdminTool::BleGattInspect { .. }
             | SysAdminTool::BleGattRead { .. }
             | SysAdminTool::BleGattWrite { .. }
-            | SysAdminTool::BleConfigureGattServer { .. } => {
-                Err(format!("{} BLE stack pending implementation", tool.name()))
-            }
+            | SysAdminTool::BleConfigureGattServer { .. } => ble::execute_ble_tool(&self.root, tool),
         }
     }
 }
@@ -228,6 +228,13 @@ impl SyscallExecutor for KernelSyscallExecutor {
             SysAdminTool::I2cWriteReg { bus, addr, reg, .. } => Ok(Some(iot::snapshot_i2c_reg(
                 &self.root, *bus, *addr, *reg,
             )?)),
+            SysAdminTool::BleConfigureAdapter { .. }
+            | SysAdminTool::BleConfigureAdvertising { .. }
+            | SysAdminTool::BlePairDevice { .. }
+            | SysAdminTool::BleGattWrite { .. }
+            | SysAdminTool::BleConfigureGattServer { .. } => {
+                ble::snapshot_ble_before(&self.root, tool)
+            }
             _ => Ok(None),
         }
     }
@@ -266,7 +273,7 @@ impl SyscallExecutor for KernelSyscallExecutor {
             | StateSnapshot::BleBond { .. }
             | StateSnapshot::BleGattCharacteristic { .. }
             | StateSnapshot::BleLocalGattTable { .. } => {
-                Err("BLE rollback handler pending implementation".to_string())
+                ble::restore_ble_snapshot(&self.root, snapshot)
             }
         }
     }
@@ -285,12 +292,14 @@ impl SyscallExecutor for KernelSyscallExecutor {
             StateSnapshot::I2cRegister { .. } => iot::probe_i2c_reg(&self.root, snapshot),
             StateSnapshot::PackageTransaction { .. }
             | StateSnapshot::ServiceSpec { .. }
-            | StateSnapshot::WifiConnection { .. }
-            | StateSnapshot::BleAdapterConfig { .. }
+            | StateSnapshot::WifiConnection { .. } => Ok(()),
+            StateSnapshot::BleAdapterConfig { .. }
             | StateSnapshot::BleAdvertising { .. }
             | StateSnapshot::BleBond { .. }
             | StateSnapshot::BleGattCharacteristic { .. }
-            | StateSnapshot::BleLocalGattTable { .. } => Ok(()),
+            | StateSnapshot::BleLocalGattTable { .. } => {
+                ble::probe_ble_snapshot(&self.root, snapshot)
+            }
         }
     }
 

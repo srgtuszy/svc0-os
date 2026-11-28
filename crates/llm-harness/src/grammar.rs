@@ -2128,9 +2128,7 @@ impl SysAdminToolMasker {
             let (b, nxt) = single.unwrap();
             bytes.push(b);
             cur = nxt;
-            if matches!(b, b':' | b'{' | b'}' | b'[' | b']' | b'(' | b')' | b'=')
-                || self.dfa.is_accept(cur)
-            {
+            if matches!(b, b':' | b'{' | b'}') {
                 checkpoint = (bytes.len(), cur);
             }
         }

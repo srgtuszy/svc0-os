@@ -1,5 +1,6 @@
 //! Bare-kernel `PID 1` (`/init`) entrypoint for `svc0-os` `v0.2.0`.
 
+mod ble;
 mod chaos;
 mod executor;
 mod llm_lazy;
@@ -81,6 +82,7 @@ fn main() {
     if let Err(err) = reflex.try_start_background_monitors() {
         eprintln!("[reflex] WARN: {err}");
     }
+    ble::wire_ble_reflex_bridge(Arc::clone(&reflex));
 
     let script_engine = Arc::new(ScriptEngine::new(ScriptEngineConfig::default()));
     let reflex_trait: Arc<dyn abi_contract::ReflexController> = reflex.clone();
@@ -94,6 +96,7 @@ fn main() {
         Arc::clone(&llm_engine),
         Arc::clone(&reflex_trait),
     ));
+    ble::bootstrap_from_bootfs(executor.clone());
 
     let sys_ctrl = Arc::new(Pid1SystemControl::with_all_subsystems(
         executor.clone(),

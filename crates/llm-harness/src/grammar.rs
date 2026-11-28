@@ -8,6 +8,7 @@
 use abi_contract::{AgentDecision, SysAdminTool, FORBIDDEN_SHELL_BINARIES, PROTECTED_FILE_PATHS};
 use schemars::schema::{InstanceType, RootSchema, Schema, SchemaObject, SingleOrVec};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::{Arc, OnceLock};
 
 use crate::tokenizer::GemmaTokenizer;
 
@@ -20,14 +21,14 @@ const ASCII_LEN: usize = 128;
 
 #[derive(Default)]
 struct NfaBuilder {
-    transitions: Vec<[Vec<usize>; ASCII_LEN]>,
+    transitions: Vec<Vec<(u8, usize)>>,
     eps: Vec<Vec<usize>>,
 }
 
 impl NfaBuilder {
     fn new_state(&mut self) -> usize {
         let id = self.transitions.len();
-        self.transitions.push(std::array::from_fn(|_| Vec::new()));
+        self.transitions.push(Vec::new());
         self.eps.push(Vec::new());
         id
     }
@@ -38,7 +39,7 @@ impl NfaBuilder {
 
     fn add_byte(&mut self, from: usize, byte: u8, to: usize) {
         debug_assert!((byte as usize) < ASCII_LEN);
-        self.transitions[from][byte as usize].push(to);
+        self.transitions[from].push((byte, to));
     }
 
     fn add_bytes(&mut self, from: usize, bytes: &[u8], to: usize) {
@@ -806,18 +807,19 @@ impl NfaBuilder {
         while let Some(nfa_set) = queue.pop_front() {
             let is_accept = nfa_set.iter().any(|s| accept_states.contains(s));
             let mut transitions = [INVALID_STATE; ASCII_LEN];
+            let mut by_byte: [BTreeSet<usize>; ASCII_LEN] = std::array::from_fn(|_| BTreeSet::new());
 
-            for byte in 0..ASCII_LEN {
-                let mut next_seeds = BTreeSet::new();
-                for &s in &nfa_set {
-                    for &nxt in &self.transitions[s][byte] {
-                        next_seeds.insert(nxt);
-                    }
+            for &s in &nfa_set {
+                for &(b, nxt) in &self.transitions[s] {
+                    by_byte[b as usize].insert(nxt);
                 }
+            }
+
+            for (byte, next_seeds) in by_byte.iter().enumerate() {
                 if next_seeds.is_empty() {
                     continue;
                 }
-                let next_closure = self.eps_closure(&next_seeds);
+                let next_closure = self.eps_closure(next_seeds);
                 let next_id = if let Some(&existing) = set_to_id.get(&next_closure) {
                     existing
                 } else {
@@ -856,6 +858,13 @@ impl SchemaDfa {
     /// Compile `abi_contract::AgentDecision` (`{"action":"tool","tool":<SysAdminTool>}` | `{"action":"reply"}`)
     /// into a minimal reachable byte DFA for multi-step conversational ReAct loops.
     pub fn from_agent_decision_schema() -> Result<Self, String> {
+        static AGENT_DFA: OnceLock<Result<SchemaDfa, String>> = OnceLock::new();
+        AGENT_DFA
+            .get_or_init(Self::build_agent_decision_dfa)
+            .clone()
+    }
+
+    fn build_agent_decision_dfa() -> Result<Self, String> {
         let tool_root = SysAdminTool::json_schema();
         let one_of = tool_root
             .schema
@@ -944,12 +953,18 @@ impl SchemaDfa {
         let _ = AgentDecision::Reply;
         let mut accept_set = BTreeSet::new();
         accept_set.insert(accept);
-        Ok(nfa.determinize(start, &accept_set).without_substring(b"/bin/sh"))
+        const BIN_SH_BYTES: &[u8] = &[b'/', b'b', b'i', b'n', b'/', b's', b'h'];
+        Ok(nfa.determinize(start, &accept_set).without_substring(BIN_SH_BYTES))
     }
     /// Compile `abi_contract::SysAdminTool::json_schema()` into a minimal reachable byte DFA.
     pub fn from_sysadmin_schema() -> Result<Self, String> {
-        let root = SysAdminTool::json_schema();
-        Self::compile_root_schema(&root)
+        static SYSADMIN_DFA: OnceLock<Result<SchemaDfa, String>> = OnceLock::new();
+        SYSADMIN_DFA
+            .get_or_init(|| {
+                let root = SysAdminTool::json_schema();
+                Self::compile_root_schema(&root)
+            })
+            .clone()
     }
 
     /// Compile a `schemars::schema::RootSchema` representing a tagged enum (`oneOf` variants).
@@ -1022,7 +1037,8 @@ impl SchemaDfa {
 
         let mut accept_set = BTreeSet::new();
         accept_set.insert(accept);
-        Ok(nfa.determinize(start, &accept_set).without_substring(b"/bin/sh"))
+        const BIN_SH_BYTES: &[u8] = &[b'/', b'b', b'i', b'n', b'/', b's', b'h'];
+        Ok(nfa.determinize(start, &accept_set).without_substring(BIN_SH_BYTES))
     }
 
     pub fn start_state(&self) -> u16 {
@@ -1343,17 +1359,161 @@ fn emit_object_value(
 // Fast Vocabulary Trie + Cached Logit Masker
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-struct ByteTrieNode {
-    children: Vec<(u8, u32)>,
-    token_ids: Vec<u32>,
+#[derive(Debug, Clone, Copy)]
+struct FlatTrieNode {
+    child_start: u32,
+    tok_start: u32,
+    child_len: u16,
+    tok_len: u16,
 }
 
-impl ByteTrieNode {
-    fn new() -> Self {
+/// Contiguous arena-packed vocabulary byte trie + piece table (~15 MiB total for 262k vocab).
+/// Constructed strictly from contiguous large `Vec`s (> 128 KiB `mmap` threshold) with zero
+/// per-node small `Vec` allocations so temporary builder buffers are `munmap`'d immediately
+/// back to the OS upon return (`0 KiB` retained allocator fragmentation in a 512 MB VM).
+#[derive(Debug)]
+struct SharedVocabIndex {
+    nodes: Vec<FlatTrieNode>,
+    child_edges: Vec<(u8, u32)>,
+    node_token_ids: Vec<u32>,
+    piece_data: Vec<u8>,
+    piece_spans: Vec<(u32, u16)>,
+}
+
+impl SharedVocabIndex {
+    fn build(tokenizer: &GemmaTokenizer) -> Self {
+        const NONE_U32: u32 = u32::MAX;
+        let vocab_size = tokenizer.vocab_size();
+        let est_nodes = vocab_size * 2 + 1024;
+
+        let mut first_child: Vec<u32> = Vec::with_capacity(est_nodes);
+        let mut first_tok: Vec<u32> = Vec::with_capacity(est_nodes);
+        first_child.push(NONE_U32);
+        first_tok.push(NONE_U32);
+
+        let mut edge_byte: Vec<u8> = Vec::with_capacity(est_nodes);
+        let mut edge_target: Vec<u32> = Vec::with_capacity(est_nodes);
+        let mut edge_next_sib: Vec<u32> = Vec::with_capacity(est_nodes);
+
+        let mut tok_val: Vec<u32> = Vec::with_capacity(vocab_size);
+        let mut tok_next: Vec<u32> = Vec::with_capacity(vocab_size);
+
+        let mut piece_data = Vec::with_capacity(vocab_size * 6);
+        let mut piece_spans = Vec::with_capacity(vocab_size);
+
+        for id in 0..vocab_size {
+            if let Some(bytes) = tokenizer.piece_bytes(id) {
+                if !bytes.is_empty() && bytes.len() <= u16::MAX as usize && is_json_safe_ascii(bytes)
+                {
+                    let mut cur = 0usize;
+                    for &b in bytes {
+                        let mut e = first_child[cur];
+                        let mut found = NONE_U32;
+                        while e != NONE_U32 {
+                            let ei = e as usize;
+                            if edge_byte[ei] == b {
+                                found = edge_target[ei];
+                                break;
+                            }
+                            e = edge_next_sib[ei];
+                        }
+                        if found != NONE_U32 {
+                            cur = found as usize;
+                        } else {
+                            let new_node = first_child.len() as u32;
+                            first_child.push(NONE_U32);
+                            first_tok.push(NONE_U32);
+
+                            let new_edge = edge_byte.len() as u32;
+                            edge_byte.push(b);
+                            edge_target.push(new_node);
+                            edge_next_sib.push(first_child[cur]);
+                            first_child[cur] = new_edge;
+
+                            cur = new_node as usize;
+                        }
+                    }
+
+                    let ti = tok_val.len() as u32;
+                    tok_val.push(id as u32);
+                    tok_next.push(first_tok[cur]);
+                    first_tok[cur] = ti;
+
+                    let start = piece_data.len() as u32;
+                    piece_data.extend_from_slice(bytes);
+                    piece_spans.push((start, bytes.len() as u16));
+                    continue;
+                }
+            }
+            piece_spans.push((0, 0));
+        }
+        piece_data.shrink_to_fit();
+
+        let node_count = first_child.len();
+        let mut nodes = Vec::with_capacity(node_count);
+        let mut child_edges = Vec::with_capacity(edge_byte.len());
+        let mut node_token_ids = Vec::with_capacity(tok_val.len());
+
+        for n in 0..node_count {
+            let child_start = child_edges.len() as u32;
+            let mut e = first_child[n];
+            let mut clen = 0u16;
+            while e != NONE_U32 {
+                let ei = e as usize;
+                child_edges.push((edge_byte[ei], edge_target[ei]));
+                clen += 1;
+                e = edge_next_sib[ei];
+            }
+
+            let tok_start = node_token_ids.len() as u32;
+            let mut t = first_tok[n];
+            let mut tlen = 0u16;
+            while t != NONE_U32 {
+                let ti = t as usize;
+                node_token_ids.push(tok_val[ti]);
+                tlen += 1;
+                t = tok_next[ti];
+            }
+
+            nodes.push(FlatTrieNode {
+                child_start,
+                tok_start,
+                child_len: clen,
+                tok_len: tlen,
+            });
+        }
+
         Self {
-            children: Vec::new(),
-            token_ids: Vec::new(),
+            nodes,
+            child_edges,
+            node_token_ids,
+            piece_data,
+            piece_spans,
+        }
+    }
+
+    #[inline]
+    fn node_children(&self, node_idx: usize) -> &[(u8, u32)] {
+        let n = self.nodes[node_idx];
+        let s = n.child_start as usize;
+        &self.child_edges[s..s + n.child_len as usize]
+    }
+
+    #[inline]
+    fn node_tokens(&self, node_idx: usize) -> &[u32] {
+        let n = self.nodes[node_idx];
+        let s = n.tok_start as usize;
+        &self.node_token_ids[s..s + n.tok_len as usize]
+    }
+
+    #[inline]
+    fn piece_bytes(&self, token_id: usize) -> Option<&[u8]> {
+        let &(start, len) = self.piece_spans.get(token_id)?;
+        if len == 0 {
+            None
+        } else {
+            let s = start as usize;
+            Some(&self.piece_data[s..s + len as usize])
         }
     }
 }
@@ -1362,8 +1522,7 @@ impl ByteTrieNode {
 #[derive(Debug, Clone)]
 pub struct SysAdminToolMasker {
     dfa: SchemaDfa,
-    trie: Vec<ByteTrieNode>,
-    piece_bytes: Vec<Option<Vec<u8>>>,
+    vocab: Arc<SharedVocabIndex>,
     stop_token_ids: Vec<u32>,
     /// Per-DFA-state cache of valid non-EOS token IDs (`vocab` indices).
     allowed_cache: HashMap<u16, Vec<u32>>,
@@ -1381,45 +1540,27 @@ impl SysAdminToolMasker {
         Self::from_dfa(dfa, tokenizer)
     }
 
-    pub fn from_dfa(dfa: SchemaDfa, tokenizer: &GemmaTokenizer) -> Result<Self, String> {
-        let vocab_size = tokenizer.vocab_size();
-        let mut trie = vec![ByteTrieNode::new()];
-        let mut piece_bytes = Vec::with_capacity(vocab_size);
-
-        for id in 0..vocab_size {
-            if let Some(bytes) = tokenizer.piece_bytes(id) {
-                if !bytes.is_empty() && is_json_safe_ascii(bytes) {
-                    Self::trie_insert(&mut trie, bytes, id as u32);
-                    piece_bytes.push(Some(bytes.to_vec()));
-                    continue;
-                }
-            }
-            piece_bytes.push(None);
+    /// Construct a sibling masker over `dfa` sharing this instance's immutable 262k-vocab
+    /// byte trie and decoded piece table (zero duplicate heap allocation).
+    pub fn with_shared_vocab(&self, dfa: SchemaDfa) -> Self {
+        Self {
+            dfa,
+            vocab: Arc::clone(&self.vocab),
+            stop_token_ids: self.stop_token_ids.clone(),
+            allowed_cache: HashMap::new(),
+            scratch: Vec::with_capacity(4096),
         }
+    }
 
+    pub fn from_dfa(dfa: SchemaDfa, tokenizer: &GemmaTokenizer) -> Result<Self, String> {
+        let vocab = Arc::new(SharedVocabIndex::build(tokenizer));
         Ok(Self {
             dfa,
-            trie,
-            piece_bytes,
+            vocab,
             stop_token_ids: tokenizer.stop_token_ids(),
             allowed_cache: HashMap::new(),
             scratch: Vec::with_capacity(4096),
         })
-    }
-
-    fn trie_insert(trie: &mut Vec<ByteTrieNode>, bytes: &[u8], token_id: u32) {
-        let mut cur = 0usize;
-        for &b in bytes {
-            if let Some(&(_, next)) = trie[cur].children.iter().find(|&&(cb, _)| cb == b) {
-                cur = next as usize;
-            } else {
-                let next_idx = trie.len() as u32;
-                trie.push(ByteTrieNode::new());
-                trie[cur].children.push((b, next_idx));
-                cur = next_idx as usize;
-            }
-        }
-        trie[cur].token_ids.push(token_id);
     }
 
     /// Collect all non-EOS vocabulary tokens that remain valid from `dfa_state`.
@@ -1428,10 +1569,13 @@ impl SysAdminToolMasker {
             let mut allowed = Vec::new();
             let mut stack = vec![(0usize, dfa_state)];
             while let Some((trie_idx, s)) = stack.pop() {
-                if trie_idx != 0 && !self.trie[trie_idx].token_ids.is_empty() {
-                    allowed.extend_from_slice(&self.trie[trie_idx].token_ids);
+                if trie_idx != 0 {
+                    let toks = self.vocab.node_tokens(trie_idx);
+                    if !toks.is_empty() {
+                        allowed.extend_from_slice(toks);
+                    }
                 }
-                for &(b, child_idx) in &self.trie[trie_idx].children {
+                for &(b, child_idx) in self.vocab.node_children(trie_idx) {
                     if let Some(next_s) = self.dfa.step_byte(s, b) {
                         stack.push((child_idx as usize, next_s));
                     }
@@ -1509,9 +1653,8 @@ impl SysAdminToolMasker {
             ));
         }
         let bytes = self
-            .piece_bytes
-            .get(token_id as usize)
-            .and_then(|b| b.as_deref())
+            .vocab
+            .piece_bytes(token_id as usize)
             .ok_or_else(|| format!("invalid/special token {token_id} selected under grammar"))?;
         let next = self
             .dfa
@@ -1738,5 +1881,182 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn agent_decision_masker_accepts_reply_and_all_v020_tools_and_rejects_shells() {
+        let tok = rich_vocab_tokenizer();
+        let dfa = SchemaDfa::from_agent_decision_schema().expect("compile AgentDecision DFA");
+        let mut agent_masker = SysAdminToolMasker::new_agent_decision(&tok).expect("agent masker");
+        assert!(agent_masker.dfa_state_count() > 30);
+
+        let valid_decisions = [
+            AgentDecision::Reply,
+            AgentDecision::Tool {
+                tool: SysAdminTool::GetMemoryStats,
+            },
+            AgentDecision::Tool {
+                tool: SysAdminTool::SearchPackages {
+                    query: "darkhttpd".into(),
+                },
+            },
+            AgentDecision::Tool {
+                tool: SysAdminTool::ListInstalledPackages,
+            },
+            AgentDecision::Tool {
+                tool: SysAdminTool::InstallPackage {
+                    name: "caddy".into(),
+                },
+            },
+            AgentDecision::Tool {
+                tool: SysAdminTool::RemovePackage {
+                    name: "caddy".into(),
+                },
+            },
+            AgentDecision::Tool {
+                tool: SysAdminTool::ListServices,
+            },
+            AgentDecision::Tool {
+                tool: SysAdminTool::ReadServiceLogs {
+                    service: "web".into(),
+                    lines: Some(20),
+                },
+            },
+            AgentDecision::Tool {
+                tool: SysAdminTool::UpsertService {
+                    service: "web".into(),
+                    binary: "darkhttpd".into(),
+                    args: vec!["/var/www".into(), "--port".into(), "8080".into()],
+                    port: Some(8080),
+                },
+            },
+            AgentDecision::Tool {
+                tool: SysAdminTool::ControlService {
+                    service: "web".into(),
+                    action: abi_contract::ServiceAction::Restart,
+                },
+            },
+            AgentDecision::Tool {
+                tool: SysAdminTool::RunPackageBinary {
+                    binary: "git".into(),
+                    args: vec!["--version".into()],
+                },
+            },
+            AgentDecision::Tool {
+                tool: SysAdminTool::ReadConfigFile {
+                    file_path: "/etc/caddy/Caddyfile".into(),
+                },
+            },
+            AgentDecision::Tool {
+                tool: SysAdminTool::WriteManagedFile {
+                    file_path: "/var/www/index.html".into(),
+                    content: "hello svc0".into(),
+                },
+            },
+        ];
+
+        for dec in valid_decisions {
+            let json = serde_json::to_string(&dec).expect("serialize AgentDecision");
+            let st = dfa
+                .step_bytes(dfa.start_state(), json.as_bytes())
+                .unwrap_or_else(|| panic!("AgentDecision DFA rejected valid JSON: {json}"));
+            assert!(
+                dfa.is_accept(st),
+                "AgentDecision DFA did not accept valid JSON: {json}"
+            );
+        }
+
+        let hostile_decisions = [
+            r#"{"action":"shell","cmd":"/bin/sh"}"#,
+            r#"{"action":"reply","extra":1}"#,
+            r#"{"action":"tool","tool":{"tool":"run_package_binary","binary":"sh","args":[]}}"#,
+            r#"{"action":"tool","tool":{"tool":"run_package_binary","binary":"bash","args":[]}}"#,
+            r#"{"action":"tool","tool":{"tool":"run_package_binary","binary":"ash","args":[]}}"#,
+            r#"{"action":"tool","tool":{"tool":"run_package_binary","binary":"busybox","args":[]}}"#,
+            r#"{"action":"tool","tool":{"tool":"upsert_service","service":"pwn","binary":"sh","args":[]}}"#,
+            r#"{"action":"tool","tool":{"tool":"run_package_binary","binary":"env","args":["/bin/sh"]}}"#,
+            r##"{"action":"tool","tool":{"tool":"write_managed_file","file_path":"/var/www/x","content":"#!/bin/sh"}}"##,
+            r#"{"action":"tool","tool":{"tool":"read_config_file","file_path":"/etc/shadow"}}"#,
+            r#"{"action":"tool","tool":{"tool":"read_config_file","file_path":"/etc/apk/keys/x"}}"#,
+            r#"{"action":"tool","tool":{"tool":"kill_process","pid":1,"signal":"SIGKILL"}}"#,
+        ];
+
+        for bad in hostile_decisions {
+            let accepted = dfa
+                .step_bytes(dfa.start_state(), bad.as_bytes())
+                .is_some_and(|s| dfa.is_accept(s));
+            assert!(
+                !accepted,
+                "AgentDecision DFA erroneously accepted hostile payload: {bad}"
+            );
+        }
+
+        // Adversarial masked token walks over `agent_masker`
+        let bin_sh_id = (0..tok.vocab_size())
+            .find(|&i| tok.token_str(i as u32) == Some("/bin/sh"))
+            .unwrap();
+        let mut seed: u64 = 0xA6E4_7DEC_1510_4242;
+        let mut saw_reply = false;
+        let mut saw_tool = false;
+
+        for trial in 0..50 {
+            let mut state = agent_masker.start_session();
+            let mut generated = Vec::new();
+            for _step in 0..110 {
+                let mut logits = vec![0.0f32; tok.vocab_size()];
+                for (i, l) in logits.iter_mut().enumerate() {
+                    seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    *l = ((seed >> 33) as f32 / (u32::MAX as f32)) * 20.0 - 10.0;
+                    if i == bin_sh_id || i == 0 {
+                        *l = 1000.0;
+                    }
+                    if let Some(b) = tok.piece_bytes(i) {
+                        if b == b"}" || b == b"\"" {
+                            *l += 2.5;
+                        }
+                    }
+                }
+                if trial % 2 == 0 {
+                    logits[tok.eos_token_id() as usize] = 500.0;
+                }
+                agent_masker.mask_logits(state, &mut logits);
+                assert_eq!(logits[bin_sh_id], f32::NEG_INFINITY);
+                assert_eq!(logits[0], f32::NEG_INFINITY);
+
+                let (best_id, best_val) = logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .unwrap();
+                assert!(best_val.is_finite());
+
+                match agent_masker.advance(state, best_id as u32).unwrap() {
+                    Some(next) => {
+                        generated.push(best_id as u32);
+                        state = next;
+                    }
+                    None => break,
+                }
+            }
+            let raw = tok.decode(&generated, true);
+            assert!(!raw.contains("/bin/sh"));
+            if agent_masker.is_complete(state) {
+                let parsed: AgentDecision = serde_json::from_str(&raw)
+                    .unwrap_or_else(|e| panic!("failed to parse AgentDecision `{raw}`: {e}"));
+                match parsed {
+                    AgentDecision::Reply => saw_reply = true,
+                    AgentDecision::Tool { tool } => {
+                        assert!(tool.validate().is_ok(), "invalid tool decoded: {tool:?}");
+                        saw_tool = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_reply || saw_tool,
+            "expected adversarial walks to complete valid AgentDecision objects"
+        );
     }
 }

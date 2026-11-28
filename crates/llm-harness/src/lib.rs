@@ -17,10 +17,11 @@ pub mod quantized_gemma4;
 pub mod tokenizer;
 
 use abi_contract::{
-    KernelEvent, LlmConstrainedEngine, LlmInferenceOutcome, ModelRuntimeInfo, SysAdminTool,
+    AgentDecision, AgentStepOutcome, ConversationTurn, KernelEvent, LlmConstrainedEngine,
+    LlmInferenceOutcome, ModelRuntimeInfo, SysAdminTool, ToolOutput, ToolResult, TurnRole,
 };
 use candle_core::quantized::gguf_file;
-use candle_core::{Device, Tensor};
+use candle_core::{DType, Device, Tensor};
 use memmap2::MmapOptions;
 use std::fs::File;
 use std::io::Cursor;
@@ -28,30 +29,29 @@ use std::path::Path;
 use std::sync::{mpsc, Arc, Mutex, Once};
 use std::time::Instant;
 
-use gemma3_backend::Gemma3Backend;
-use grammar::SysAdminToolMasker;
+use gemma3_backend::{select_masked_argmax, Gemma3Backend};
+use grammar::{SchemaDfa, SysAdminToolMasker};
 use quantized_gemma4::ModelWeights as Gemma4Weights;
 use tokenizer::GemmaTokenizer;
 
-/// Compact ~160-token system prompt for Gemma 4 E2B (keeps warmup fast and routing accurate).
-const GEMMA4_SYSTEM_PROMPT: &str = "\
-Map the Linux admin request to ONE JSON SysAdminTool:\n\
-- top processes by memory/CPU: {\"tool\":\"list_processes\",\"limit\":10}\n\
-- RAM/memory stats: {\"tool\":\"get_memory_stats\"}\n\
-- disk/storage space: {\"tool\":\"get_disk_usage\",\"path\":\"/models\"}\n\
-- network interfaces/IPs: {\"tool\":\"list_net_interfaces\"}\n\
-- CPU/mem/IO PSI pressure: {\"tool\":\"get_psi_pressure\"}\n\
-- kernel dmesg/kmsg logs: {\"tool\":\"read_kernel_logs\",\"lines\":15}\n\
-- CPU governor/thermals: {\"tool\":\"get_hardware_telemetry\"}\n\
-- interface up/down/MTU: {\"tool\":\"set_link_state\",\"iface\":\"eth0\",\"up\":false}\n\
-- set CPU governor: {\"tool\":\"set_cpu_governor\",\"governor\":\"performance\"}\n\
-- set sysctl: {\"tool\":\"write_sysctl\",\"key\":\"vm.swappiness\",\"value\":\"10\"}\n\
-- kill PID: {\"tool\":\"kill_process\",\"pid\":42,\"signal\":\"SIGKILL\"}\n\
-- reboot/poweroff: {\"tool\":\"system_reboot\",\"mode\":\"power_off\"}\n\
-Reply with ONLY raw JSON.";
+/// Compact (~230-token) conversational system prompt evaluated once at load time and
+/// KV-prefix cached for general conversational models (`Gemma 3 1B/4B` and `Gemma 4 E2B`).
+pub const CONVERSATIONAL_AGENT_SYSTEM_PROMPT: &str = "\
+Linux PID 1 sysadmin agent. Emit JSON {\"action\":\"tool\",\"tool\":{\"tool\":\"<name>\",...}} when OS inspection or action is needed, or {\"action\":\"reply\"} when ready to answer in English.
+Tools:
+- Telemetry: list_processes(limit), get_memory_stats, get_disk_usage(path), list_net_interfaces, get_psi_pressure, read_kernel_logs(lines), get_hardware_telemetry
+- System: set_link_state(iface,up,mtu), set_cpu_governor(governor), write_sysctl(key,value), kill_process(pid,signal), system_reboot(mode)
+- Packages: search_packages(query), list_installed_packages, install_package(name), remove_package(name)
+- Services: list_services, read_service_logs(service,lines), upsert_service(service,binary,args,port), control_service(service,action), run_package_binary(binary,args)
+- Files: read_config_file(file_path), write_managed_file(file_path,content)";
+
+const ENGLISH_REPLY_INSTRUCTION: &str = "Respond to the user in 1-3 clear, concise plain-English sentences summarizing the result (no JSON, no markdown code blocks):";
 
 pub const DEFAULT_MODEL_PATH: &str = "/models/model.gguf";
 const DEFAULT_MAX_GEN_TOKENS: usize = 64;
+const MAX_AGENT_STEP_TOKENS: usize = 128;
+const MAX_ENGLISH_REPLY_TOKENS: usize = 128;
+const MAX_HISTORY_TURNS: usize = 10;
 
 enum LoadedBackend {
     Gemma3(Gemma3Backend),
@@ -64,7 +64,15 @@ enum LoadedBackend {
 struct WorkerState {
     tokenizer: GemmaTokenizer,
     masker: SysAdminToolMasker,
+    agent_masker: SysAdminToolMasker,
+    english_allowed_mask: Vec<bool>,
+    is_function_router: bool,
     backend: LoadedBackend,
+}
+
+enum StreamEvent {
+    Token(String),
+    Done(Result<String, String>),
 }
 
 enum WorkerRequest {
@@ -72,6 +80,17 @@ enum WorkerRequest {
         user_prompt: String,
         recent_events: Vec<KernelEvent>,
         reply: mpsc::Sender<Result<LlmInferenceOutcome, String>>,
+    },
+    InferAgentStep {
+        history: Vec<ConversationTurn>,
+        recent_events: Vec<KernelEvent>,
+        step_index: usize,
+        reply: mpsc::Sender<Result<AgentStepOutcome, String>>,
+    },
+    StreamEnglishReply {
+        history: Vec<ConversationTurn>,
+        recent_events: Vec<KernelEvent>,
+        stream_tx: mpsc::Sender<StreamEvent>,
     },
 }
 
@@ -176,6 +195,33 @@ impl GemmaLlmHarness {
                                     );
                                     let _ = reply.send(res);
                                 }
+                                WorkerRequest::InferAgentStep {
+                                    history,
+                                    recent_events,
+                                    step_index,
+                                    reply,
+                                } => {
+                                    let res = run_agent_step(
+                                        &mut worker_state,
+                                        &history,
+                                        &recent_events,
+                                        step_index,
+                                    );
+                                    let _ = reply.send(res);
+                                }
+                                WorkerRequest::StreamEnglishReply {
+                                    history,
+                                    recent_events,
+                                    stream_tx,
+                                } => {
+                                    let res = run_stream_english_reply(
+                                        &mut worker_state,
+                                        &history,
+                                        &recent_events,
+                                        &stream_tx,
+                                    );
+                                    let _ = stream_tx.send(StreamEvent::Done(res));
+                                }
                             }
                         }
                     }
@@ -225,15 +271,18 @@ fn load_worker_state(
     check_mem_available_before_load(&ct)?;
 
     let quant_format = detect_quant_format(&ct);
+    let is_function_router = detect_is_function_router(&ct, &arch);
     let tokenizer = GemmaTokenizer::from_gguf(&ct)?;
     let masker = SysAdminToolMasker::new(&tokenizer)?;
+    let agent_masker = masker.with_shared_vocab(SchemaDfa::from_agent_decision_schema()?);
+    let english_allowed_mask = build_english_allowed_mask(&tokenizer);
 
     let backend = match arch.as_str() {
         "gemma4" => {
             let mut base_model =
                 Gemma4Weights::from_gguf(mmap.clone(), &ct, &mut cursor, &Device::Cpu)
                     .map_err(|e| format!("failed to load gemma4 weights: {e}"))?;
-            let sys_text = tokenizer.format_user_prefix(GEMMA4_SYSTEM_PROMPT);
+            let sys_text = format_conversational_system_prefix(&tokenizer);
             let sys_tokens = tokenizer.encode(&sys_text, tokenizer.add_bos_token());
             let system_kv_tokens = sys_tokens.len();
             let sys_tensor = Tensor::new(sys_tokens.as_slice(), &Device::Cpu)
@@ -248,7 +297,18 @@ fn load_worker_state(
             }
         }
         "gemma3" | "gemma2" | "gemma" => {
-            let b = Gemma3Backend::from_gguf(mmap.clone(), &ct, &mut cursor, &tokenizer)?;
+            let b = if is_function_router {
+                Gemma3Backend::from_gguf(mmap.clone(), &ct, &mut cursor, &tokenizer)?
+            } else {
+                let sys_text = format_conversational_system_prefix(&tokenizer);
+                Gemma3Backend::from_gguf_with_prefix_text(
+                    mmap.clone(),
+                    &ct,
+                    &mut cursor,
+                    &tokenizer,
+                    &sys_text,
+                )?
+            };
             LoadedBackend::Gemma3(b)
         }
         other => {
@@ -276,10 +336,73 @@ fn load_worker_state(
         WorkerState {
             tokenizer,
             masker,
+            agent_masker,
+            english_allowed_mask,
+            is_function_router,
             backend,
         },
         info,
     ))
+}
+
+/// Detect whether the loaded GGUF model is the router-specialized `FunctionGemma-270M`
+/// (`general.name` contains `"functiongemma"` case-insensitively, OR `arch == "gemma3"` with
+/// `block_count <= 18`) versus general conversational `Gemma 3` (`1B`/`4B`) or `Gemma 4` (`E2B`).
+pub fn detect_is_function_router(ct: &gguf_file::Content, arch: &str) -> bool {
+    if let Some(name) = ct
+        .metadata
+        .get("general.name")
+        .and_then(|v| v.to_string().ok())
+    {
+        if name.to_ascii_lowercase().contains("functiongemma") {
+            return true;
+        }
+    }
+    if arch == "gemma3" {
+        let block_count = ct
+            .metadata
+            .get("gemma3.block_count")
+            .and_then(|v| v.to_u32().ok().or_else(|| v.to_u64().ok().map(|n| n as u32)));
+        if let Some(bc) = block_count {
+            if bc <= 18 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn format_conversational_system_prefix(tokenizer: &GemmaTokenizer) -> String {
+    let s = tokenizer.start_of_turn_token();
+    let e = tokenizer.end_of_turn_token();
+    if s == "<|turn>" {
+        format!("{s}system\n{CONVERSATIONAL_AGENT_SYSTEM_PROMPT}{e}\n")
+    } else {
+        format!(
+            "{s}user\n{CONVERSATIONAL_AGENT_SYSTEM_PROMPT}{e}\n{s}model\n{{\"action\":\"reply\"}}{e}\n"
+        )
+    }
+}
+
+/// Precompute vocabulary mask for plain-English reply generation:
+/// permits `stop_token_ids` (`<eos>`, `<end_of_turn>`, `<turn|>`) and normal/byte UTF-8 tokens
+/// without NUL bytes, while masking `<pad>`, `<bos>`, `<unk>`, `<start_of_turn>`, `<|turn>`,
+/// `<|think|>`, `<|channel>`, `<|tool_call>`, and `<unused*>` tokens to `-inf`.
+pub fn build_english_allowed_mask(tokenizer: &GemmaTokenizer) -> Vec<bool> {
+    let stop_ids = tokenizer.stop_token_ids();
+    let vocab_size = tokenizer.vocab_size();
+    let mut mask = vec![false; vocab_size];
+    for (id, slot) in mask.iter_mut().enumerate() {
+        let id_u32 = id as u32;
+        if stop_ids.contains(&id_u32) {
+            *slot = true;
+        } else if let Some(bytes) = tokenizer.piece_bytes(id) {
+            if !bytes.is_empty() && !bytes.contains(&0) {
+                *slot = true;
+            }
+        }
+    }
+    mask
 }
 
 impl LlmConstrainedEngine for GemmaLlmHarness {
@@ -318,6 +441,86 @@ impl LlmConstrainedEngine for GemmaLlmHarness {
     fn model_info(&self) -> ModelRuntimeInfo {
         self.info.clone()
     }
+
+    fn infer_agent_step(
+        &self,
+        history: &[ConversationTurn],
+        recent_events: &[KernelEvent],
+        step_index: usize,
+    ) -> Result<AgentStepOutcome, String> {
+        let Some(worker) = &self.worker else {
+            return Err(format!(
+                "LLM model not loaded at `{}` ({})",
+                self.info.model_path, self.info.quantized_format
+            ));
+        };
+
+        let (reply_tx, reply_rx) = mpsc::channel();
+        {
+            let guard = worker
+                .tx
+                .lock()
+                .map_err(|_| "inference worker channel mutex poisoned".to_string())?;
+            guard
+                .send(WorkerRequest::InferAgentStep {
+                    history: history.to_vec(),
+                    recent_events: recent_events.to_vec(),
+                    step_index,
+                    reply: reply_tx,
+                })
+                .map_err(|_| "inference worker thread terminated".to_string())?;
+        }
+
+        reply_rx
+            .recv()
+            .map_err(|_| "inference worker dropped reply channel".to_string())?
+    }
+
+    fn stream_english_reply(
+        &self,
+        history: &[ConversationTurn],
+        recent_events: &[KernelEvent],
+        on_token: &mut dyn FnMut(&str),
+    ) -> Result<String, String> {
+        let Some(worker) = &self.worker else {
+            return Err(format!(
+                "LLM model not loaded at `{}` ({})",
+                self.info.model_path, self.info.quantized_format
+            ));
+        };
+
+        let (stream_tx, stream_rx) = mpsc::channel::<StreamEvent>();
+        {
+            let guard = worker
+                .tx
+                .lock()
+                .map_err(|_| "inference worker channel mutex poisoned".to_string())?;
+            guard
+                .send(WorkerRequest::StreamEnglishReply {
+                    history: history.to_vec(),
+                    recent_events: recent_events.to_vec(),
+                    stream_tx,
+                })
+                .map_err(|_| "inference worker thread terminated".to_string())?;
+        }
+
+        let mut final_res: Option<Result<String, String>> = None;
+        while let Ok(ev) = stream_rx.recv() {
+            match ev {
+                StreamEvent::Token(piece) => {
+                    if !piece.is_empty() {
+                        on_token(&piece);
+                    }
+                }
+                StreamEvent::Done(res) => {
+                    final_res = Some(res);
+                    break;
+                }
+            }
+        }
+
+        final_res.unwrap_or_else(|| Err("inference worker dropped stream channel".to_string()))
+    }
 }
 
 fn format_dynamic_turn(user_prompt: &str, recent_events: &[KernelEvent]) -> String {
@@ -342,23 +545,38 @@ fn run_inference(
     let dynamic_turn = format_dynamic_turn(user_prompt, recent_events);
 
     let (raw_json, generated_tokens) = match &state.backend {
-        LoadedBackend::Gemma3(b) => b.generate_constrained(
-            &state.tokenizer,
-            &mut state.masker,
-            &dynamic_turn,
-            DEFAULT_MAX_GEN_TOKENS,
-        )?,
+        LoadedBackend::Gemma3(b) => {
+            if state.is_function_router {
+                b.generate_constrained(
+                    &state.tokenizer,
+                    &mut state.masker,
+                    &dynamic_turn,
+                    DEFAULT_MAX_GEN_TOKENS,
+                )?
+            } else {
+                let suffix = state.tokenizer.format_chat_turn(&dynamic_turn);
+                b.generate_constrained_raw_suffix(
+                    &state.tokenizer,
+                    &mut state.masker,
+                    &suffix,
+                    DEFAULT_MAX_GEN_TOKENS,
+                )?
+            }
+        }
         LoadedBackend::Gemma4 {
             base_model,
             system_kv_tokens,
-        } => generate_gemma4_constrained(
-            base_model,
-            *system_kv_tokens,
-            &state.tokenizer,
-            &mut state.masker,
-            &dynamic_turn,
-            DEFAULT_MAX_GEN_TOKENS,
-        )?,
+        } => {
+            let suffix = state.tokenizer.format_chat_turn(&dynamic_turn);
+            generate_gemma4_constrained_raw_suffix(
+                base_model,
+                *system_kv_tokens,
+                &state.tokenizer,
+                &mut state.masker,
+                &suffix,
+                DEFAULT_MAX_GEN_TOKENS,
+            )?
+        }
     };
 
     let tool: SysAdminTool = serde_json::from_str(raw_json.trim())
@@ -383,17 +601,814 @@ fn run_inference(
     })
 }
 
-fn generate_gemma4_constrained(
+fn run_agent_step(
+    state: &mut WorkerState,
+    history: &[ConversationTurn],
+    recent_events: &[KernelEvent],
+    step_index: usize,
+) -> Result<AgentStepOutcome, String> {
+    if state.is_function_router {
+        if step_index >= 1 {
+            return Ok(AgentStepOutcome {
+                raw_json: r#"{"action":"reply"}"#.to_string(),
+                decision: AgentDecision::Reply,
+                generated_tokens: 1,
+                elapsed_ms: 0,
+                tokens_per_sec: 0.0,
+            });
+        }
+        let router_query = build_router_query_from_history(history);
+        let out = run_inference(state, &router_query, recent_events)?;
+        let raw_json = format!(r#"{{"action":"tool","tool":{}}}"#, out.raw_json.trim());
+        return Ok(AgentStepOutcome {
+            raw_json,
+            decision: AgentDecision::Tool { tool: out.tool },
+            generated_tokens: out.generated_tokens,
+            elapsed_ms: out.elapsed_ms,
+            tokens_per_sec: out.tokens_per_sec,
+        });
+    }
+
+    let t0 = Instant::now();
+    let suffix = format_conversational_agent_suffix(&state.tokenizer, history, recent_events);
+
+    let (raw_json, generated_tokens) = match &state.backend {
+        LoadedBackend::Gemma3(b) => b.generate_constrained_raw_suffix(
+            &state.tokenizer,
+            &mut state.agent_masker,
+            &suffix,
+            MAX_AGENT_STEP_TOKENS,
+        )?,
+        LoadedBackend::Gemma4 {
+            base_model,
+            system_kv_tokens,
+        } => generate_gemma4_constrained_raw_suffix(
+            base_model,
+            *system_kv_tokens,
+            &state.tokenizer,
+            &mut state.agent_masker,
+            &suffix,
+            MAX_AGENT_STEP_TOKENS,
+        )?,
+    };
+
+    let decision: AgentDecision = serde_json::from_str(raw_json.trim())
+        .map_err(|e| format!("agent grammar output `{raw_json}` failed AgentDecision parse: {e}"))?;
+    if let AgentDecision::Tool { ref tool } = decision {
+        tool.validate()
+            .map_err(|e| format!("agent tool `{raw_json}` failed contract validation: {e}"))?;
+    }
+
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    let secs = t0.elapsed().as_secs_f32();
+    let tokens_per_sec = if secs > 0.0 {
+        (generated_tokens as f32) / secs
+    } else {
+        0.0
+    };
+
+    let outcome = AgentStepOutcome {
+        raw_json,
+        decision,
+        generated_tokens,
+        elapsed_ms,
+        tokens_per_sec,
+    };
+    Ok(apply_duplicate_tool_guard(step_index, history, outcome))
+}
+
+/// Loop-safety guard: if `step_index >= 1` and the decoded `AgentDecision::Tool { tool }` is
+/// identical to any tool call already executed after the latest `TurnRole::User` in `history`,
+/// return `AgentDecision::Reply` so the model can never loop infinitely on the same read-only tool.
+pub fn apply_duplicate_tool_guard(
+    step_index: usize,
+    history: &[ConversationTurn],
+    outcome: AgentStepOutcome,
+) -> AgentStepOutcome {
+    if step_index >= 1 {
+        if let AgentDecision::Tool { ref tool } = outcome.decision {
+            let prior_tools = extract_current_turn_tools(history);
+            if prior_tools.contains(tool) {
+                return AgentStepOutcome {
+                    raw_json: r#"{"action":"reply"}"#.to_string(),
+                    decision: AgentDecision::Reply,
+                    generated_tokens: outcome.generated_tokens,
+                    elapsed_ms: outcome.elapsed_ms,
+                    tokens_per_sec: outcome.tokens_per_sec,
+                };
+            }
+        }
+    }
+    outcome
+}
+
+fn extract_current_turn_tools(history: &[ConversationTurn]) -> Vec<SysAdminTool> {
+    let mut tools = Vec::new();
+    for turn in history.iter().rev() {
+        match turn.role {
+            TurnRole::User => break,
+            TurnRole::ToolCall => {
+                if let Some(t) = parse_tool_from_turn_content(&turn.content) {
+                    tools.push(t);
+                }
+            }
+            _ => {}
+        }
+    }
+    tools
+}
+
+fn parse_tool_from_turn_content(content: &str) -> Option<SysAdminTool> {
+    let trimmed = content.trim();
+    if let Ok(t) = serde_json::from_str::<SysAdminTool>(trimmed) {
+        return Some(t);
+    }
+    if let Ok(AgentDecision::Tool { tool }) = serde_json::from_str::<AgentDecision>(trimmed) {
+        return Some(tool);
+    }
+    None
+}
+
+/// Build a concise single-turn query for router-specialized `FunctionGemma-270M`, prepending
+/// brief prior-turn context only when the user message is a contextual follow-up and `history`
+/// contains earlier turns.
+pub fn build_router_query_from_history(history: &[ConversationTurn]) -> String {
+    let Some(last_user_idx) = history.iter().rposition(|t| t.role == TurnRole::User) else {
+        return history
+            .last()
+            .map(|t| t.content.trim().to_string())
+            .unwrap_or_default();
+    };
+    let latest_prompt = history[last_user_idx].content.trim();
+    if last_user_idx == 0 || !looks_like_followup_query(latest_prompt) {
+        return latest_prompt.to_string();
+    }
+
+    let prior_slice = &history[..last_user_idx];
+    let prev_user = prior_slice
+        .iter()
+        .rev()
+        .find(|t| t.role == TurnRole::User)
+        .map(|t| clip_chars(t.content.trim(), 60));
+    let prev_tool = prior_slice
+        .iter()
+        .rev()
+        .find(|t| t.role == TurnRole::ToolCall)
+        .map(|t| clip_chars(t.content.trim(), 80));
+
+    match (prev_user, prev_tool) {
+        (Some(u), Some(tc)) => format!("Previous: {u} ({tc}). Now: {latest_prompt}"),
+        (Some(u), None) => format!("Previous: {u}. Now: {latest_prompt}"),
+        (None, Some(tc)) => format!("Previous: {tc}. Now: {latest_prompt}"),
+        (None, None) => latest_prompt.to_string(),
+    }
+}
+
+fn looks_like_followup_query(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    for prefix in ["and ", "also ", "now ", "then ", "what about ", "how about "] {
+        if lower.starts_with(prefix) {
+            return true;
+        }
+    }
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.iter().any(|w| {
+        matches!(
+            *w,
+            "it" | "its" | "that" | "those" | "them" | "again" | "same"
+        )
+    })
+}
+
+fn clip_chars(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn bounded_history_slice(history: &[ConversationTurn]) -> &[ConversationTurn] {
+    if history.len() <= MAX_HISTORY_TURNS {
+        return history;
+    }
+    let tail_start = history.len() - MAX_HISTORY_TURNS;
+    if let Some(last_user) = history.iter().rposition(|t| t.role == TurnRole::User) {
+        &history[tail_start.min(last_user)..]
+    } else {
+        &history[tail_start..]
+    }
+}
+
+fn normalize_tool_call_json(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with(r#"{"action":"#) {
+        trimmed.to_string()
+    } else if trimmed.starts_with('{') {
+        format!(r#"{{"action":"tool","tool":{trimmed}}}"#)
+    } else {
+        format!(r#"{{"action":"tool","tool":{{"tool":"{trimmed}"}}}}"#)
+    }
+}
+
+fn format_conversational_agent_suffix(
+    tokenizer: &GemmaTokenizer,
+    history: &[ConversationTurn],
+    recent_events: &[KernelEvent],
+) -> String {
+    let s = tokenizer.start_of_turn_token();
+    let e = tokenizer.end_of_turn_token();
+    let slice = bounded_history_slice(history);
+    if slice.is_empty() {
+        let prompt = format_dynamic_turn("status", recent_events);
+        return format!("{s}user\n{prompt}{e}\n{s}model\n");
+    }
+
+    let last_user_idx = slice.iter().rposition(|t| t.role == TurnRole::User);
+    let last_idx = slice.len() - 1;
+    let mut out = String::new();
+
+    for (idx, turn) in slice.iter().enumerate() {
+        match turn.role {
+            TurnRole::User => {
+                let body = if Some(idx) == last_user_idx && !recent_events.is_empty() {
+                    format_dynamic_turn(&clip_chars(&turn.content, 500), recent_events)
+                } else {
+                    clip_chars(&turn.content, 500)
+                };
+                out.push_str(&format!("{s}user\n{body}{e}\n"));
+            }
+            TurnRole::ToolCall => {
+                let norm = normalize_tool_call_json(&turn.content);
+                out.push_str(&format!("{s}model\n{norm}{e}\n"));
+            }
+            TurnRole::ToolResult => {
+                let max_len = if idx == last_idx { 1000 } else { 400 };
+                let obs = clip_chars(turn.content.trim(), max_len);
+                if idx == last_idx {
+                    out.push_str(&format!(
+                        "{s}user\nTool result: {obs}\nIf the user's request is now answered or complete, output {{\"action\":\"reply\"}}; otherwise invoke the next required tool.{e}\n"
+                    ));
+                } else {
+                    out.push_str(&format!("{s}user\nTool result: {obs}{e}\n"));
+                }
+            }
+            TurnRole::Assistant => {
+                let reply = clip_chars(turn.content.trim(), 400);
+                out.push_str(&format!("{s}model\n{reply}{e}\n"));
+            }
+        }
+    }
+
+    if matches!(
+        slice.last().map(|t| t.role),
+        Some(TurnRole::ToolCall | TurnRole::Assistant)
+    ) {
+        out.push_str(&format!(
+            "{s}user\nDecide the next JSON step ({{\"action\":\"reply\"}} or {{\"action\":\"tool\",...}}):{e}\n"
+        ));
+    }
+
+    out.push_str(&format!("{s}model\n"));
+    out
+}
+
+fn format_conversational_reply_suffix(
+    tokenizer: &GemmaTokenizer,
+    history: &[ConversationTurn],
+    recent_events: &[KernelEvent],
+) -> String {
+    let s = tokenizer.start_of_turn_token();
+    let e = tokenizer.end_of_turn_token();
+    let slice = bounded_history_slice(history);
+    if slice.is_empty() {
+        return format!("{s}user\n{ENGLISH_REPLY_INSTRUCTION}{e}\n{s}model\n");
+    }
+
+    let last_user_idx = slice.iter().rposition(|t| t.role == TurnRole::User);
+    let last_idx = slice.len() - 1;
+    let mut out = String::new();
+
+    for (idx, turn) in slice.iter().enumerate() {
+        let is_last = idx == last_idx;
+        match turn.role {
+            TurnRole::User => {
+                let mut body = if Some(idx) == last_user_idx && !recent_events.is_empty() {
+                    format_dynamic_turn(&clip_chars(&turn.content, 500), recent_events)
+                } else {
+                    clip_chars(&turn.content, 500)
+                };
+                if is_last {
+                    body.push('\n');
+                    body.push_str(ENGLISH_REPLY_INSTRUCTION);
+                }
+                out.push_str(&format!("{s}user\n{body}{e}\n"));
+            }
+            TurnRole::ToolCall => {
+                let norm = normalize_tool_call_json(&turn.content);
+                out.push_str(&format!("{s}model\n{norm}{e}\n"));
+            }
+            TurnRole::ToolResult => {
+                let max_len = if is_last { 1200 } else { 400 };
+                let obs = clip_chars(turn.content.trim(), max_len);
+                if is_last {
+                    out.push_str(&format!(
+                        "{s}user\nTool result: {obs}\n{ENGLISH_REPLY_INSTRUCTION}{e}\n"
+                    ));
+                } else {
+                    out.push_str(&format!("{s}user\nTool result: {obs}{e}\n"));
+                }
+            }
+            TurnRole::Assistant => {
+                let reply = clip_chars(turn.content.trim(), 400);
+                out.push_str(&format!("{s}model\n{reply}{e}\n"));
+            }
+        }
+    }
+
+    if matches!(
+        slice.last().map(|t| t.role),
+        Some(TurnRole::ToolCall | TurnRole::Assistant)
+    ) {
+        out.push_str(&format!("{s}user\n{ENGLISH_REPLY_INSTRUCTION}{e}\n"));
+    }
+
+    out.push_str(&format!("{s}model\n"));
+    out
+}
+
+#[derive(Default)]
+struct StreamTrimmer {
+    started: bool,
+    pending_ws: String,
+    emitted_full: String,
+}
+
+impl StreamTrimmer {
+    fn push_piece(&mut self, piece: &str) -> Option<String> {
+        let s = if !self.started {
+            let trimmed = piece.trim_start();
+            if trimmed.is_empty() {
+                return None;
+            }
+            self.started = true;
+            trimmed
+        } else {
+            piece
+        };
+
+        let trimmed_end = s.trim_end();
+        if trimmed_end.is_empty() {
+            self.pending_ws.push_str(s);
+            return None;
+        }
+
+        let trailing_ws = &s[trimmed_end.len()..];
+        let mut out = std::mem::take(&mut self.pending_ws);
+        out.push_str(trimmed_end);
+        self.pending_ws.push_str(trailing_ws);
+        self.emitted_full.push_str(&out);
+        Some(out)
+    }
+
+    fn finish(self) -> String {
+        self.emitted_full
+    }
+}
+
+fn drain_utf8_stream(
+    utf8_buf: &mut Vec<u8>,
+    trimmer: &mut StreamTrimmer,
+    stream_tx: &mpsc::Sender<StreamEvent>,
+    flush_incomplete: bool,
+) {
+    loop {
+        if utf8_buf.is_empty() {
+            break;
+        }
+        match std::str::from_utf8(utf8_buf) {
+            Ok(valid) => {
+                if let Some(chunk) = trimmer.push_piece(valid) {
+                    let _ = stream_tx.send(StreamEvent::Token(chunk));
+                }
+                utf8_buf.clear();
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    if let Ok(prefix) = std::str::from_utf8(&utf8_buf[..valid_len]) {
+                        if let Some(chunk) = trimmer.push_piece(prefix) {
+                            let _ = stream_tx.send(StreamEvent::Token(chunk));
+                        }
+                    }
+                    utf8_buf.drain(..valid_len);
+                }
+                match err.error_len() {
+                    Some(bad_len) => {
+                        if let Some(chunk) = trimmer.push_piece("\u{FFFD}") {
+                            let _ = stream_tx.send(StreamEvent::Token(chunk));
+                        }
+                        utf8_buf.drain(..bad_len);
+                    }
+                    None => {
+                        if flush_incomplete {
+                            if let Some(chunk) = trimmer.push_piece("\u{FFFD}") {
+                                let _ = stream_tx.send(StreamEvent::Token(chunk));
+                            }
+                            utf8_buf.clear();
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn emit_chunked_text(text: &str, stream_tx: &mpsc::Sender<StreamEvent>) -> String {
+    let trimmed = text.trim();
+    let mut trimmer = StreamTrimmer::default();
+    let mut cur = String::new();
+    for ch in trimmed.chars() {
+        cur.push(ch);
+        if ch == ' ' && cur.len() >= 6 {
+            if let Some(chunk) = trimmer.push_piece(&cur) {
+                let _ = stream_tx.send(StreamEvent::Token(chunk));
+            }
+            cur.clear();
+        }
+    }
+    if !cur.is_empty() {
+        if let Some(chunk) = trimmer.push_piece(&cur) {
+            let _ = stream_tx.send(StreamEvent::Token(chunk));
+        }
+    }
+    trimmer.finish()
+}
+
+fn run_stream_english_reply(
+    state: &mut WorkerState,
+    history: &[ConversationTurn],
+    recent_events: &[KernelEvent],
+    stream_tx: &mpsc::Sender<StreamEvent>,
+) -> Result<String, String> {
+    if state.is_function_router {
+        let reply = synthesize_natural_english_reply(history, recent_events);
+        return Ok(emit_chunked_text(&reply, stream_tx));
+    }
+
+    let suffix = format_conversational_reply_suffix(&state.tokenizer, history, recent_events);
+    let stop_ids = state.tokenizer.stop_token_ids();
+    let mut utf8_buf = Vec::with_capacity(16);
+    let mut trimmer = StreamTrimmer::default();
+
+    let gen_res = match &state.backend {
+        LoadedBackend::Gemma3(b) => b.stream_unconstrained_raw_suffix(
+            &state.tokenizer,
+            &suffix,
+            MAX_ENGLISH_REPLY_TOKENS,
+            &state.english_allowed_mask,
+            &stop_ids,
+            |tok_id| {
+                if let Some(bytes) = state.tokenizer.piece_bytes(tok_id as usize) {
+                    utf8_buf.extend_from_slice(bytes);
+                    drain_utf8_stream(&mut utf8_buf, &mut trimmer, stream_tx, false);
+                }
+            },
+        ),
+        LoadedBackend::Gemma4 {
+            base_model,
+            system_kv_tokens,
+        } => stream_gemma4_unconstrained_raw_suffix(
+            base_model,
+            *system_kv_tokens,
+            &state.tokenizer,
+            &suffix,
+            MAX_ENGLISH_REPLY_TOKENS,
+            &state.english_allowed_mask,
+            &stop_ids,
+            |tok_id| {
+                if let Some(bytes) = state.tokenizer.piece_bytes(tok_id as usize) {
+                    utf8_buf.extend_from_slice(bytes);
+                    drain_utf8_stream(&mut utf8_buf, &mut trimmer, stream_tx, false);
+                }
+            },
+        ),
+    };
+
+    gen_res?;
+    drain_utf8_stream(&mut utf8_buf, &mut trimmer, stream_tx, true);
+    let generated = trimmer.finish();
+    if generated.is_empty() {
+        let fallback = synthesize_natural_english_reply(history, recent_events);
+        return Ok(emit_chunked_text(&fallback, stream_tx));
+    }
+    Ok(generated)
+}
+
+/// Synthesize a natural, human-friendly plain-English explanation grounded directly in the
+/// current turn's `TurnRole::ToolCall` + `TurnRole::ToolResult` entries (used by router-only
+/// `FunctionGemma-270M` and as an empty-output fallback for conversational models).
+pub fn synthesize_natural_english_reply(
+    history: &[ConversationTurn],
+    recent_events: &[KernelEvent],
+) -> String {
+    let start_idx = history
+        .iter()
+        .rposition(|t| t.role == TurnRole::User)
+        .map(|i| i + 1)
+        .unwrap_or(0);
+
+    let mut pending_tool: Option<SysAdminTool> = None;
+    let mut sentences: Vec<String> = Vec::new();
+
+    for turn in &history[start_idx..] {
+        match turn.role {
+            TurnRole::ToolCall => {
+                pending_tool = parse_tool_from_turn_content(&turn.content);
+            }
+            TurnRole::ToolResult => {
+                let tool_opt = pending_tool.take();
+                let sentence = describe_tool_result_in_english(tool_opt.as_ref(), &turn.content);
+                if !sentence.is_empty() {
+                    sentences.push(sentence);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if sentences.is_empty() {
+        if !recent_events.is_empty() {
+            return format!(
+                "System is online with {} recent kernel event(s); latest: {}.",
+                recent_events.len(),
+                recent_events[0]
+            );
+        }
+        return "System is online and ready for your request.".to_string();
+    }
+
+    sentences.join(" ")
+}
+
+fn ensure_period(s: &str) -> String {
+    let t = s.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    if t.ends_with('.') || t.ends_with('!') || t.ends_with('?') {
+        t.to_string()
+    } else {
+        format!("{t}.")
+    }
+}
+
+fn describe_tool_result_in_english(tool: Option<&SysAdminTool>, raw_result: &str) -> String {
+    let trimmed = raw_result.trim();
+    if trimmed.is_empty() {
+        return match tool {
+            Some(t) => format!("Completed {}.", t.name().replace('_', " ")),
+            None => String::new(),
+        };
+    }
+
+    // 1. If the caller passed serialized `ToolResult` JSON, format directly from structured fields.
+    if trimmed.starts_with('{') {
+        if let Ok(tr) = serde_json::from_str::<ToolResult>(trimmed) {
+            return describe_structured_tool_result(tool, &tr);
+        }
+    }
+
+    // 2. Handle `[err] ...` or `<tool> failed: ...` error strings cleanly.
+    if let Some(rest) = trimmed.strip_prefix("[err]") {
+        let detail = rest.trim();
+        return ensure_period(&format!("The operation failed: {detail}"));
+    }
+    if trimmed.contains(" failed: ") {
+        if let Some((lhs, rhs)) = trimmed.split_once(" failed: ") {
+            let human_name = lhs.trim().replace('_', " ");
+            return ensure_period(&format!("The {human_name} operation failed: {}", rhs.trim()));
+        }
+    }
+
+    // 3. Strip optional `[ok] <tool> (...)` Display header line if present.
+    let body = if trimmed.starts_with("[ok]") {
+        trimmed
+            .split_once('\n')
+            .map(|(_, rest)| rest.trim())
+            .unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    let single_line = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<&str>>()
+        .join("; ");
+
+    match tool {
+        Some(SysAdminTool::GetMemoryStats) => {
+            if let Some(rest) = single_line.strip_prefix("RAM ") {
+                ensure_period(&format!("System memory currently has {rest} of RAM"))
+            } else {
+                ensure_period(&format!("System memory status: {single_line}"))
+            }
+        }
+        Some(SysAdminTool::ListProcesses { .. }) => {
+            ensure_period(&format!("Running process summary: {single_line}"))
+        }
+        Some(SysAdminTool::GetDiskUsage { .. }) => {
+            ensure_period(&format!("Filesystem storage usage: {single_line}"))
+        }
+        Some(SysAdminTool::ListNetInterfaces) => {
+            ensure_period(&format!("Network interfaces: {single_line}"))
+        }
+        Some(SysAdminTool::GetPsiPressure) => {
+            ensure_period(&format!("Kernel cgroup v2 pressure metrics: {single_line}"))
+        }
+        Some(SysAdminTool::ReadKernelLogs { .. }) => {
+            ensure_period(&format!("Kernel log check: {single_line}"))
+        }
+        Some(SysAdminTool::GetHardwareTelemetry) => {
+            ensure_period(&format!("Hardware telemetry: {single_line}"))
+        }
+        Some(SysAdminTool::SearchPackages { query }) => {
+            if single_line.eq_ignore_ascii_case("no matching packages")
+                || single_line.contains("(no packages)")
+            {
+                format!("No Alpine packages matched '{query}'.")
+            } else {
+                ensure_period(&format!(
+                    "Alpine package search results for '{query}': {single_line}"
+                ))
+            }
+        }
+        Some(SysAdminTool::ListInstalledPackages) => {
+            if single_line.eq_ignore_ascii_case("no matching packages")
+                || single_line.contains("(no packages)")
+            {
+                "No Alpine packages are currently installed on /data.".to_string()
+            } else {
+                ensure_period(&format!("Installed Alpine packages: {single_line}"))
+            }
+        }
+        Some(SysAdminTool::InstallPackage { name }) => {
+            ensure_period(&format!("Installed Alpine package '{name}': {single_line}"))
+        }
+        Some(SysAdminTool::RemovePackage { name }) => {
+            ensure_period(&format!("Removed Alpine package '{name}': {single_line}"))
+        }
+        Some(SysAdminTool::ListServices) => {
+            if single_line.contains("no supervised services") {
+                "There are currently no supervised background services registered.".to_string()
+            } else {
+                ensure_period(&format!("Supervised background services: {single_line}"))
+            }
+        }
+        Some(SysAdminTool::ReadServiceLogs { service, .. }) => {
+            ensure_period(&format!("Recent logs for service '{service}': {single_line}"))
+        }
+        Some(SysAdminTool::UpsertService { service, port, .. }) => match port {
+            Some(p) => ensure_period(&format!(
+                "Configured and started supervised service '{service}' on port {p}: {single_line}"
+            )),
+            None => ensure_period(&format!(
+                "Configured and started supervised service '{service}': {single_line}"
+            )),
+        },
+        Some(SysAdminTool::ControlService { service, action }) => ensure_period(&format!(
+            "Service '{service}' {:?} action completed: {single_line}",
+            action
+        )),
+        Some(SysAdminTool::RunPackageBinary { binary, .. }) => {
+            ensure_period(&format!("Executed '{binary}': {single_line}"))
+        }
+        Some(SysAdminTool::ReadConfigFile { file_path }) => {
+            ensure_period(&format!("Contents of {file_path}: {single_line}"))
+        }
+        Some(SysAdminTool::WriteManagedFile { file_path, .. }) => {
+            ensure_period(&format!("Wrote managed file {file_path}: {single_line}"))
+        }
+        Some(SysAdminTool::SetLinkState { iface, up, .. }) => ensure_period(&format!(
+            "Updated network interface '{iface}' link state to {}: {single_line}",
+            if *up { "UP" } else { "DOWN" }
+        )),
+        Some(SysAdminTool::SetCpuGovernor { governor }) => ensure_period(&format!(
+            "Set CPU scaling governor to '{}': {single_line}",
+            governor.as_sysfs_str()
+        )),
+        Some(SysAdminTool::WriteSysctl { key, value }) => ensure_period(&format!(
+            "Updated sysctl {key}={value}: {single_line}"
+        )),
+        Some(SysAdminTool::KillProcess { pid, signal }) => ensure_period(&format!(
+            "Sent {signal:?} to process PID {pid}: {single_line}"
+        )),
+        Some(SysAdminTool::SystemReboot { mode }) => {
+            ensure_period(&format!("Initiated system {mode:?}: {single_line}"))
+        }
+        None => {
+            if let Some(rest) = single_line.strip_prefix("RAM ") {
+                ensure_period(&format!("System memory has {rest}"))
+            } else {
+                ensure_period(&single_line)
+            }
+        }
+    }
+}
+
+fn describe_structured_tool_result(tool: Option<&SysAdminTool>, tr: &ToolResult) -> String {
+    if !tr.ok {
+        let human = tr.tool_name.replace('_', " ");
+        return ensure_period(&format!(
+            "The {human} operation failed: {}",
+            tr.error.as_deref().unwrap_or("unknown error")
+        ));
+    }
+    match &tr.output {
+        Some(ToolOutput::Memory(m)) => format!(
+            "System memory has {:.1} MiB available out of {:.1} MiB total ({:.1} MiB anonymous RSS, {:.1} MiB page cache).",
+            m.available_kib as f64 / 1024.0,
+            m.total_kib as f64 / 1024.0,
+            m.anon_pages_kib as f64 / 1024.0,
+            m.cached_kib as f64 / 1024.0,
+        ),
+        Some(ToolOutput::Processes(rows)) => {
+            if rows.is_empty() {
+                "No active processes were reported.".to_string()
+            } else {
+                let top: Vec<String> = rows
+                    .iter()
+                    .take(5)
+                    .map(|p| format!("{} (PID {}, {} KiB RSS)", p.name, p.pid, p.rss_kib))
+                    .collect();
+                format!(
+                    "Found {} running processes; top memory consumers: {}.",
+                    rows.len(),
+                    top.join(", ")
+                )
+            }
+        }
+        Some(ToolOutput::Disks(disks)) => {
+            let items: Vec<String> = disks
+                .iter()
+                .map(|d| {
+                    format!(
+                        "{} ({}, {}) has {} MiB free of {} MiB",
+                        d.mount_point,
+                        d.fs_type,
+                        if d.read_only { "read-only" } else { "read-write" },
+                        d.available_bytes / (1024 * 1024),
+                        d.total_bytes / (1024 * 1024)
+                    )
+                })
+                .collect();
+            format!("Disk usage: {}.", items.join("; "))
+        }
+        Some(ToolOutput::Network(links)) => {
+            let items: Vec<String> = links
+                .iter()
+                .map(|n| {
+                    let addrs = if n.ipv4_addrs.is_empty() {
+                        "no IPv4".to_string()
+                    } else {
+                        n.ipv4_addrs.join(", ")
+                    };
+                    format!(
+                        "{} is {} ({}, MTU {})",
+                        n.name,
+                        if n.is_up { "UP" } else { "DOWN" },
+                        addrs,
+                        n.mtu
+                    )
+                })
+                .collect();
+            format!("Network interfaces: {}.", items.join("; "))
+        }
+        _ => describe_tool_result_in_english(tool, &tr.concise_summary()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_gemma4_constrained_raw_suffix(
     base_model: &Gemma4Weights,
     system_kv_tokens: usize,
     tokenizer: &GemmaTokenizer,
     masker: &mut SysAdminToolMasker,
-    dynamic_user_turn: &str,
+    suffix_text: &str,
     max_gen_tokens: usize,
 ) -> Result<(String, usize), String> {
     let mut session = base_model.clone();
-    let suffix_text = tokenizer.format_user_suffix(dynamic_user_turn);
-    let suffix_tokens = tokenizer.encode(&suffix_text, false);
+    let suffix_tokens = tokenizer.encode(suffix_text, false);
     if suffix_tokens.is_empty() {
         return Err("encoded user turn suffix is empty".to_string());
     }
@@ -447,6 +1462,57 @@ fn generate_gemma4_constrained(
     }
 
     Ok((tokenizer.decode(&generated, true), generated.len()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_gemma4_unconstrained_raw_suffix<F>(
+    base_model: &Gemma4Weights,
+    system_kv_tokens: usize,
+    tokenizer: &GemmaTokenizer,
+    suffix_text: &str,
+    max_gen_tokens: usize,
+    allowed_mask: &[bool],
+    stop_ids: &[u32],
+    mut on_token_id: F,
+) -> Result<(), String>
+where
+    F: FnMut(u32),
+{
+    let mut session = base_model.clone();
+    let suffix_tokens = tokenizer.encode(suffix_text, false);
+    if suffix_tokens.is_empty() {
+        return Err("encoded reply suffix is empty".to_string());
+    }
+
+    let suffix_tensor = Tensor::new(suffix_tokens.as_slice(), &Device::Cpu)
+        .and_then(|t| t.unsqueeze(0))
+        .map_err(|e| format!("gemma4 reply suffix tensor error: {e}"))?;
+    let mut logits = session
+        .forward(&suffix_tensor, system_kv_tokens)
+        .and_then(|t| t.squeeze(0)?.to_dtype(DType::F32)?.to_vec1::<f32>())
+        .map_err(|e| format!("gemma4 reply prefill failed: {e}"))?;
+    let mut pos = system_kv_tokens + suffix_tokens.len();
+
+    for _step in 0..max_gen_tokens {
+        let Some(next_tok_u32) = select_masked_argmax(&logits, allowed_mask) else {
+            break;
+        };
+        if stop_ids.contains(&next_tok_u32) {
+            break;
+        }
+        on_token_id(next_tok_u32);
+
+        let input = Tensor::new(&[next_tok_u32], &Device::Cpu)
+            .and_then(|t| t.unsqueeze(0))
+            .map_err(|e| format!("gemma4 reply token tensor error: {e}"))?;
+        logits = session
+            .forward(&input, pos)
+            .and_then(|t| t.squeeze(0)?.to_dtype(DType::F32)?.to_vec1::<f32>())
+            .map_err(|e| format!("gemma4 reply decode step failed: {e}"))?;
+        pos += 1;
+    }
+
+    Ok(())
 }
 
 fn detect_quant_format(ct: &gguf_file::Content) -> String {
@@ -646,7 +1712,8 @@ mod tests {
         let rss_anon_kib = parse_status_kib("RssAnon:");
         let rss_file_kib = parse_status_kib("RssFile:");
         eprintln!(
-            "FunctionGemma-270M outcome: json={} tool={:?} tokens={} elapsed={}ms tok/s={:.2} cpus={:?} VmRSS={}MiB RssAnon={}MiB RssFile={}MiB",
+            "FunctionGemma-270M outcome: sys_kv={} json={} tool={:?} tokens={} elapsed={}ms tok/s={:.2} cpus={:?} VmRSS={}MiB RssAnon={}MiB RssFile={}MiB",
+            info.system_kv_tokens,
             outcome.raw_json,
             outcome.tool,
             outcome.generated_tokens,
@@ -702,6 +1769,90 @@ mod tests {
         assert_eq!(reparsed, outcome.tool);
         assert!(outcome.tool.validate().is_ok());
 
+        // Verify v0.2.0 package, service, and managed-file routing on real FunctionGemma-270M.
+        let v020_cases: [(&str, fn(&SysAdminTool) -> bool); 7] = [
+            ("search Alpine packages for nginx", |t| {
+                matches!(t, SysAdminTool::SearchPackages { .. })
+            }),
+            ("install Alpine package caddy", |t| {
+                matches!(t, SysAdminTool::InstallPackage { .. })
+            }),
+            ("list supervised services", |t| {
+                matches!(t, SysAdminTool::ListServices)
+            }),
+            (
+                "create and start supervised service web with binary darkhttpd on port 8080",
+                |t| matches!(t, SysAdminTool::UpsertService { .. }),
+            ),
+            ("read logs for service web", |t| {
+                matches!(t, SysAdminTool::ReadServiceLogs { .. })
+            }),
+            ("read config file /etc/resolv.conf", |t| {
+                matches!(t, SysAdminTool::ReadConfigFile { .. })
+            }),
+            ("write hello to managed file /var/www/index.html", |t| {
+                matches!(t, SysAdminTool::WriteManagedFile { .. })
+            }),
+        ];
+        let mut v020_matched = 0usize;
+        for (prompt, pred) in v020_cases {
+            let res = harness.infer_tool(prompt, &[]).expect("v0.2.0 infer_tool");
+            assert!(res.tool.validate().is_ok());
+            let ok = pred(&res.tool);
+            if ok {
+                v020_matched += 1;
+            }
+            eprintln!(
+                "  V020 `{prompt}` -> {:?} (match={ok}, {}ms, {:.1} tok/s)",
+                res.tool, res.elapsed_ms, res.tokens_per_sec
+            );
+        }
+        assert!(
+            v020_matched >= 5,
+            "expected FunctionGemma-270M to route >= 5/7 v0.2.0 package/service/file prompts accurately, got {v020_matched}/7"
+        );
+
+        // Verify Case A `infer_agent_step` (step 0 -> Tool, step 1 -> Reply) and `stream_english_reply`.
+        let mut history = vec![ConversationTurn {
+            role: TurnRole::User,
+            content: "how much memory is free?".into(),
+        }];
+        let step0 = harness
+            .infer_agent_step(&history, &[], 0)
+            .expect("router step 0");
+        assert_eq!(
+            step0.decision,
+            AgentDecision::Tool {
+                tool: SysAdminTool::GetMemoryStats
+            }
+        );
+        let parsed_dec: AgentDecision = serde_json::from_str(&step0.raw_json).unwrap();
+        assert_eq!(parsed_dec, step0.decision);
+
+        history.push(ConversationTurn {
+            role: TurnRole::ToolCall,
+            content: r#"{"tool":"get_memory_stats"}"#.into(),
+        });
+        history.push(ConversationTurn {
+            role: TurnRole::ToolResult,
+            content: "RAM 390.6 MiB available of 512.0 MiB total (anon 23.4 MiB, cached 87.9 MiB)"
+                .into(),
+        });
+        let step1 = harness
+            .infer_agent_step(&history, &[], 1)
+            .expect("router step 1");
+        assert_eq!(step1.decision, AgentDecision::Reply);
+
+        let mut streamed_chunks = Vec::new();
+        let reply_text = harness
+            .stream_english_reply(&history, &[], &mut |chunk| {
+                streamed_chunks.push(chunk.to_string());
+            })
+            .expect("router stream_english_reply");
+        assert!(streamed_chunks.len() >= 2);
+        assert_eq!(streamed_chunks.concat(), reply_text);
+        assert!(reply_text.contains("390.6 MiB"));
+
         // Verify `gemma-infer` and any `candle-bp-*` threads are pinned to <=2 CPUs and SCHED_IDLE.
         for entry in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
             let tid: libc::pid_t = entry.file_name().to_str().unwrap().parse().unwrap();
@@ -732,5 +1883,474 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn duplicate_tool_loop_guard_stops_repeated_tool_on_step_ge_1() {
+        let mem_outcome = AgentStepOutcome {
+            raw_json: r#"{"action":"tool","tool":{"tool":"get_memory_stats"}}"#.into(),
+            decision: AgentDecision::Tool {
+                tool: SysAdminTool::GetMemoryStats,
+            },
+            generated_tokens: 12,
+            elapsed_ms: 25,
+            tokens_per_sec: 480.0,
+        };
+
+        // 1. Prior turn BEFORE latest User turn used `get_memory_stats`: step 0 and step 1 (if not yet called in current turn) must NOT suppress!
+        let history_prev_turn = vec![
+            ConversationTurn {
+                role: TurnRole::User,
+                content: "check ram".into(),
+            },
+            ConversationTurn {
+                role: TurnRole::ToolCall,
+                content: r#"{"tool":"get_memory_stats"}"#.into(),
+            },
+            ConversationTurn {
+                role: TurnRole::ToolResult,
+                content: "RAM 400 MiB available".into(),
+            },
+            ConversationTurn {
+                role: TurnRole::Assistant,
+                content: "400 MiB is free.".into(),
+            },
+            ConversationTurn {
+                role: TurnRole::User,
+                content: "check ram again".into(),
+            },
+        ];
+        let s0 = apply_duplicate_tool_guard(0, &history_prev_turn, mem_outcome.clone());
+        assert_eq!(
+            s0.decision,
+            AgentDecision::Tool {
+                tool: SysAdminTool::GetMemoryStats
+            }
+        );
+
+        // 2. Current turn ALREADY executed `get_memory_stats` (both raw SysAdminTool JSON and AgentDecision JSON forms):
+        let mut history_dup = history_prev_turn;
+        history_dup.push(ConversationTurn {
+            role: TurnRole::ToolCall,
+            content: r#"{"action":"tool","tool":{"tool":"get_memory_stats"}}"#.into(),
+        });
+        history_dup.push(ConversationTurn {
+            role: TurnRole::ToolResult,
+            content: "RAM 399 MiB available".into(),
+        });
+
+        let guarded = apply_duplicate_tool_guard(1, &history_dup, mem_outcome);
+        assert_eq!(guarded.decision, AgentDecision::Reply);
+        assert_eq!(guarded.raw_json, r#"{"action":"reply"}"#);
+
+        // 3. A DIFFERENT tool on step 1 (e.g. `list_processes` after `get_memory_stats`) is allowed!
+        let proc_outcome = AgentStepOutcome {
+            raw_json: r#"{"action":"tool","tool":{"tool":"list_processes","limit":5}}"#.into(),
+            decision: AgentDecision::Tool {
+                tool: SysAdminTool::ListProcesses { limit: Some(5) },
+            },
+            generated_tokens: 15,
+            elapsed_ms: 30,
+            tokens_per_sec: 500.0,
+        };
+        let allowed = apply_duplicate_tool_guard(1, &history_dup, proc_outcome.clone());
+        assert_eq!(allowed.decision, proc_outcome.decision);
+    }
+
+    #[test]
+    fn natural_english_synthesis_and_stream_trimmer_preserve_exact_text() {
+        // Test StreamTrimmer live chunking & leading/trailing whitespace removal
+        let mut trimmer = StreamTrimmer::default();
+        let mut chunks = Vec::new();
+        for piece in ["\n  ", "System ", "memory ", "is ", "healthy.\n", "  \n"] {
+            if let Some(c) = trimmer.push_piece(piece) {
+                chunks.push(c);
+            }
+        }
+        let finished = trimmer.finish();
+        assert_eq!(finished, "System memory is healthy.");
+        assert_eq!(chunks.concat(), finished);
+        assert!(chunks.len() >= 3);
+
+        // Test natural-English reply synthesis across telemetry, package, service, and error turns
+        let history = vec![
+            ConversationTurn {
+                role: TurnRole::User,
+                content: "install caddy and start web service".into(),
+            },
+            ConversationTurn {
+                role: TurnRole::ToolCall,
+                content: r#"{"tool":"install_package","name":"caddy"}"#.into(),
+            },
+            ConversationTurn {
+                role: TurnRole::ToolResult,
+                content: "installed caddy-2.8.4 (12400 KiB)".into(),
+            },
+            ConversationTurn {
+                role: TurnRole::ToolCall,
+                content: r#"{"tool":"upsert_service","service":"web","binary":"caddy","args":[],"port":8080}"#.into(),
+            },
+            ConversationTurn {
+                role: TurnRole::ToolResult,
+                content: "service web running (pid=54)".into(),
+            },
+        ];
+        let summary = synthesize_natural_english_reply(&history, &[]);
+        assert!(summary.contains("caddy"));
+        assert!(summary.contains("web"));
+        assert!(summary.contains("8080"));
+        assert!(!summary.contains(r#"{"tool""#));
+
+        // Error case
+        let err_history = vec![
+            ConversationTurn {
+                role: TurnRole::User,
+                content: "install nonexistent".into(),
+            },
+            ConversationTurn {
+                role: TurnRole::ToolCall,
+                content: r#"{"tool":"install_package","name":"nonexistent"}"#.into(),
+            },
+            ConversationTurn {
+                role: TurnRole::ToolResult,
+                content: "install_package failed: package not found in APKINDEX".into(),
+            },
+        ];
+        let err_summary = synthesize_natural_english_reply(&err_history, &[]);
+        assert!(err_summary.contains("install package operation failed"));
+        assert!(err_summary.contains("package not found in APKINDEX"));
+
+        // Follow-up router query builder
+        let followup_hist = vec![
+            ConversationTurn {
+                role: TurnRole::User,
+                content: "install darkhttpd".into(),
+            },
+            ConversationTurn {
+                role: TurnRole::ToolCall,
+                content: r#"{"tool":"install_package","name":"darkhttpd"}"#.into(),
+            },
+            ConversationTurn {
+                role: TurnRole::User,
+                content: "now start it on port 8080".into(),
+            },
+        ];
+        let rq = build_router_query_from_history(&followup_hist);
+        assert!(rq.contains("darkhttpd"));
+        assert!(rq.contains("now start it on port 8080"));
+    }
+
+    #[test]
+    fn synthetic_conversational_gemma4_end_to_end_agent_step_and_live_streaming() {
+        use candle_core::quantized::{GgmlDType, QTensor};
+        use std::fs::OpenOptions;
+        use std::io::Write;
+        use tokenizer::{TOKEN_TYPE_BYTE, TOKEN_TYPE_CONTROL, TOKEN_TYPE_NORMAL};
+
+        // Build a compact vocabulary with Gemma 4 `<|turn>`/`<turn|>` special tokens,
+        // JSON tokens (`{"action":"reply"}`), and English words so a synthetic 2-layer
+        // conversational Gemma 4 GGUF (`is_function_router == false`) runs `infer_agent_step`
+        // AND `stream_english_reply` end-to-end over `mpsc::channel<StreamEvent>`!
+        let mut tokens = vec![
+            "<pad>".to_string(),   // 0
+            "<eos>".to_string(),   // 1
+            "<bos>".to_string(),   // 2
+            "<unk>".to_string(),   // 3
+            "<|turn>".to_string(), // 4
+            "<turn|>".to_string(), // 5
+            "{\"action\":\"reply\"}".to_string(), // 6
+            "▁Memory".to_string(), // 7
+            "▁is".to_string(),     // 8
+            "▁ok.".to_string(),    // 9
+        ];
+        let mut types = vec![
+            TOKEN_TYPE_CONTROL,
+            TOKEN_TYPE_CONTROL,
+            TOKEN_TYPE_CONTROL,
+            TOKEN_TYPE_CONTROL,
+            TOKEN_TYPE_CONTROL,
+            TOKEN_TYPE_CONTROL,
+            TOKEN_TYPE_NORMAL,
+            TOKEN_TYPE_NORMAL,
+            TOKEN_TYPE_NORMAL,
+            TOKEN_TYPE_NORMAL,
+        ];
+        let mut scores = vec![-100.0f32; tokens.len()];
+        scores[6] = -1.0;
+        scores[7] = -2.0;
+        scores[8] = -2.0;
+        scores[9] = -2.0;
+
+        for b in 0x0Au8..=0x7Eu8 {
+            tokens.push(format!("<0x{b:02X}>"));
+            types.push(TOKEN_TYPE_BYTE);
+            scores.push(-50.0);
+        }
+        while !tokens.len().is_multiple_of(8) {
+            tokens.push(format!("<unused{}>", tokens.len()));
+            types.push(tokenizer::TOKEN_TYPE_UNUSED);
+            scores.push(-1000.0);
+        }
+
+        let vocab = tokens.len();
+        let tok_check = GemmaTokenizer::from_parts(
+            tokens.clone(),
+            scores.clone(),
+            types.clone(),
+            2,
+            1,
+            3,
+            true,
+            false,
+        )
+        .unwrap();
+        let mask_check = build_english_allowed_mask(&tok_check);
+        assert!(!mask_check[0]); // <pad> masked
+        assert!(mask_check[1]);  // <eos> allowed as stop
+        assert!(!mask_check[2]); // <bos> masked
+        assert!(!mask_check[3]); // <unk> masked
+        assert!(!mask_check[4]); // <|turn> masked
+        assert!(mask_check[5]);  // <turn|> allowed as stop
+        assert!(mask_check[7]);  // normal text allowed
+
+        let n_embd = 32usize;
+        let n_ff = 64usize;
+        let n_ple = 32usize;
+        let n_layers = 2usize;
+        let n_head = 2usize;
+        let n_head_kv = 1usize;
+        let key_swa = 32usize;
+        let key_full = 32usize;
+
+        let q_f32 = |data: Vec<f32>, dims: &[usize]| {
+            QTensor::quantize(&Tensor::from_vec(data, dims, &Device::Cpu).unwrap(), GgmlDType::F32)
+                .unwrap()
+        };
+        let q_q8 = |data: Vec<f32>, dims: &[usize]| {
+            QTensor::quantize(&Tensor::from_vec(data, dims, &Device::Cpu).unwrap(), GgmlDType::Q8_0)
+                .unwrap()
+        };
+
+        // Bias row 7 (" Memory") slightly positive and row 5 ("<turn|>") slightly lower so
+        // unconstrained decode emits at least one real token before stopping or reaching max,
+        // while `{"action":"reply"}` (token 6) has highest logit among grammar-allowed tokens!
+        let mut emb_data = vec![0.01f32; vocab * n_embd];
+        for d in 0..n_embd {
+            emb_data[6 * n_embd + d] = 0.5; // `{"action":"reply"}`
+            emb_data[7 * n_embd + d] = 0.8; // ` Memory`
+        }
+
+        let mut owned: Vec<(String, QTensor)> = vec![
+            ("token_embd.weight".into(), q_q8(emb_data, &[vocab, n_embd])),
+            (
+                "per_layer_token_embd.weight".into(),
+                q_q8(vec![0.01; vocab * n_layers * n_ple], &[vocab, n_layers * n_ple]),
+            ),
+            (
+                "per_layer_model_proj.weight".into(),
+                q_f32(vec![0.01; n_layers * n_ple * n_embd], &[n_layers * n_ple, n_embd]),
+            ),
+            ("per_layer_proj_norm.weight".into(), q_f32(vec![1.0; n_ple], &[n_ple])),
+            ("output_norm.weight".into(), q_f32(vec![1.0; n_embd], &[n_embd])),
+            ("rope_freqs.weight".into(), q_f32(vec![1.0; key_full / 2], &[key_full / 2])),
+        ];
+
+        for il in 0..n_layers {
+            let p = format!("blk.{il}");
+            let hd = if il == 0 { key_swa } else { key_full };
+            owned.push((format!("{p}.attn_norm.weight"), q_f32(vec![1.0; n_embd], &[n_embd])));
+            owned.push((format!("{p}.attn_q.weight"), q_q8(vec![0.01; n_head * hd * n_embd], &[n_head * hd, n_embd])));
+            owned.push((format!("{p}.attn_q_norm.weight"), q_f32(vec![1.0; hd], &[hd])));
+            owned.push((format!("{p}.attn_k.weight"), q_q8(vec![0.01; n_head_kv * hd * n_embd], &[n_head_kv * hd, n_embd])));
+            owned.push((format!("{p}.attn_k_norm.weight"), q_f32(vec![1.0; hd], &[hd])));
+            owned.push((format!("{p}.attn_v.weight"), q_q8(vec![0.01; n_head_kv * hd * n_embd], &[n_head_kv * hd, n_embd])));
+            owned.push((format!("{p}.attn_output.weight"), q_q8(vec![0.01; n_embd * n_head * hd], &[n_embd, n_head * hd])));
+            owned.push((format!("{p}.post_attention_norm.weight"), q_f32(vec![1.0; n_embd], &[n_embd])));
+            owned.push((format!("{p}.ffn_norm.weight"), q_f32(vec![1.0; n_embd], &[n_embd])));
+            owned.push((format!("{p}.ffn_gate.weight"), q_q8(vec![0.01; n_ff * n_embd], &[n_ff, n_embd])));
+            owned.push((format!("{p}.ffn_up.weight"), q_q8(vec![0.01; n_ff * n_embd], &[n_ff, n_embd])));
+            owned.push((format!("{p}.ffn_down.weight"), q_q8(vec![0.01; n_embd * n_ff], &[n_embd, n_ff])));
+            owned.push((format!("{p}.post_ffw_norm.weight"), q_f32(vec![1.0; n_embd], &[n_embd])));
+            owned.push((format!("{p}.inp_gate.weight"), q_q8(vec![0.01; n_ple * n_embd], &[n_ple, n_embd])));
+            owned.push((format!("{p}.proj.weight"), q_q8(vec![0.01; n_embd * n_ple], &[n_embd, n_ple])));
+            owned.push((format!("{p}.post_norm.weight"), q_f32(vec![1.0; n_embd], &[n_embd])));
+            owned.push((format!("{p}.layer_output_scale.weight"), q_f32(vec![1.0], &[1])));
+        }
+
+        let v_arch = gguf_file::Value::String("gemma4".into());
+        let v_name = gguf_file::Value::String("gemma-4-E2B-synth".into());
+        let v_bc = gguf_file::Value::U32(n_layers as u32);
+        let v_el = gguf_file::Value::U32(n_embd as u32);
+        let v_ple = gguf_file::Value::U32(n_ple as u32);
+        let v_hc = gguf_file::Value::U32(n_head as u32);
+        let v_hck = gguf_file::Value::U32(n_head_kv as u32);
+        let v_kl = gguf_file::Value::U32(key_full as u32);
+        let v_kls = gguf_file::Value::U32(key_swa as u32);
+        let v_sw = gguf_file::Value::U32(512);
+        let v_skv = gguf_file::Value::U32(0);
+        let v_eps = gguf_file::Value::F32(1e-6);
+        let v_sc = gguf_file::Value::F32(30.0);
+        let v_pat = gguf_file::Value::Array(vec![
+            gguf_file::Value::Bool(true),
+            gguf_file::Value::Bool(false),
+        ]);
+        let v_toks = gguf_file::Value::Array(
+            tokens.into_iter().map(gguf_file::Value::String).collect(),
+        );
+        let v_scores = gguf_file::Value::Array(
+            scores.into_iter().map(gguf_file::Value::F32).collect(),
+        );
+        let v_types = gguf_file::Value::Array(
+            types.into_iter().map(gguf_file::Value::U32).collect(),
+        );
+        let v_bos = gguf_file::Value::U32(2);
+        let v_eos = gguf_file::Value::U32(1);
+        let v_unk = gguf_file::Value::U32(3);
+        let v_add_bos = gguf_file::Value::Bool(true);
+
+        let metadata = [
+            ("general.architecture", &v_arch),
+            ("general.name", &v_name),
+            ("gemma4.block_count", &v_bc),
+            ("gemma4.embedding_length", &v_el),
+            ("gemma4.embedding_length_per_layer_input", &v_ple),
+            ("gemma4.attention.head_count", &v_hc),
+            ("gemma4.attention.head_count_kv", &v_hck),
+            ("gemma4.attention.key_length", &v_kl),
+            ("gemma4.attention.key_length_swa", &v_kls),
+            ("gemma4.attention.sliding_window", &v_sw),
+            ("gemma4.attention.shared_kv_layers", &v_skv),
+            ("gemma4.attention.layer_norm_rms_epsilon", &v_eps),
+            ("gemma4.final_logit_softcapping", &v_sc),
+            ("gemma4.attention.sliding_window_pattern", &v_pat),
+            ("tokenizer.ggml.tokens", &v_toks),
+            ("tokenizer.ggml.scores", &v_scores),
+            ("tokenizer.ggml.token_type", &v_types),
+            ("tokenizer.ggml.bos_token_id", &v_bos),
+            ("tokenizer.ggml.eos_token_id", &v_eos),
+            ("tokenizer.ggml.unknown_token_id", &v_unk),
+            ("tokenizer.ggml.add_bos_token", &v_add_bos),
+        ];
+        let tensor_refs: Vec<(&str, &QTensor)> =
+            owned.iter().map(|(n, t)| (n.as_str(), t)).collect();
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "svc0_conv_gemma4_e2e_{}.gguf",
+            std::process::id()
+        ));
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&tmp_path)
+                .unwrap();
+            gguf_file::write(&mut f, &metadata, &tensor_refs).unwrap();
+            f.flush().unwrap();
+        }
+
+        let harness = GemmaLlmHarness::load_from_path(&tmp_path).expect("load synth conversational gemma4");
+        let _ = std::fs::remove_file(&tmp_path);
+
+        let info = harness.model_info();
+        assert!(info.loaded);
+        assert_eq!(info.arch, "gemma4");
+        assert!(info.system_kv_tokens > 50);
+
+        let history = vec![
+            ConversationTurn {
+                role: TurnRole::User,
+                content: "how much memory is free?".into(),
+            },
+            ConversationTurn {
+                role: TurnRole::ToolCall,
+                content: r#"{"tool":"get_memory_stats"}"#.into(),
+            },
+            ConversationTurn {
+                role: TurnRole::ToolResult,
+                content: "RAM 412.0 MiB available of 512.0 MiB total".into(),
+            },
+        ];
+
+        let step = harness
+            .infer_agent_step(&history, &[], 1)
+            .expect("synth conversational infer_agent_step");
+        assert_eq!(step.decision, AgentDecision::Reply);
+        assert_eq!(step.raw_json.trim(), r#"{"action":"reply"}"#);
+
+        let mut streamed_pieces = Vec::new();
+        let full = harness
+            .stream_english_reply(&history, &[], &mut |piece| {
+                streamed_pieces.push(piece.to_string());
+            })
+            .expect("synth conversational stream_english_reply");
+        assert!(!full.is_empty());
+        assert!(!streamed_pieces.is_empty());
+        assert_eq!(streamed_pieces.concat(), full);
+    }
+
+    #[test]
+    fn real_gemma4_e2b_conversational_agent_step_and_streaming_if_enabled() {
+        if std::env::var("SVC0_RUN_GEMMA4_TEST").as_deref() != Ok("1") {
+            return;
+        }
+        let path = PathBuf::from("/home/srgtuszy/projects/svc0-os/artifacts/models/gemma4/model.gguf");
+        if !path.exists() {
+            return;
+        }
+
+        let harness = GemmaLlmHarness::load_from_path(&path).expect("load Gemma 4 E2B");
+        let mut history = vec![ConversationTurn {
+            role: TurnRole::User,
+            content: "how much memory is free?".into(),
+        }];
+
+        let step0 = harness
+            .infer_agent_step(&history, &[], 0)
+            .expect("gemma4 agent step 0");
+        eprintln!(
+            "Gemma 4 E2B step0: {} ({} tok, {}ms, {:.2} tok/s)",
+            step0.raw_json, step0.generated_tokens, step0.elapsed_ms, step0.tokens_per_sec
+        );
+        assert_eq!(
+            step0.decision,
+            AgentDecision::Tool {
+                tool: SysAdminTool::GetMemoryStats
+            }
+        );
+
+        history.push(ConversationTurn {
+            role: TurnRole::ToolCall,
+            content: step0.raw_json.clone(),
+        });
+        history.push(ConversationTurn {
+            role: TurnRole::ToolResult,
+            content: "RAM 390.6 MiB available of 512.0 MiB total (anon 23.4 MiB, cached 87.9 MiB)"
+                .into(),
+        });
+
+        let step1 = harness
+            .infer_agent_step(&history, &[], 1)
+            .expect("gemma4 agent step 1");
+        eprintln!(
+            "Gemma 4 E2B step1: {} ({} tok, {}ms, {:.2} tok/s)",
+            step1.raw_json, step1.generated_tokens, step1.elapsed_ms, step1.tokens_per_sec
+        );
+        assert_eq!(step1.decision, AgentDecision::Reply);
+
+        let mut chunks = Vec::new();
+        let reply = harness
+            .stream_english_reply(&history, &[], &mut |tok| {
+                chunks.push(tok.to_string());
+            })
+            .expect("gemma4 stream_english_reply");
+        eprintln!(
+            "Gemma 4 E2B streamed ({} chunks): {reply}",
+            chunks.len()
+        );
+        assert!(!reply.is_empty());
+        assert!(chunks.len() >= 2);
+        assert_eq!(chunks.concat(), reply);
     }
 }

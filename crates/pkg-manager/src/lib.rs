@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 
 pub mod crypto;
+pub mod index;
+pub mod repo_builder;
 pub mod transport;
 
 use abi_contract::PackageSummary;

@@ -484,6 +484,9 @@ fn is_valid_managed_file_path(p: &str) -> bool {
     if p.is_empty()
         || p.len() > 512
         || p.contains("..")
+        || p.contains("//")
+        || p.contains("/./")
+        || p.ends_with("/.")
         || p.contains('\0')
         || p.ends_with('/')
         || !ALLOWED_MANAGED_FILE_PREFIXES
@@ -1227,6 +1230,13 @@ pub fn is_valid_ble_uuid(s: &str) -> bool {
     true
 }
 
+/// Strip all Unicode/ASCII control characters (`0x00..=0x1F`, `0x7F`, C1 `0x80..=0x9F`) from
+/// untrusted RF / peripheral text so advertisements or GATT values cannot inject terminal
+/// escape sequences (`ESC`, `BEL`, `CR`/`LF`) or forge console log lines.
+pub fn sanitize_untrusted_text(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
 /// Validate BLE GATT target selector (UUID, `handle:0x0012` / `0x0012`, or standard IoT alias).
 pub fn is_valid_ble_gatt_target(s: &str) -> bool {
     if is_valid_ble_uuid(s) {
@@ -1237,8 +1247,13 @@ pub fn is_valid_ble_gatt_target(s: &str) -> bool {
             .strip_prefix("0x")
             .or_else(|| h_raw.strip_prefix("0X"));
         let parsed = match hex {
-            Some(hx) => u16::from_str_radix(hx, 16).ok(),
-            None => h_raw.parse::<u16>().ok(),
+            Some(hx) if !hx.is_empty() && hx.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                u16::from_str_radix(hx, 16).ok()
+            }
+            None if !h_raw.is_empty() && h_raw.bytes().all(|b| b.is_ascii_digit()) => {
+                h_raw.parse::<u16>().ok()
+            }
+            _ => None,
         };
         return parsed.is_some_and(|v| v >= 1);
     }
@@ -1262,6 +1277,9 @@ pub fn decode_valid_hex(s: &str, max_hex_chars: usize) -> Result<Vec<u8>, String
     }
     if clean.len() % 2 != 0 {
         return Err("hex string must have an even number of nibbles".to_string());
+    }
+    if !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("hex string contains non-hexadecimal character".to_string());
     }
     let mut out = Vec::with_capacity(clean.len() / 2);
     let bytes = clean.as_bytes();
@@ -1907,13 +1925,19 @@ impl ToolResult {
                         .iter()
                         .take(5)
                         .map(|d| {
-                            let label = d.name.as_deref().unwrap_or("unnamed");
+                            let label = d
+                                .name
+                                .as_deref()
+                                .map(sanitize_untrusted_text)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "unnamed".to_string());
                             if let Some(s) = &d.sensor {
+                                let fmt = sanitize_untrusted_text(&s.format);
                                 let t = s
                                     .temperature_c
                                     .map(|v| format!(",{v:.1}C"))
                                     .unwrap_or_default();
-                                format!("{}({},{}dBm,{}{})", d.bdaddr, label, d.rssi_dbm, s.format, t)
+                                format!("{}({},{}dBm,{}{})", d.bdaddr, label, d.rssi_dbm, fmt, t)
                             } else {
                                 format!("{}({},{}dBm)", d.bdaddr, label, d.rssi_dbm)
                             }
@@ -1934,7 +1958,7 @@ impl ToolResult {
                     .decoded_summary
                     .as_deref()
                     .or(val.utf8_lossy.as_deref())
-                    .map(|s| format!(" ({s})"))
+                    .map(|s| format!(" ({})", sanitize_untrusted_text(s)))
                     .unwrap_or_default();
                 format!(
                     "BLE {} {} (0x{:04x}) = 0x{}{}",
@@ -2317,9 +2341,14 @@ impl fmt::Display for ToolResult {
                         "BDADDR", "TYPE", "RSSI", "NAME"
                     )?;
                     for d in devs {
-                        let name = d.name.as_deref().unwrap_or("-");
+                        let name = d
+                            .name
+                            .as_deref()
+                            .map(sanitize_untrusted_text)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "-".to_string());
                         let iot_str = if let Some(s) = &d.sensor {
-                            let mut fields = vec![s.format.clone()];
+                            let mut fields = vec![sanitize_untrusted_text(&s.format)];
                             if let Some(t) = s.temperature_c {
                                 fields.push(format!("temp={t:.2}C"));
                             }
@@ -2342,7 +2371,7 @@ impl fmt::Display for ToolResult {
                                 fields.push(format!("open={c}"));
                             }
                             if let Some(ex) = &s.extra {
-                                fields.push(ex.clone());
+                                fields.push(sanitize_untrusted_text(ex));
                             }
                             fields.join(" ")
                         } else {
@@ -2517,10 +2546,14 @@ impl fmt::Display for KernelEvent {
                 sensor,
                 ..
             } => {
-                let lbl = name.as_deref().unwrap_or("-");
+                let lbl = name
+                    .as_deref()
+                    .map(sanitize_untrusted_text)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "-".to_string());
                 let iot = sensor
                     .as_ref()
-                    .map(|s| format!(" [{}]", s.format))
+                    .map(|s| format!(" [{}]", sanitize_untrusted_text(&s.format)))
                     .unwrap_or_default();
                 write!(f, "[reflex] ble-adv {bdaddr} ({lbl}, {rssi_dbm} dBm){iot}")
             }
@@ -2547,7 +2580,8 @@ impl fmt::Display for KernelEvent {
                 status,
             } => write!(
                 f,
-                "[reflex] ble-auth {bdaddr} (auth={authenticated}): {status}"
+                "[reflex] ble-auth {bdaddr} (auth={authenticated}): {}",
+                sanitize_untrusted_text(status)
             ),
         }
     }
@@ -3403,5 +3437,32 @@ mod tests {
         };
         assert_eq!(unpair.safety_class(), ToolSafetyClass::Destructive);
         assert!(unpair.validate().is_ok());
+
+        // Reject `+` prefix accepted by `from_str_radix` and non-canonical `//` / `/./` paths
+        assert!(decode_valid_hex("+f+f", 16).is_err());
+        assert!(!is_valid_ble_gatt_target("handle:+1"));
+        for alias in [
+            "/data/var/lib/svc0//ble/bonds.json",
+            "/data/var/lib/svc0/ble/./bonds.json",
+        ] {
+            assert!(
+                SysAdminTool::ReadConfigFile {
+                    file_path: alias.into()
+                }
+                .validate()
+                .is_err(),
+                "expected {alias} to be rejected"
+            );
+        }
+
+        // Terminal control sequences stripped from BleAdvertisement Display
+        let ev = KernelEvent::BleAdvertisement {
+            bdaddr: "C0:FF:EE:77:88:99".into(),
+            rssi_dbm: -45,
+            name: Some("\x1b[2J\x1b]0;pwn\x07sensor\r\nfake".into()),
+            adv_hex: "020106".into(),
+            sensor: None,
+        };
+        assert!(!ev.to_string().chars().any(|c| c.is_control()));
     }
 }

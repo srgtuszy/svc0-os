@@ -52,6 +52,9 @@ pub(crate) fn parse_status_vm_rss_kib(content: &str) -> Option<u64> {
     None
 }
 
+const PLUGIN_MEMORY_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const PLUGIN_PIDS_MAX: u32 = 16;
+
 /// Best-effort `cgroup v2` slice initialization and process enrollment.
 ///
 /// Gracefully ignores `EACCES`/`EPERM`/`ENOENT` when running unprivileged in host unit tests.
@@ -73,16 +76,16 @@ pub(crate) fn setup_service_cgroup(config: &SupervisorConfig, slice_name: &str, 
         let _ = fs::write(&root_ctl, "+pids");
     }
 
+    let (memory_max, pids_max) = if slice_name.starts_with("_plugin_") {
+        (PLUGIN_MEMORY_MAX_BYTES, PLUGIN_PIDS_MAX)
+    } else {
+        (config.default_memory_max_bytes, config.default_pids_max)
+    };
+
     let slice_dir = config.cgroup_root.join(slice_name);
     if fs::create_dir_all(&slice_dir).is_ok() {
-        let _ = fs::write(
-            slice_dir.join("memory.max"),
-            config.default_memory_max_bytes.to_string(),
-        );
-        let _ = fs::write(
-            slice_dir.join("pids.max"),
-            config.default_pids_max.to_string(),
-        );
+        let _ = fs::write(slice_dir.join("memory.max"), memory_max.to_string());
+        let _ = fs::write(slice_dir.join("pids.max"), pids_max.to_string());
         let _ = fs::write(slice_dir.join("cgroup.procs"), pid.to_string());
     }
 }

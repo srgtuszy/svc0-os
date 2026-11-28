@@ -23,7 +23,8 @@ use cgroup::{
 };
 use config::{validate_binary_and_args, validate_service_name};
 use exec::{
-    execve_verified, resolve_verified_binary, run_oneshot_binary, spawn_ring_log_reader,
+    execve_verified, resolve_verified_binary, run_oneshot_binary, run_plugin_oneshot,
+    spawn_ring_log_reader,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
@@ -607,6 +608,27 @@ impl ServiceSupervisor {
     /// Run a one-shot verified ELF binary directly via `execve(argv)` with timeout and 8 KiB output caps.
     pub fn run_binary(&self, binary: &str, args: &[String]) -> Result<CommandExecOutput, String> {
         run_oneshot_binary(&self.config, binary, args)
+    }
+
+    /// Run a verified plugin ELF binary inside cgroup slice `_plugin_<plugin_name>` with optional
+    /// bounded `stdin_payload` (`<= MAX_PLUGIN_STATE_BYTES`), clamped timeout (`100ms..=15s`),
+    /// and 8 KiB stdout/stderr caps.
+    pub fn run_plugin_binary(
+        &self,
+        plugin_name: &str,
+        binary: &str,
+        args: &[String],
+        stdin_payload: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Result<CommandExecOutput, String> {
+        run_plugin_oneshot(
+            &self.config,
+            plugin_name,
+            binary,
+            args,
+            stdin_payload,
+            timeout,
+        )
     }
 
     /// Start all persisted services marked `enabled: true`.

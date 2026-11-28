@@ -118,6 +118,7 @@ fn config_defaults_debug_and_send_sync_bounds() {
             PathBuf::from("/usr/sbin"),
             PathBuf::from("/bin"),
             PathBuf::from("/sbin"),
+            PathBuf::from("/usr/libexec/svc0/plugins"),
         ]
     );
     assert!(cfg.verifier.is_none());
@@ -576,5 +577,132 @@ fn pid1_reaper_echild_tolerance_and_output_ring_caps() {
         let total_bytes: usize = guard.iter().map(String::len).sum();
         assert!(total_bytes <= MAX_RING_LOG_BYTES);
     }
+}
+
+#[test]
+fn run_plugin_binary_stdin_stdout_timeout_and_security_gates() {
+    let sb = TempSandbox::new("plugin-exec");
+    sb.populate_standard_binaries();
+
+    // Install verified plugin ELFs under `<root_dir>/usr/libexec/svc0/plugins/`.
+    let plugin_dir = sb.root.join("usr/libexec/svc0/plugins");
+    fs::create_dir_all(&plugin_dir).expect("create plugin libexec dir");
+    let cat_src = ["/bin/cat", "/usr/bin/cat"]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| p.exists())
+        .expect("host cat binary");
+    let plugin_cat = plugin_dir.join("test-cat");
+    fs::copy(cat_src, &plugin_cat).expect("copy cat");
+    fs::set_permissions(&plugin_cat, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let sleep_src = ["/bin/sleep", "/usr/bin/sleep"]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| p.exists())
+        .expect("host sleep binary");
+    let plugin_sleep = plugin_dir.join("test-sleep");
+    fs::copy(sleep_src, &plugin_sleep).expect("copy sleep");
+    fs::set_permissions(&plugin_sleep, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Also place a forbidden shebang script and a disallowed `/tmp` binary.
+    let shebang_plugin = plugin_dir.join("bad-shebang");
+    fs::write(&shebang_plugin, b"#!/bin/sh\necho pwn\n").unwrap();
+    fs::set_permissions(&shebang_plugin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cfg = sb.base_config();
+    cfg.verifier = Some(Arc::new(|resolved: &Path| {
+        resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "test-cat" || n == "test-sleep")
+    }));
+    let sup = ServiceSupervisor::new(cfg);
+
+    // 1. Stdin -> stdout roundtrip via explicit `/usr/libexec/svc0/plugins/` path.
+    let payload = br#"{"op":"execute","plugin":"kv_put","args":{"key":"k"}}"#;
+    let out = sup
+        .run_plugin_binary(
+            "kv_put",
+            "/usr/libexec/svc0/plugins/test-cat",
+            &[],
+            Some(payload),
+            Duration::from_secs(2),
+        )
+        .expect("run_plugin_binary stdin->stdout");
+    assert_eq!(out.exit_code, 0);
+    assert!(!out.timed_out);
+    assert_eq!(out.stdout.as_bytes(), payload);
+
+    // 2. Rejects stdin_payload > MAX_PLUGIN_STATE_BYTES (64 KiB).
+    let oversized = vec![b'a'; abi_contract::MAX_PLUGIN_STATE_BYTES + 1];
+    let size_err = sup
+        .run_plugin_binary(
+            "kv_put",
+            "/usr/libexec/svc0/plugins/test-cat",
+            &[],
+            Some(&oversized),
+            Duration::from_secs(2),
+        )
+        .expect_err("oversized stdin must be rejected");
+    assert!(size_err.contains("exceeds limit"), "unexpected err: {size_err}");
+
+    // 3. Enforces timeout (clamped >= 100ms).
+    let started = Instant::now();
+    let timed = sup
+        .run_plugin_binary(
+            "slow_plug",
+            "/usr/libexec/svc0/plugins/test-sleep",
+            &["10".to_string()],
+            None,
+            Duration::from_millis(50),
+        )
+        .expect("timed out plugin returns CommandExecOutput");
+    assert!(timed.timed_out);
+    assert!(started.elapsed() < Duration::from_secs(3));
+
+    // 4. Rejects shells, non-ELF shebang scripts, disallowed prefixes, and unverified binaries.
+    assert!(sup
+        .run_plugin_binary("sh_plug", "/bin/sh", &[], None, Duration::from_secs(1))
+        .is_err());
+    assert!(sup
+        .run_plugin_binary("sh_plug", "bash", &[], None, Duration::from_secs(1))
+        .is_err());
+    let elf_err = sup
+        .run_plugin_binary(
+            "bad_shebang",
+            "/usr/libexec/svc0/plugins/bad-shebang",
+            &[],
+            None,
+            Duration::from_secs(1),
+        )
+        .expect_err("shebang script must be rejected");
+    assert!(elf_err.contains("ELF"), "unexpected err: {elf_err}");
+    assert!(sup
+        .run_plugin_binary(
+            "bad_prefix",
+            "/tmp/evil",
+            &[],
+            None,
+            Duration::from_secs(1),
+        )
+        .is_err());
+
+    fs::copy(cat_src, plugin_dir.join("unverified-cat")).unwrap();
+    fs::set_permissions(
+        plugin_dir.join("unverified-cat"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let ver_err = sup
+        .run_plugin_binary(
+            "unverified",
+            "/usr/libexec/svc0/plugins/unverified-cat",
+            &[],
+            None,
+            Duration::from_secs(1),
+        )
+        .expect_err("unverified plugin ELF must be rejected");
+    assert!(ver_err.contains("unverified"), "unexpected err: {ver_err}");
 }
 

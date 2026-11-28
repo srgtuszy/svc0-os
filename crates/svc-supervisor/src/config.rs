@@ -53,6 +53,7 @@ impl Default for SupervisorConfig {
                 PathBuf::from("/usr/sbin"),
                 PathBuf::from("/bin"),
                 PathBuf::from("/sbin"),
+                PathBuf::from("/usr/libexec/svc0/plugins"),
             ],
             verifier: None,
             default_memory_max_bytes: 256 * 1024 * 1024,
@@ -101,25 +102,15 @@ pub(crate) fn validate_service_name(service: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate bare binary name and argument vector prior to path lookup and `execve`.
-pub(crate) fn validate_binary_and_args(binary: &str, args: &[String]) -> Result<(), String> {
-    if binary.is_empty()
-        || binary.len() > 32
-        || binary.starts_with('.')
-        || binary.starts_with('-')
-        || !binary
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
-    {
-        return Err(format!(
-            "invalid bare binary name '{binary}' (paths, traversal, and leading '.'/'-' are forbidden)"
-        ));
-    }
-    if is_forbidden_shell_name(binary) {
-        return Err(format!(
-            "forbidden shell binary '{binary}' is unconditionally banned"
-        ));
-    }
+const ALLOWED_PLUGIN_BINARY_PREFIXES: &[&str] = &[
+    "/usr/libexec/svc0/plugins/",
+    "/usr/bin/",
+    "/usr/sbin/",
+    "/bin/",
+    "/sbin/",
+];
+
+pub(crate) fn validate_args_only(args: &[String]) -> Result<(), String> {
     if args.len() > MAX_BINARY_ARGS {
         return Err(format!(
             "too many binary arguments ({} > {MAX_BINARY_ARGS})",
@@ -141,4 +132,61 @@ pub(crate) fn validate_binary_and_args(binary: &str, args: &[String]) -> Result<
         }
     }
     Ok(())
+}
+
+/// Validate bare binary name and argument vector prior to path lookup and `execve`.
+pub(crate) fn validate_binary_and_args(binary: &str, args: &[String]) -> Result<(), String> {
+    if binary.is_empty()
+        || binary.len() > 32
+        || binary.starts_with('.')
+        || binary.starts_with('-')
+        || !binary
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+    {
+        return Err(format!(
+            "invalid bare binary name '{binary}' (paths, traversal, and leading '.'/'-' are forbidden)"
+        ));
+    }
+    if is_forbidden_shell_name(binary) {
+        return Err(format!(
+            "forbidden shell binary '{binary}' is unconditionally banned"
+        ));
+    }
+    validate_args_only(args)
+}
+
+/// Validate an explicit root-confined plugin binary path (or bare binary name) and its `args`.
+pub(crate) fn validate_plugin_binary_and_args(binary: &str, args: &[String]) -> Result<(), String> {
+    if !binary.starts_with('/') {
+        return validate_binary_and_args(binary, args);
+    }
+    if binary.len() > 256
+        || binary.contains('\0')
+        || binary.contains("..")
+        || binary.contains("//")
+        || binary.ends_with('/')
+        || !ALLOWED_PLUGIN_BINARY_PREFIXES
+            .iter()
+            .any(|prefix| binary.starts_with(prefix))
+        || !binary
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'+' | b'-'))
+    {
+        return Err(format!(
+            "invalid or disallowed plugin binary path '{binary}'"
+        ));
+    }
+    let Some(fname) = Path::new(binary).file_name().and_then(|s| s.to_str()) else {
+        return Err(format!("plugin binary path '{binary}' has no filename"));
+    };
+    if fname.is_empty() || fname.starts_with('.') || fname.starts_with('-') {
+        return Err(format!("invalid plugin binary filename '{fname}'"));
+    }
+    if is_forbidden_shell_name(fname) {
+        return Err(format!(
+            "forbidden shell binary '{binary}' is unconditionally banned"
+        ));
+    }
+    validate_args_only(args)
 }

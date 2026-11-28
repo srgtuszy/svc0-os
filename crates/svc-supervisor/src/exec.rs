@@ -4,16 +4,19 @@
 use crate::cgroup::{
     poll_child_state, read_proc_stat, setup_service_cgroup, signal_verified_child, ChildWaitState,
 };
-use crate::config::{is_forbidden_shell_name, validate_binary_and_args, SupervisorConfig};
-use abi_contract::CommandExecOutput;
+use crate::config::{
+    is_forbidden_shell_name, validate_binary_and_args, validate_plugin_binary_and_args,
+    validate_service_name, SupervisorConfig,
+};
+use abi_contract::{CommandExecOutput, MAX_PLUGIN_STATE_BYTES};
 use std::collections::VecDeque;
 use std::ffi::CString;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -34,17 +37,97 @@ pub(crate) const MAX_ONESHOT_OUTPUT_BYTES: usize = 8192;
 pub(crate) struct SpawnedChild {
     pub pid: u32,
     pub starttime: Option<u64>,
+    pub stdin_pipe: Option<File>,
     pub stdout_pipe: File,
     pub stderr_pipe: File,
 }
 
-/// Resolve, canonicalize, and verify a bare binary name across `config.search_dirs`.
+fn verify_candidate_path(
+    canonical_root: &Path,
+    config: &SupervisorConfig,
+    binary: &str,
+    candidate: &Path,
+) -> Result<PathBuf, String> {
+    let resolved_path = fs::canonicalize(candidate).map_err(|e| {
+        format!(
+            "failed to canonicalize binary '{}': {e}",
+            candidate.display()
+        )
+    })?;
+
+    if !resolved_path.starts_with(canonical_root) {
+        return Err(format!(
+            "binary '{binary}' resolved outside root_dir '{}': '{}'",
+            canonical_root.display(),
+            resolved_path.display()
+        ));
+    }
+
+    if let Some(fname) = resolved_path.file_name().and_then(|s| s.to_str()) {
+        if is_forbidden_shell_name(fname) {
+            return Err(format!(
+                "binary '{binary}' resolves to forbidden shell executable '{}'",
+                resolved_path.display()
+            ));
+        }
+    }
+
+    let mut file = File::open(&resolved_path).map_err(|e| {
+        format!(
+            "failed to open binary '{}' ('{}'): {e}",
+            binary,
+            resolved_path.display()
+        )
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        format!(
+            "failed to stat binary '{}' ('{}'): {e}",
+            binary,
+            resolved_path.display()
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(format!(
+            "binary '{binary}' ('{}') is not a regular file",
+            resolved_path.display()
+        ));
+    }
+    if (meta.permissions().mode() & 0o111) == 0 {
+        return Err(format!(
+            "binary '{binary}' ('{}') is not executable (mode {:o})",
+            resolved_path.display(),
+            meta.permissions().mode()
+        ));
+    }
+
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_err() || magic != ELF_MAGIC {
+        return Err(format!(
+            "binary '{binary}' ('{}') rejected: invalid ELF header (shebang scripts are forbidden)",
+            resolved_path.display()
+        ));
+    }
+
+    if let Some(ref verifier) = config.verifier {
+        if !verifier(&resolved_path) {
+            return Err(format!(
+                "binary '{binary}' ('{}') rejected: unverified binary refused by package verifier",
+                resolved_path.display()
+            ));
+        }
+    }
+
+    Ok(resolved_path)
+}
+
+/// Resolve, canonicalize, and verify either an explicit root-confined plugin path or a bare
+/// binary name across `config.search_dirs`.
 pub(crate) fn resolve_verified_binary(
     config: &SupervisorConfig,
     binary: &str,
     args: &[String],
 ) -> Result<PathBuf, String> {
-    validate_binary_and_args(binary, args)?;
+    validate_plugin_binary_and_args(binary, args)?;
 
     let canonical_root = fs::canonicalize(&config.root_dir).map_err(|e| {
         format!(
@@ -52,6 +135,19 @@ pub(crate) fn resolve_verified_binary(
             config.root_dir.display()
         )
     })?;
+
+    if binary.starts_with('/') {
+        let rel = binary.trim_start_matches('/');
+        let candidate = config.root_dir.join(rel);
+        fs::symlink_metadata(&candidate).map_err(|e| {
+            format!(
+                "plugin binary '{}' ('{}') not accessible: {e}",
+                binary,
+                candidate.display()
+            )
+        })?;
+        return verify_candidate_path(&canonical_root, config, binary, &candidate);
+    }
 
     for dir in &config.search_dirs {
         let candidate = dir.join(binary);
@@ -66,76 +162,7 @@ pub(crate) fn resolve_verified_binary(
             Ok(_) => {}
         }
 
-        let resolved_path = fs::canonicalize(&candidate).map_err(|e| {
-            format!(
-                "failed to canonicalize binary '{}': {e}",
-                candidate.display()
-            )
-        })?;
-
-        if !resolved_path.starts_with(&canonical_root) {
-            return Err(format!(
-                "binary '{binary}' resolved outside root_dir '{}': '{}'",
-                canonical_root.display(),
-                resolved_path.display()
-            ));
-        }
-
-        if let Some(fname) = resolved_path.file_name().and_then(|s| s.to_str()) {
-            if is_forbidden_shell_name(fname) {
-                return Err(format!(
-                    "binary '{binary}' resolves to forbidden shell executable '{}'",
-                    resolved_path.display()
-                ));
-            }
-        }
-
-        let mut file = File::open(&resolved_path).map_err(|e| {
-            format!(
-                "failed to open binary '{}' ('{}'): {e}",
-                binary,
-                resolved_path.display()
-            )
-        })?;
-        let meta = file.metadata().map_err(|e| {
-            format!(
-                "failed to stat binary '{}' ('{}'): {e}",
-                binary,
-                resolved_path.display()
-            )
-        })?;
-        if !meta.is_file() {
-            return Err(format!(
-                "binary '{binary}' ('{}') is not a regular file",
-                resolved_path.display()
-            ));
-        }
-        if (meta.permissions().mode() & 0o111) == 0 {
-            return Err(format!(
-                "binary '{binary}' ('{}') is not executable (mode {:o})",
-                resolved_path.display(),
-                meta.permissions().mode()
-            ));
-        }
-
-        let mut magic = [0u8; 4];
-        if file.read_exact(&mut magic).is_err() || magic != ELF_MAGIC {
-            return Err(format!(
-                "binary '{binary}' ('{}') rejected: invalid ELF header (shebang scripts are forbidden)",
-                resolved_path.display()
-            ));
-        }
-
-        if let Some(ref verifier) = config.verifier {
-            if !verifier(&resolved_path) {
-                return Err(format!(
-                    "binary '{binary}' ('{}') rejected: unverified binary refused by package verifier",
-                    resolved_path.display()
-                ));
-            }
-        }
-
-        return Ok(resolved_path);
+        return verify_candidate_path(&canonical_root, config, binary, &candidate);
     }
 
     Err(format!(
@@ -164,6 +191,8 @@ unsafe fn child_exec_trampoline(
     c_path: *const libc::c_char,
     argv_ptrs: *const *const libc::c_char,
     envp_ptrs: *const *const libc::c_char,
+    mut stdin_read_fd: libc::c_int,
+    stdin_write_fd: libc::c_int,
     stdout_read_fd: libc::c_int,
     mut stdout_write_fd: libc::c_int,
     stderr_read_fd: libc::c_int,
@@ -196,6 +225,12 @@ unsafe fn child_exec_trampoline(
         0 as libc::c_ulong,
     );
 
+    if stdin_read_fd >= 0 && stdin_read_fd < 3 {
+        let moved = libc::fcntl(stdin_read_fd, libc::F_DUPFD_CLOEXEC, 3);
+        if moved >= 3 {
+            stdin_read_fd = moved;
+        }
+    }
     if stdout_write_fd < 3 {
         let moved = libc::fcntl(stdout_write_fd, libc::F_DUPFD_CLOEXEC, 3);
         if moved >= 3 {
@@ -209,13 +244,19 @@ unsafe fn child_exec_trampoline(
         }
     }
 
-    let devnull_fd = libc::open(
-        b"/dev/null\0".as_ptr().cast::<libc::c_char>(),
-        libc::O_RDONLY,
-    );
-    if devnull_fd >= 0 && devnull_fd != libc::STDIN_FILENO {
-        let _ = libc::dup2(devnull_fd, libc::STDIN_FILENO);
-        let _ = libc::close(devnull_fd);
+    if stdin_read_fd >= 0 {
+        if libc::dup2(stdin_read_fd, libc::STDIN_FILENO) < 0 {
+            libc::_exit(127);
+        }
+    } else {
+        let devnull_fd = libc::open(
+            b"/dev/null\0".as_ptr().cast::<libc::c_char>(),
+            libc::O_RDONLY,
+        );
+        if devnull_fd >= 0 && devnull_fd != libc::STDIN_FILENO {
+            let _ = libc::dup2(devnull_fd, libc::STDIN_FILENO);
+            let _ = libc::close(devnull_fd);
+        }
     }
 
     if libc::dup2(stdout_write_fd, libc::STDOUT_FILENO) < 0 {
@@ -226,6 +267,8 @@ unsafe fn child_exec_trampoline(
     }
 
     for fd in [
+        stdin_read_fd,
+        stdin_write_fd,
         stdout_read_fd,
         stdout_write_fd,
         stderr_read_fd,
@@ -247,6 +290,16 @@ pub(crate) fn execve_verified(
     cgroup_slice: Option<&str>,
     binary: &str,
     args: &[String],
+) -> Result<SpawnedChild, String> {
+    execve_verified_with_stdin(config, cgroup_slice, binary, args, false)
+}
+
+pub(crate) fn execve_verified_with_stdin(
+    config: &SupervisorConfig,
+    cgroup_slice: Option<&str>,
+    binary: &str,
+    args: &[String],
+    with_stdin_pipe: bool,
 ) -> Result<SpawnedChild, String> {
     let resolved_path = resolve_verified_binary(config, binary, args)?;
 
@@ -275,9 +328,16 @@ pub(crate) fn execve_verified(
     let mut envp_ptrs: Vec<*const libc::c_char> = c_envs.iter().map(|s| s.as_ptr()).collect();
     envp_ptrs.push(core::ptr::null());
 
+    let stdin_pair = if with_stdin_pipe {
+        Some(create_cloexec_pipe()?)
+    } else {
+        None
+    };
     let (stdout_read, stdout_write) = create_cloexec_pipe()?;
     let (stderr_read, stderr_write) = create_cloexec_pipe()?;
 
+    let stdin_r_raw = stdin_pair.as_ref().map_or(-1, |(r, _)| r.as_raw_fd());
+    let stdin_w_raw = stdin_pair.as_ref().map_or(-1, |(_, w)| w.as_raw_fd());
     let stdout_r_raw = stdout_read.as_raw_fd();
     let stdout_w_raw = stdout_write.as_raw_fd();
     let stderr_r_raw = stderr_read.as_raw_fd();
@@ -302,6 +362,8 @@ pub(crate) fn execve_verified(
                 c_path_ptr,
                 argv_ptr,
                 envp_ptr,
+                stdin_r_raw,
+                stdin_w_raw,
                 stdout_r_raw,
                 stdout_w_raw,
                 stderr_r_raw,
@@ -310,6 +372,10 @@ pub(crate) fn execve_verified(
         }
     }
 
+    let stdin_pipe = stdin_pair.map(|(r, w)| {
+        drop(r);
+        File::from(w)
+    });
     drop(stdout_write);
     drop(stderr_write);
 
@@ -323,6 +389,7 @@ pub(crate) fn execve_verified(
     Ok(SpawnedChild {
         pid: child_pid,
         starttime,
+        stdin_pipe,
         stdout_pipe: File::from(stdout_read),
         stderr_pipe: File::from(stderr_read),
     })
@@ -411,32 +478,23 @@ pub(crate) fn spawn_capped_output_reader(mut pipe: File, cap: usize) -> JoinHand
     })
 }
 
-/// Execute a one-shot verified ELF binary, enforcing `config.command_timeout` and `8192`-byte output caps.
-pub(crate) fn run_oneshot_binary(
-    config: &SupervisorConfig,
-    binary: &str,
-    args: &[String],
-) -> Result<CommandExecOutput, String> {
-    let child = execve_verified(config, Some("_oneshot"), binary, args)?;
-    let stdout_handle = spawn_capped_output_reader(child.stdout_pipe, MAX_ONESHOT_OUTPUT_BYTES);
-    let stderr_handle = spawn_capped_output_reader(child.stderr_pipe, MAX_ONESHOT_OUTPUT_BYTES);
-
+fn wait_for_oneshot_exit(pid: u32, starttime: Option<u64>, timeout: Duration) -> (i32, bool) {
     let start = Instant::now();
     let mut timed_out = false;
     let mut exit_code = -1;
     let mut poll_step = 0u32;
 
     loop {
-        if let ChildWaitState::Exited(code) = poll_child_state(child.pid, child.starttime) {
+        if let ChildWaitState::Exited(code) = poll_child_state(pid, starttime) {
             exit_code = code;
             break;
         }
-        if start.elapsed() >= config.command_timeout {
+        if start.elapsed() >= timeout {
             timed_out = true;
-            let _ = signal_verified_child(child.pid, child.starttime, libc::SIGKILL);
+            let _ = signal_verified_child(pid, starttime, libc::SIGKILL);
             let kill_deadline = Instant::now() + Duration::from_millis(100);
             while Instant::now() < kill_deadline {
-                if let ChildWaitState::Exited(code) = poll_child_state(child.pid, child.starttime) {
+                if let ChildWaitState::Exited(code) = poll_child_state(pid, starttime) {
                     exit_code = code;
                     break;
                 }
@@ -449,6 +507,85 @@ pub(crate) fn run_oneshot_binary(
         thread::sleep(Duration::from_millis(sleep_ms));
     }
 
+    (exit_code, timed_out)
+}
+
+/// Execute a one-shot verified ELF binary, enforcing `config.command_timeout` and `8192`-byte output caps.
+pub(crate) fn run_oneshot_binary(
+    config: &SupervisorConfig,
+    binary: &str,
+    args: &[String],
+) -> Result<CommandExecOutput, String> {
+    validate_binary_and_args(binary, args)?;
+    let child = execve_verified(config, Some("_oneshot"), binary, args)?;
+    let stdout_handle = spawn_capped_output_reader(child.stdout_pipe, MAX_ONESHOT_OUTPUT_BYTES);
+    let stderr_handle = spawn_capped_output_reader(child.stderr_pipe, MAX_ONESHOT_OUTPUT_BYTES);
+
+    let (exit_code, timed_out) = wait_for_oneshot_exit(child.pid, child.starttime, config.command_timeout);
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+
+    Ok(CommandExecOutput {
+        binary: binary.to_string(),
+        args: args.to_vec(),
+        exit_code,
+        stdout,
+        stderr,
+        timed_out,
+    })
+}
+
+/// Execute a verified plugin ELF binary inside cgroup slice `_plugin_<plugin_name>` with bounded
+/// optional `stdin_payload` (`<= MAX_PLUGIN_STATE_BYTES`), clamped timeout (`100ms..=15s`), and
+/// `8192`-byte stdout/stderr caps.
+pub(crate) fn run_plugin_oneshot(
+    config: &SupervisorConfig,
+    plugin_name: &str,
+    binary: &str,
+    args: &[String],
+    stdin_payload: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<CommandExecOutput, String> {
+    validate_service_name(plugin_name)?;
+    if let Some(payload) = stdin_payload {
+        if payload.len() > MAX_PLUGIN_STATE_BYTES {
+            return Err(format!(
+                "plugin '{plugin_name}' stdin payload ({} bytes) exceeds limit ({MAX_PLUGIN_STATE_BYTES} bytes)",
+                payload.len()
+            ));
+        }
+    }
+
+    let clamped_timeout = timeout.clamp(Duration::from_millis(100), Duration::from_secs(15));
+    let slice = format!("_plugin_{plugin_name}");
+    let mut child = execve_verified_with_stdin(
+        config,
+        Some(&slice),
+        binary,
+        args,
+        stdin_payload.is_some(),
+    )?;
+
+    let stdout_handle = spawn_capped_output_reader(child.stdout_pipe, MAX_ONESHOT_OUTPUT_BYTES);
+    let stderr_handle = spawn_capped_output_reader(child.stderr_pipe, MAX_ONESHOT_OUTPUT_BYTES);
+
+    let stdin_handle = stdin_payload.and_then(|payload| {
+        let mut pipe = child.stdin_pipe.take()?;
+        let bytes = payload.to_vec();
+        Some(thread::spawn(move || {
+            let _ = pipe.write_all(&bytes);
+            let _ = pipe.flush();
+            drop(pipe);
+        }))
+    });
+
+    let (exit_code, timed_out) =
+        wait_for_oneshot_exit(child.pid, child.starttime, clamped_timeout);
+
+    if let Some(handle) = stdin_handle {
+        let _ = handle.join();
+    }
     let stdout = stdout_handle.join().unwrap_or_default();
     let stderr = stderr_handle.join().unwrap_or_default();
 

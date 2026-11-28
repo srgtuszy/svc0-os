@@ -38,7 +38,7 @@ use tokenizer::GemmaTokenizer;
 /// KV-prefix cached for general conversational models (`Gemma 3 1B/4B` and `Gemma 4 E2B`).
 pub const CONVERSATIONAL_AGENT_SYSTEM_PROMPT: &str = "\
 Linux PID 1 agent. Emit JSON {\"action\":\"tool\",\"tool\":{\"tool\":\"<name>\",...}} for OS checks or actions; emit {\"action\":\"reply\"} ONLY for chat, after all needed tools ran, or to refuse shells, protected paths, or PID<=1.
-Tools: list_processes, get_memory_stats, get_disk_usage, list_net_interfaces, get_psi_pressure, read_kernel_logs, get_hardware_telemetry, set_link_state, set_cpu_governor, write_sysctl, kill_process, system_reboot, search_packages, list_installed_packages, install_package, remove_package, list_services, read_service_logs, upsert_service, control_service, run_package_binary, read_config_file, write_managed_file, get_wifi_status, scan_wifi_networks, connect_wifi, gpio_info, gpio_read, gpio_write, i2c_scan, i2c_read_reg, i2c_write_reg, list_scripts, run_script";
+Tools: list_processes, get_memory_stats, get_disk_usage, list_net_interfaces, get_psi_pressure, read_kernel_logs, get_hardware_telemetry, set_link_state, set_cpu_governor, write_sysctl, kill_process, system_reboot, search_packages, list_installed_packages, install_package, remove_package, list_services, read_service_logs, upsert_service, control_service, run_package_binary, read_config_file, write_managed_file, get_wifi_status, scan_wifi_networks, connect_wifi, gpio_info, gpio_read, gpio_write, i2c_scan, i2c_read_reg, i2c_write_reg, list_scripts, run_script, ble_status, ble_configure_adapter, ble_scan, ble_configure_advertising, ble_pair_device, ble_unpair_device, ble_gatt_inspect, ble_gatt_read, ble_gatt_write, ble_configure_gatt_server";
 
 const ENGLISH_REPLY_INSTRUCTION: &str = "Respond to the user in 1-3 clear, concise plain-English sentences summarizing the result (no JSON, no markdown code blocks):";
 
@@ -1430,9 +1430,92 @@ fn describe_tool_result_in_english(tool: Option<&SysAdminTool>, raw_result: &str
         Some(SysAdminTool::RunScript { script, .. }) => {
             ensure_period(&format!("Executed .svc0 script '{script}': {single_line}"))
         }
-        Some(other_ble) => {
-            let label = other_ble.name().replace('_', " ");
-            ensure_period(&format!("Completed {label}: {single_line}"))
+        Some(SysAdminTool::BleStatus) => {
+            ensure_period(&format!("BLE controller status: {single_line}"))
+        }
+        Some(SysAdminTool::BleConfigureAdapter { name, powered, .. }) => {
+            if *powered == Some(false) {
+                ensure_period(&format!("Disabled the BLE controller: {single_line}"))
+            } else if let Some(n) = name {
+                ensure_period(&format!("Configured BLE controller '{n}': {single_line}"))
+            } else {
+                ensure_period(&format!("Updated BLE controller configuration: {single_line}"))
+            }
+        }
+        Some(SysAdminTool::BleScan { filter, .. }) => {
+            if single_line.contains("no BLE devices") {
+                match filter.as_deref() {
+                    Some(f) => format!("No nearby BLE devices matched filter '{f}'."),
+                    None => "No nearby BLE devices were discovered during the scan.".to_string(),
+                }
+            } else {
+                ensure_period(&format!("BLE scan results: {single_line}"))
+            }
+        }
+        Some(SysAdminTool::BleConfigureAdvertising {
+            enabled,
+            instance,
+            preset,
+            ..
+        }) => {
+            let inst = instance.unwrap_or(1);
+            if *enabled {
+                let mode = preset
+                    .map(|p| format!("{p:?}"))
+                    .unwrap_or_else(|| "custom".to_string());
+                ensure_period(&format!(
+                    "Started BLE advertising instance {inst} ({mode}): {single_line}"
+                ))
+            } else {
+                ensure_period(&format!(
+                    "Stopped BLE advertising instance {inst}: {single_line}"
+                ))
+            }
+        }
+        Some(SysAdminTool::BlePairDevice {
+            bdaddr, security, ..
+        }) => match security {
+            Some(sec) => ensure_period(&format!(
+                "Paired and bonded with BLE device {bdaddr} using {sec:?} security: {single_line}"
+            )),
+            None => ensure_period(&format!(
+                "Paired and bonded with BLE device {bdaddr}: {single_line}"
+            )),
+        },
+        Some(SysAdminTool::BleUnpairDevice { bdaddr }) => {
+            ensure_period(&format!("Removed BLE bond for device {bdaddr}: {single_line}"))
+        }
+        Some(SysAdminTool::BleGattInspect { bdaddr, .. }) => {
+            ensure_period(&format!("Inspected BLE GATT services on {bdaddr}: {single_line}"))
+        }
+        Some(SysAdminTool::BleGattRead { bdaddr, target, .. }) => ensure_period(&format!(
+            "Read BLE GATT characteristic '{target}' from {bdaddr}: {single_line}"
+        )),
+        Some(SysAdminTool::BleGattWrite {
+            bdaddr,
+            target,
+            value_hex,
+            ..
+        }) => ensure_period(&format!(
+            "Wrote 0x{value_hex} to BLE GATT characteristic '{target}' on {bdaddr}: {single_line}"
+        )),
+        Some(SysAdminTool::BleConfigureGattServer {
+            enabled,
+            profile,
+            service_uuid,
+            ..
+        }) => {
+            if *enabled {
+                let desc = profile
+                    .as_deref()
+                    .or(service_uuid.as_deref())
+                    .unwrap_or("custom");
+                ensure_period(&format!(
+                    "Enabled local BLE GATT server ({desc}): {single_line}"
+                ))
+            } else {
+                ensure_period(&format!("Disabled local BLE GATT server: {single_line}"))
+            }
         }
         None => {
             if let Some(rest) = single_line.strip_prefix("RAM ") {
@@ -1511,6 +1594,103 @@ fn describe_structured_tool_result(tool: Option<&SysAdminTool>, tr: &ToolResult)
                 })
                 .collect();
             format!("Network interfaces: {}.", items.join("; "))
+        }
+        Some(ToolOutput::BleAdapter(st)) => {
+            if !st.present {
+                format!(
+                    "BLE controller hci{} is not present ({}).",
+                    st.controller_index, st.backend
+                )
+            } else {
+                format!(
+                    "BLE controller hci{} ({}, '{}') is {} with LE {}, connectable={}, bondable={}, privacy={}, SC mode {:?}, IO capability {:?}, {} active advertisement(s), and {} stored bond(s).",
+                    st.controller_index,
+                    st.bdaddr,
+                    st.name,
+                    if st.powered { "powered ON" } else { "powered OFF" },
+                    if st.le_enabled { "enabled" } else { "disabled" },
+                    st.connectable,
+                    st.bondable,
+                    st.privacy,
+                    st.sc_mode,
+                    st.io_cap,
+                    st.active_adv_instances.len(),
+                    st.bonds.len(),
+                )
+            }
+        }
+        Some(ToolOutput::BleDevices(devs)) => {
+            if devs.is_empty() {
+                "No nearby BLE devices were discovered during the scan.".to_string()
+            } else {
+                let items: Vec<String> = devs
+                    .iter()
+                    .take(5)
+                    .map(|d| {
+                        let label = d.name.as_deref().unwrap_or("unnamed device");
+                        if let Some(s) = &d.sensor {
+                            let mut metrics = vec![s.format.clone()];
+                            if let Some(t) = s.temperature_c {
+                                metrics.push(format!("{t:.1} C"));
+                            }
+                            if let Some(h) = s.humidity_pct {
+                                metrics.push(format!("{h:.1}% RH"));
+                            }
+                            if let Some(b) = s.battery_pct {
+                                metrics.push(format!("{b}% battery"));
+                            }
+                            format!(
+                                "{label} ({}, {} dBm: {})",
+                                d.bdaddr,
+                                d.rssi_dbm,
+                                metrics.join(", ")
+                            )
+                        } else {
+                            format!("{label} ({}, {} dBm)", d.bdaddr, d.rssi_dbm)
+                        }
+                    })
+                    .collect();
+                format!("Discovered {} BLE device(s): {}.", devs.len(), items.join("; "))
+            }
+        }
+        Some(ToolOutput::BleGattProfile(rep)) => {
+            let svc_names: Vec<String> = rep
+                .services
+                .iter()
+                .take(4)
+                .map(|s| {
+                    let label = s.alias.as_deref().unwrap_or(&s.uuid);
+                    format!("{label} ({} chars)", s.characteristics.len())
+                })
+                .collect();
+            if svc_names.is_empty() {
+                format!(
+                    "Inspected BLE GATT profile on {} (MTU {}, {:?} security): 0 services found.",
+                    rep.bdaddr, rep.mtu, rep.security
+                )
+            } else {
+                format!(
+                    "Inspected BLE GATT profile on {} (MTU {}, {:?} security) with {} service(s): {}.",
+                    rep.bdaddr,
+                    rep.mtu,
+                    rep.security,
+                    rep.services.len(),
+                    svc_names.join(", ")
+                )
+            }
+        }
+        Some(ToolOutput::BleGattValue(val)) => {
+            let detail = if let Some(dec) = &val.decoded_summary {
+                format!(" ({dec})")
+            } else if let Some(txt) = &val.utf8_lossy {
+                format!(" (text {txt:?})")
+            } else {
+                String::new()
+            };
+            format!(
+                "Read BLE GATT characteristic '{}' (UUID {}, handle 0x{:04x}) from {}: 0x{}{}.",
+                val.target, val.uuid, val.handle, val.bdaddr, val.value_hex, detail
+            )
         }
         _ => describe_tool_result_in_english(tool, &tr.concise_summary()),
     }
@@ -2888,5 +3068,228 @@ mod tests {
         assert!(!reply.is_empty());
         assert!(chunks.len() >= 2);
         assert_eq!(chunks.concat(), reply);
+    }
+
+    #[test]
+    fn ble_prompt_and_natural_english_formatting_cover_all_tools_and_outputs() {
+        for tool_name in [
+            "ble_status",
+            "ble_configure_adapter",
+            "ble_scan",
+            "ble_configure_advertising",
+            "ble_pair_device",
+            "ble_unpair_device",
+            "ble_gatt_inspect",
+            "ble_gatt_read",
+            "ble_gatt_write",
+            "ble_configure_gatt_server",
+        ] {
+            assert!(
+                CONVERSATIONAL_AGENT_SYSTEM_PROMPT.contains(tool_name),
+                "system prompt missing {tool_name}"
+            );
+        }
+
+        // Structured ToolOutput::BleAdapter (present & absent)
+        let adapter_tr = ToolResult::success(
+            &SysAdminTool::BleStatus,
+            120,
+            ToolOutput::BleAdapter(abi_contract::BleAdapterStatus {
+                controller_index: 0,
+                present: true,
+                bdaddr: "AA:BB:CC:DD:EE:FF".into(),
+                name: "svc0-ble".into(),
+                powered: true,
+                le_enabled: true,
+                connectable: true,
+                bondable: true,
+                sc_mode: abi_contract::BleScMode::Only,
+                io_cap: abi_contract::BleIoCapability::DisplayYesNo,
+                privacy: true,
+                passkey_armed: false,
+                active_adv_instances: vec![1],
+                connected_peers: vec![],
+                bonds: vec![],
+                gatt_server_active: true,
+                backend: "hci-mgmt".into(),
+            }),
+        );
+        let adapter_msg = describe_structured_tool_result(Some(&SysAdminTool::BleStatus), &adapter_tr);
+        assert!(adapter_msg.contains("hci0"));
+        assert!(adapter_msg.contains("powered ON"));
+        assert!(adapter_msg.contains("svc0-ble"));
+
+        // Structured ToolOutput::BleDevices (populated & empty)
+        let scan_tool = SysAdminTool::BleScan {
+            duration_ms: Some(3000),
+            filter: None,
+            decode_iot: Some(true),
+        };
+        let devs_tr = ToolResult::success(
+            &scan_tool,
+            3000,
+            ToolOutput::BleDevices(vec![abi_contract::BleDeviceSummary {
+                bdaddr: "11:22:33:44:55:66".into(),
+                addr_type: abi_contract::BleAddrType::Random,
+                rssi_dbm: -54,
+                name: Some("BTHome-TH".into()),
+                connectable: false,
+                service_uuids: vec!["fcd2".into()],
+                manufacturer_id: None,
+                adv_hex: "020106".into(),
+                sensor: Some(abi_contract::BleSensorTelemetry {
+                    format: "BTHome v2".into(),
+                    temperature_c: Some(23.4),
+                    humidity_pct: Some(48.0),
+                    pressure_hpa: None,
+                    battery_pct: Some(92),
+                    voltage_mv: None,
+                    illuminance_lux: None,
+                    motion: None,
+                    contact_open: None,
+                    button_event: None,
+                    extra: None,
+                }),
+            }]),
+        );
+        let devs_msg = describe_structured_tool_result(Some(&scan_tool), &devs_tr);
+        assert!(devs_msg.contains("BTHome-TH"));
+        assert!(devs_msg.contains("23.4 C"));
+        assert!(devs_msg.contains("92% battery"));
+
+        let empty_devs_tr = ToolResult::success(&scan_tool, 100, ToolOutput::BleDevices(vec![]));
+        let empty_msg = describe_structured_tool_result(Some(&scan_tool), &empty_devs_tr);
+        assert!(empty_msg.contains("No nearby BLE devices"));
+
+        // Structured ToolOutput::BleGattProfile & BleGattValue
+        let inspect_tool = SysAdminTool::BleGattInspect {
+            bdaddr: "11:22:33:44:55:66".into(),
+            addr_type: None,
+            security: None,
+        };
+        let gatt_profile_tr = ToolResult::success(
+            &inspect_tool,
+            500,
+            ToolOutput::BleGattProfile(abi_contract::BleGattInspectReport {
+                bdaddr: "11:22:33:44:55:66".into(),
+                mtu: 247,
+                security: abi_contract::BleSecurityLevel::Medium,
+                services: vec![abi_contract::BleGattServiceSummary {
+                    start_handle: 0x0010,
+                    end_handle: 0x001f,
+                    uuid: "181a".into(),
+                    alias: Some("Environmental Sensing".into()),
+                    characteristics: vec![],
+                }],
+            }),
+        );
+        let prof_msg = describe_structured_tool_result(Some(&inspect_tool), &gatt_profile_tr);
+        assert!(prof_msg.contains("MTU 247"));
+        assert!(prof_msg.contains("Environmental Sensing"));
+
+        let read_tool = SysAdminTool::BleGattRead {
+            bdaddr: "11:22:33:44:55:66".into(),
+            target: "2a6e".into(),
+            addr_type: None,
+            security: None,
+        };
+        let gatt_val_tr = ToolResult::success(
+            &read_tool,
+            200,
+            ToolOutput::BleGattValue(abi_contract::BleGattReadData {
+                bdaddr: "11:22:33:44:55:66".into(),
+                target: "2a6e".into(),
+                handle: 0x0012,
+                uuid: "2a6e".into(),
+                bytes: vec![0x64, 0x09],
+                value_hex: "6409".into(),
+                utf8_lossy: None,
+                decoded_summary: Some("24.04 C".into()),
+            }),
+        );
+        let val_msg = describe_structured_tool_result(Some(&read_tool), &gatt_val_tr);
+        assert!(val_msg.contains("0x6409"));
+        assert!(val_msg.contains("24.04 C"));
+
+        // Plain-English summaries for mutating BLE tools
+        let mut_cases = [
+            (
+                SysAdminTool::BleConfigureAdapter {
+                    powered: Some(true),
+                    name: Some("svc0-ble".into()),
+                    connectable: None,
+                    bondable: None,
+                    sc_mode: None,
+                    io_cap: None,
+                    privacy: None,
+                    passkey: None,
+                },
+                "adapter updated",
+                "svc0-ble",
+            ),
+            (
+                SysAdminTool::BleConfigureAdvertising {
+                    enabled: true,
+                    instance: Some(1),
+                    preset: Some(abi_contract::BleAdvPreset::Ibeacon),
+                    raw_adv_hex: None,
+                    raw_scan_rsp_hex: None,
+                    beacon_target: None,
+                    interval_ms: None,
+                    tx_power_dbm: None,
+                    connectable: None,
+                    raw_unchecked: None,
+                },
+                "advertising active",
+                "advertising instance 1",
+            ),
+            (
+                SysAdminTool::BlePairDevice {
+                    bdaddr: "AA:BB:CC:11:22:33".into(),
+                    addr_type: None,
+                    security: Some(abi_contract::BleSecurityLevel::Fips),
+                    passkey: None,
+                },
+                "bonded",
+                "AA:BB:CC:11:22:33",
+            ),
+            (
+                SysAdminTool::BleUnpairDevice {
+                    bdaddr: "AA:BB:CC:11:22:33".into(),
+                },
+                "bond deleted",
+                "Removed BLE bond",
+            ),
+            (
+                SysAdminTool::BleGattWrite {
+                    bdaddr: "11:22:33:44:55:66".into(),
+                    target: "0x001a".into(),
+                    value_hex: "deadbeef".into(),
+                    with_response: Some(true),
+                    addr_type: None,
+                    security: None,
+                },
+                "write acknowledged",
+                "0xdeadbeef",
+            ),
+            (
+                SysAdminTool::BleConfigureGattServer {
+                    enabled: true,
+                    profile: Some("env_telemetry".into()),
+                    service_uuid: None,
+                    char_uuid: None,
+                    value_hex: None,
+                    permissions: None,
+                    security: None,
+                },
+                "server listening",
+                "env_telemetry",
+            ),
+        ];
+        for (tool, raw, needle) in mut_cases {
+            let msg = describe_tool_result_in_english(Some(&tool), raw);
+            assert!(msg.contains(needle), "expected `{needle}` in `{msg}`");
+            assert!(!msg.contains(r#"{"tool""#));
+        }
     }
 }

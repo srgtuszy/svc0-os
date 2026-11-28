@@ -35,7 +35,6 @@ apply_common_strip_and_enable() {
         --disable USB_SUPPORT \
         --disable WLAN \
         --disable WIRELESS \
-        --disable BLUETOOTH \
         --disable RFKILL \
         --disable ETHERNET \
         --disable ATA \
@@ -117,6 +116,17 @@ apply_common_strip_and_enable() {
         --enable NETDEVICES \
         --enable NET_CORE \
         --enable VIRTIO_NET \
+        --enable CRYPTO \
+        --enable CRYPTO_AES \
+        --enable CRYPTO_CCM \
+        --enable CRYPTO_CMAC \
+        --enable CRYPTO_ECDH \
+        --enable CRYPTO_SHA256 \
+        --enable BT \
+        --enable BT_BREDR \
+        --enable BT_LE \
+        --enable BT_HCIVHCI \
+        --enable BT_VIRTIO \
         --enable WATCHDOG \
         --enable WATCHDOG_CORE \
         --disable WATCHDOG_NOWAYOUT \

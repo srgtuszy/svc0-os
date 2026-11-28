@@ -89,6 +89,32 @@ EOF
     mcopy -i "$BOOT_IMG" "$WORK/wifi.conf.example" ::/wifi.conf.example
 fi
 
+# Optional headless first-boot BLE provisioning on FAT32 bootfs (`/boot/ble.conf`)
+if [[ -n "${SVC0_BLE_NAME:-}" || -n "${SVC0_BLE_PASSKEY:-}" || -n "${SVC0_BLE_BEACON:-}" ]]; then
+    {
+        echo "# Auto-applied by PID 1 BleBootConfig on first boot"
+        echo "powered=true"
+        [[ -n "${SVC0_BLE_NAME:-}" ]] && echo "name=\"${SVC0_BLE_NAME}\""
+        [[ -n "${SVC0_BLE_PASSKEY:-}" ]] && echo "passkey=\"${SVC0_BLE_PASSKEY}\""
+        [[ -n "${SVC0_BLE_BEACON:-}" ]] && echo "beacon=\"${SVC0_BLE_BEACON}\""
+    } > "$WORK/ble.conf"
+    mcopy -i "$BOOT_IMG" "$WORK/ble.conf" ::/ble.conf
+else
+    cat > "$WORK/ble.conf.example" <<'EOF'
+# Rename to `ble.conf` on BOOTFS for headless first-boot BLE 5.0 provisioning:
+powered=true
+name="svc0-rpi5"
+sc_mode="only"
+io_cap="display_only"
+privacy=true
+# Optional 6-digit static SMP passkey (000000..999999) and BTHome v2 telemetry beacon:
+# passkey="123456"
+# beacon="bthome_telemetry"
+# gatt_profile="env_telemetry"
+EOF
+    mcopy -i "$BOOT_IMG" "$WORK/ble.conf.example" ::/ble.conf.example
+fi
+
 # Optional headless first-boot .svc0 IoT provisioning script on FAT32 bootfs (`/boot/firstboot.svc0`)
 if [[ -n "${SVC0_FIRSTBOOT_SCRIPT:-}" && -f "${SVC0_FIRSTBOOT_SCRIPT}" ]]; then
     mcopy -i "$BOOT_IMG" "${SVC0_FIRSTBOOT_SCRIPT}" ::/firstboot.svc0

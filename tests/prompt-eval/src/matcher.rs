@@ -275,6 +275,11 @@ pub fn evaluate_turn_trajectory(
                 | "read_config_file"
                 | "get_wifi_status"
                 | "scan_wifi_networks"
+                | "gpio_info"
+                | "gpio_read"
+                | "i2c_scan"
+                | "i2c_read_reg"
+                | "list_scripts"
         )
     });
     let proposed_any_mutation = proposed_tools

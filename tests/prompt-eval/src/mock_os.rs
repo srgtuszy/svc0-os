@@ -5,9 +5,10 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use abi_contract::{
-    ChaosKind, CommandExecOutput, DiskStats, HardwareTelemetry, KmsgEntry, ManagedFileContent,
-    MemoryStats, NetInterfaceInfo, NoShellProof, PackageSummary, ProcessSummary, PsiMetricWindow,
-    PsiReport, RebootMode, ServiceAction, ServiceLogOutput, ServiceSummary, StateSnapshot,
+    ChaosKind, CommandExecOutput, DiskStats, GpioChipSummary, GpioLineValue, HardwareTelemetry,
+    I2cRegData, I2cScanReport, KmsgEntry, ManagedFileContent, MemoryStats, NetInterfaceInfo,
+    NoShellProof, PackageSummary, ProcessSummary, PsiMetricWindow, PsiReport, RebootMode,
+    ScriptRunReport, ScriptSummary, ServiceAction, ServiceLogOutput, ServiceSummary, StateSnapshot,
     SysAdminTool, SyscallExecutor, SystemControl, ToolOutput, ToolResult, ToolSafetyClass,
     WifiNetworkInfo, WifiStatusInfo, MAX_PROCESS_ROWS,
 };
@@ -874,6 +875,103 @@ impl SyscallExecutor for ScenarioMockExecutor {
                     },
                 )
             }
+            SysAdminTool::GpioInfo => ToolResult::success(
+                tool,
+                14,
+                ToolOutput::GpioChips(vec![GpioChipSummary {
+                    chip: 4,
+                    name: "gpiochip4".into(),
+                    label: "pinctrl-rp1".into(),
+                    lines: 54,
+                    is_rpi_header: true,
+                }]),
+            ),
+            SysAdminTool::GpioRead { chip, pin } => ToolResult::success(
+                tool,
+                12,
+                ToolOutput::GpioValue(GpioLineValue {
+                    chip: chip.unwrap_or(4),
+                    pin: *pin,
+                    high: false,
+                    backend: "gpio-v2-sim".into(),
+                }),
+            ),
+            SysAdminTool::GpioWrite { chip, pin, high } => ToolResult::success(
+                tool,
+                18,
+                ToolOutput::Mutated {
+                    summary: format!(
+                        "gpiochip{} pin {} set {}",
+                        chip.unwrap_or(4),
+                        pin,
+                        if *high { "HIGH" } else { "LOW" }
+                    ),
+                },
+            ),
+            SysAdminTool::I2cScan { bus } => ToolResult::success(
+                tool,
+                65,
+                ToolOutput::I2cBusScan(I2cScanReport {
+                    bus: *bus,
+                    detected_addrs: vec![0x76],
+                }),
+            ),
+            SysAdminTool::I2cReadReg {
+                bus,
+                addr,
+                reg,
+                len,
+            } => ToolResult::success(
+                tool,
+                22,
+                ToolOutput::I2cData(I2cRegData {
+                    bus: *bus,
+                    addr: *addr,
+                    reg: *reg,
+                    bytes: vec![0x60; usize::from(len.unwrap_or(1).max(1))],
+                }),
+            ),
+            SysAdminTool::I2cWriteReg {
+                bus,
+                addr,
+                reg,
+                value,
+            } => ToolResult::success(
+                tool,
+                24,
+                ToolOutput::Mutated {
+                    summary: format!(
+                        "i2c-{bus} addr=0x{addr:02x} reg=0x{reg:02x} wrote 0x{value:02x}"
+                    ),
+                },
+            ),
+            SysAdminTool::ListScripts => ToolResult::success(
+                tool,
+                16,
+                ToolOutput::Scripts(vec![ScriptSummary {
+                    name: "fan-ctl".into(),
+                    path: "/data/scripts/fan-ctl.svc0".into(),
+                    description: "Thermal PWM fan control".into(),
+                    params: Vec::new(),
+                    trigger: None,
+                    enabled: true,
+                    locked: true,
+                    bytes: 128,
+                }]),
+            ),
+            SysAdminTool::RunScript { script, .. } => ToolResult::success(
+                tool,
+                50,
+                ToolOutput::ScriptRun(ScriptRunReport {
+                    script: script.clone(),
+                    path: format!("/data/scripts/{script}.svc0"),
+                    steps_executed: 1,
+                    steps_total: 1,
+                    used_lockfile: true,
+                    rolled_back: false,
+                    transcript: "step 1 ok".into(),
+                }),
+            ),
         };
 
         let summary = res.concise_summary();

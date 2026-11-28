@@ -2,13 +2,23 @@
 
 #![forbid(unsafe_code)]
 
+pub mod core_plugins;
+pub mod manifest;
+pub mod retriever;
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use abi_contract::{
-    ConversationTurn, KernelEvent, PluginCall, PluginExecSpec, PluginFilter, PluginHost,
-    PluginSource, PluginSpec, SysAdminTool, ToolSafetyClass,
+    ConversationTurn, KernelEvent, PluginCall, PluginFilter, PluginHost, PluginSource, PluginSpec,
+    SysAdminTool,
 };
+
+pub use core_plugins::core_plugin_specs;
+pub use manifest::parse_plugin_manifest;
+pub use retriever::TopKPluginRetriever;
 
 /// Callback verifying that an on-disk `.plugin` manifest path belongs to an installed
 /// Alpine package in `pkgdb.json` whose live SHA-256 digest matches the recorded hash,
@@ -47,35 +57,6 @@ impl Default for PluginRegistryConfig {
             manifest_verifier: None,
         }
     }
-}
-
-/// Return all 34 built-in core `svc0-os` tool plugins as [`PluginSpec`]s.
-pub fn core_plugin_specs() -> Vec<PluginSpec> {
-    vec![PluginSpec {
-        name: "get_memory_stats".to_string(),
-        summary: "Read free and available system RAM from /proc/meminfo".to_string(),
-        keywords: vec!["ram".into(), "memory".into(), "free".into()],
-        safety: ToolSafetyClass::ReadOnly,
-        params: Vec::new(),
-        tier0_alias: Some("!mem".to_string()),
-        timeout_ms: 1_000,
-        enabled: true,
-        source: PluginSource::Core {
-            category: "telemetry".to_string(),
-        },
-        exec: PluginExecSpec::CoreInProcess,
-    }]
-}
-
-/// Parse a declarative `.plugin` manifest file into a validated [`PluginSpec`].
-pub fn parse_plugin_manifest(
-    raw: &str,
-    package: &str,
-    manifest_path: &str,
-    sha256_verified: bool,
-) -> Result<PluginSpec, String> {
-    let _ = (raw, package, manifest_path, sha256_verified);
-    Err("manifest parser pending worker-registry implementation".to_string())
 }
 
 /// Thread-safe registry of compiled-in Core Plugins and cryptographically verified
@@ -123,6 +104,87 @@ impl PluginRegistry {
     pub fn config(&self) -> &PluginRegistryConfig {
         &self.config
     }
+
+    /// Insert or replace an external [`PluginSpec`] in memory for unit testing.
+    pub fn register_external_for_test(&self, spec: PluginSpec) -> Result<(), String> {
+        if !matches!(spec.source, PluginSource::Package { .. }) {
+            return Err("register_external_for_test requires PluginSource::Package".to_string());
+        }
+        manifest::validate_external_spec(&spec)?;
+        let mut guard = self
+            .specs
+            .write()
+            .map_err(|_| "plugin registry lock poisoned".to_string())?;
+        if let Some(existing) = guard.iter_mut().find(|s| s.name == spec.name) {
+            *existing = spec;
+        } else {
+            guard.push(spec);
+        }
+        Ok(())
+    }
+
+    fn resolved_plugin_dirs(&self) -> Vec<PathBuf> {
+        self.config
+            .plugin_dirs
+            .iter()
+            .map(|d| resolve_under_root(&self.config.root_dir, d))
+            .collect()
+    }
+
+    fn resolved_state_file(&self) -> PathBuf {
+        resolve_under_root(&self.config.root_dir, &self.config.state_file)
+    }
+
+    fn load_enabled_overrides(&self) -> Result<BTreeMap<String, bool>, String> {
+        let path = self.resolved_state_file();
+        match fs::read_to_string(&path) {
+            Ok(raw) => {
+                if raw.trim().is_empty() {
+                    return Ok(BTreeMap::new());
+                }
+                serde_json::from_str::<BTreeMap<String, bool>>(&raw).map_err(|e| {
+                    format!(
+                        "failed to parse plugin state file '{}': {e}",
+                        path.display()
+                    )
+                })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(e) => Err(format!(
+                "failed to read plugin state file '{}': {e}",
+                path.display()
+            )),
+        }
+    }
+
+    fn persist_enabled_overrides_best_effort(&self, specs: &[PluginSpec]) {
+        let state_path = self.resolved_state_file();
+        let mut state: BTreeMap<String, bool> = BTreeMap::new();
+        for s in specs {
+            if !s.enabled {
+                state.insert(s.name.clone(), false);
+            }
+        }
+        let Ok(json) = serde_json::to_string_pretty(&state) else {
+            return;
+        };
+        if let Some(parent) = state_path.parent() {
+            if fs::create_dir_all(parent).is_err() {
+                return;
+            }
+        }
+        let tmp_name = format!(
+            ".{}.tmp",
+            state_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("plugins-state.json")
+        );
+        let tmp_path = state_path.with_file_name(tmp_name);
+        if fs::write(&tmp_path, json).is_ok() {
+            let _ = fs::rename(&tmp_path, &state_path);
+        }
+    }
 }
 
 impl PluginHost for PluginRegistry {
@@ -164,29 +226,105 @@ impl PluginHost for PluginRegistry {
             .specs
             .write()
             .map_err(|_| "plugin registry lock poisoned".to_string())?;
-        let spec = guard
-            .iter_mut()
-            .find(|s| s.name == name)
-            .ok_or_else(|| format!("plugin '{name}' not found"))?;
-        spec.enabled = enabled;
-        Ok(spec.clone())
+        let updated = {
+            let spec = guard
+                .iter_mut()
+                .find(|s| s.name == name)
+                .ok_or_else(|| format!("plugin '{name}' not found"))?;
+            spec.enabled = enabled;
+            spec.clone()
+        };
+        self.persist_enabled_overrides_best_effort(&guard);
+        Ok(updated)
     }
 
     fn reload_external_plugins(&self) -> Result<usize, String> {
-        Ok(0)
+        let overrides = self.load_enabled_overrides()?;
+        let mut next_specs = core_plugin_specs();
+        let mut seen_names: HashSet<String> = next_specs.iter().map(|s| s.name.clone()).collect();
+        let mut seen_aliases: HashSet<String> = next_specs
+            .iter()
+            .filter_map(|s| s.tier0_alias.clone())
+            .collect();
+        let mut external_count = 0usize;
+
+        for dir in self.resolved_plugin_dirs() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut paths: Vec<PathBuf> = entries
+                .filter_map(|res| res.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.extension().and_then(|e| e.to_str()) == Some("plugin")
+                        && fs::metadata(p).map(|m| m.is_file()).unwrap_or(false)
+                })
+                .collect();
+            paths.sort();
+
+            for disk_path in paths {
+                let (pkg_name, sha256_verified) = if let Some(ref verify) = self.config.manifest_verifier {
+                    let Some(pkg) = verify(&disk_path) else {
+                        continue;
+                    };
+                    (pkg, true)
+                } else {
+                    let fallback_pkg = disk_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("local")
+                        .to_string();
+                    (fallback_pkg, false)
+                };
+
+                let Ok(raw) = fs::read_to_string(&disk_path) else {
+                    continue;
+                };
+                let manifest_path_str = disk_path.to_string_lossy().into_owned();
+                let Ok(spec) =
+                    parse_plugin_manifest(&raw, &pkg_name, &manifest_path_str, sha256_verified)
+                else {
+                    continue;
+                };
+
+                if !seen_names.insert(spec.name.clone()) {
+                    continue;
+                }
+                if let Some(ref alias) = spec.tier0_alias {
+                    if !seen_aliases.insert(alias.clone()) {
+                        continue;
+                    }
+                }
+
+                next_specs.push(spec);
+                external_count += 1;
+            }
+        }
+
+        for spec in &mut next_specs {
+            if let Some(&enabled) = overrides.get(&spec.name) {
+                spec.enabled = enabled;
+            }
+        }
+
+        let mut guard = self
+            .specs
+            .write()
+            .map_err(|_| "plugin registry lock poisoned".to_string())?;
+        *guard = next_specs;
+        Ok(external_count)
     }
 
     fn retrieve_top_k(
         &self,
-        _query: &str,
-        _history: &[ConversationTurn],
-        _recent_events: &[KernelEvent],
+        query: &str,
+        history: &[ConversationTurn],
+        recent_events: &[KernelEvent],
         k: usize,
     ) -> Vec<PluginSpec> {
         let Ok(guard) = self.specs.read() else {
             return Vec::new();
         };
-        guard.iter().filter(|s| s.enabled).take(k).cloned().collect()
+        TopKPluginRetriever::retrieve(&guard, query, history, recent_events, k)
     }
 
     fn resolve_call(&self, call: &PluginCall) -> Result<SysAdminTool, String> {
@@ -204,5 +342,13 @@ impl PluginHost for PluginRegistry {
         spec.validate_call(call)?;
         let ext_safety = matches!(spec.source, PluginSource::Package { .. }).then_some(spec.safety);
         SysAdminTool::from_plugin_call(call, ext_safety)
+    }
+}
+
+fn resolve_under_root(root_dir: &Path, path: &Path) -> PathBuf {
+    if root_dir == Path::new("/") || path.starts_with(root_dir) {
+        path.to_path_buf()
+    } else {
+        root_dir.join(path.strip_prefix("/").unwrap_or(path))
     }
 }

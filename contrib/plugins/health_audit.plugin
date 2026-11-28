@@ -1,0 +1,9 @@
+# Declarative .svc0 script plugin for system health audit (script mode, ReadOnly)
+@plugin health_audit
+@summary Run a multi-step memory, PSI, disk, and service health audit script
+@keywords audit health checkup diagnostic memory psi disk
+@tier0 !audit
+@safety read_only
+@timeout_ms 10000
+@param top_procs?: uint[1..15] "Max top RSS processes to inspect"
+@exec script /etc/svc0/scripts/health_audit.svc0

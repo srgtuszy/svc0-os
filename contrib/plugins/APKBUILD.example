@@ -1,0 +1,31 @@
+# Reference Alpine APKBUILD for packaging a verified svc0-os plugin.
+#
+# Build with `abuild` inside Alpine Linux or pack a staging directory directly
+# on any host without root using `svc0-apk-pack`:
+#   cargo run -p pkg-manager --bin svc0-apk-pack -- \
+#     --staging ./pkgroot --out-repo ./repo --name svc0-plugin-chrony --version 0.2.0-r0
+
+pkgname=svc0-plugin-example
+pkgver=0.2.0
+pkgrel=0
+pkgdesc="Example zero-shell svc0-os plugin package (manifest + static musl ELF + .svc0 script)"
+url="https://example.invalid/svc0-os"
+arch="x86_64 aarch64"
+license="Apache-2.0"
+depends=""
+options="!check"
+
+package() {
+	install -Dm644 "$srcdir/chrony_tracking.plugin" \
+		"$pkgdir/usr/lib/svc0/plugins/chrony_tracking.plugin"
+	install -Dm644 "$srcdir/kv_put.plugin" \
+		"$pkgdir/usr/lib/svc0/plugins/kv_put.plugin"
+	install -Dm644 "$srcdir/health_audit.plugin" \
+		"$pkgdir/usr/lib/svc0/plugins/health_audit.plugin"
+
+	# Optional static musl plugin binary for `@exec stdio` or `@exec argv`:
+	# install -Dm755 "$builddir/kv_put" "$pkgdir/usr/libexec/svc0/plugins/kv_put"
+
+	# Optional declarative .svc0 automation script for `@exec script`:
+	# install -Dm644 "$srcdir/health_audit.svc0" "$pkgdir/etc/svc0/scripts/health_audit.svc0"
+}

@@ -1,0 +1,8 @@
+# Verified Alpine `chronyc` NTP tracking plugin (argv mode, ReadOnly)
+@plugin chrony_tracking
+@summary Query chrony NTP synchronization tracking and clock offset
+@keywords ntp chrony time clock sync offset stratum
+@tier0 !ntp
+@safety read_only
+@timeout_ms 3000
+@exec argv /usr/bin/chronyc -n tracking

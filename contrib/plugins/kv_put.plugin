@@ -1,0 +1,11 @@
+# Verified static/musl ELF plugin speaking StdioPluginRequest/StdioPluginResponse JSON (Reversible)
+@plugin kv_put
+@summary Atomically store a key-value entry in /etc/svc0/kv.json with rollback
+@keywords kv config key value store json write
+@tier0 !kvput
+@safety reversible
+@timeout_ms 5000
+@param key: ident[max=32] "Key name"
+@param value: str[1..128] "Value string"
+@snapshot_file /etc/svc0/kv.json
+@exec stdio /usr/libexec/svc0/plugins/kv_put

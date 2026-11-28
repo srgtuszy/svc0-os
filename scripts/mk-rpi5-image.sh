@@ -56,6 +56,8 @@ kernel=Image-rpi5
 initramfs initramfs-aarch64.cpio followkernel
 enable_uart=1
 dtparam=uart0_console=on
+dtparam=i2c_arm=on
+dtparam=spi=on
 dtparam=pciex1=on
 dtparam=watchdog=on
 disable_overscan=1
@@ -85,6 +87,23 @@ ssid="YourNetworkName"
 psk="YourWifiPassword"
 EOF
     mcopy -i "$BOOT_IMG" "$WORK/wifi.conf.example" ::/wifi.conf.example
+fi
+
+# Optional headless first-boot .svc0 IoT provisioning script on FAT32 bootfs (`/boot/firstboot.svc0`)
+if [[ -n "${SVC0_FIRSTBOOT_SCRIPT:-}" && -f "${SVC0_FIRSTBOOT_SCRIPT}" ]]; then
+    mcopy -i "$BOOT_IMG" "${SVC0_FIRSTBOOT_SCRIPT}" ::/firstboot.svc0
+else
+    cat > "$WORK/firstboot.svc0.example" <<'EOF'
+# Rename to `firstboot.svc0` on BOOTFS to provision your Raspberry Pi 5 headlessly on first boot:
+@on-error rollback
+@confirm auto
+
+# Mix plain English and deterministic ! commands:
+!gpio info
+!i2c scan 1
+Write a welcome status page to /var/www/index.html showing the active CPU governor.
+EOF
+    mcopy -i "$BOOT_IMG" "$WORK/firstboot.svc0.example" ::/firstboot.svc0.example
 fi
 
 for dtb in "$RPI_DIR"/*.dtb; do

@@ -157,7 +157,27 @@ make -C "$SRC_DIR" O="$BDIR" ARCH=arm64 LLVM=1 bcm2712_defconfig
     --enable SENSORS_RASPBERRYPI_HWMON \
     --enable HW_RANDOM \
     --enable HW_RANDOM_BCM2835 \
-    --enable HW_RANDOM_IPROC_RNG200
+    --enable HW_RANDOM_IPROC_RNG200 \
+    --enable GPIOLIB \
+    --enable GPIO_CDEV \
+    --enable PINCTRL_RP1 \
+    --enable I2C \
+    --enable I2C_CHARDEV \
+    --enable I2C_DESIGNWARE_CORE \
+    --enable I2C_DESIGNWARE_PLATFORM \
+    --enable I2C_BRCMSTB \
+    --enable SPI \
+    --enable SPI_SPIDEV \
+    --enable SPI_DW_DMA \
+    --enable SPI_DW_MMIO \
+    --enable PWM \
+    --enable PWM_RP1 \
+    --enable SENSORS_PWM_FAN \
+    --enable USB_ACM \
+    --enable USB_SERIAL \
+    --enable USB_SERIAL_CP210X \
+    --enable USB_SERIAL_CH341 \
+    --enable USB_SERIAL_FTDI_SIO
 
 make -C "$SRC_DIR" O="$BDIR" ARCH=arm64 LLVM=1 olddefconfig
 

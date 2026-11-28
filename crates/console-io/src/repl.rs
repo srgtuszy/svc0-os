@@ -7,11 +7,14 @@ use std::time::Instant;
 
 use abi_contract::{
     AgentDecision, ConversationTurn, GuardedExecutionOutcome, KernelEvent, LlmConstrainedEngine,
-    ReflexController, SysAdminTool, SyscallExecutor, SystemControl, TurnRole,
+    ReflexController, SysAdminTool, SyscallExecutor, SystemControl, ToolOutput, ToolResult,
+    TurnRole,
 };
+use script_engine::{RunOptions, ScriptEngine, ScriptEngineConfig, ScriptRunOutcome};
 
 use crate::tier0::{
-    help_text, parse_tier0_command, AutoModeAction, ModelControlAction, Tier0Command,
+    help_text, parse_tier0_command, AutoModeAction, ModelControlAction, ScriptCliCommand,
+    Tier0Command,
 };
 
 /// Maximum number of [`ConversationTurn`] entries retained per REPL session.
@@ -27,6 +30,7 @@ pub struct ConsoleContext {
     pub llm_engine: Arc<dyn LlmConstrainedEngine>,
     pub reflex: Arc<dyn ReflexController>,
     pub system_control: Arc<dyn SystemControl>,
+    pub script_engine: Arc<ScriptEngine>,
 }
 
 impl ConsoleContext {
@@ -37,11 +41,29 @@ impl ConsoleContext {
         reflex: Arc<dyn ReflexController>,
         system_control: Arc<dyn SystemControl>,
     ) -> Self {
+        Self::with_script_engine(
+            syscall_executor,
+            llm_engine,
+            reflex,
+            system_control,
+            Arc::new(ScriptEngine::new(ScriptEngineConfig::default())),
+        )
+    }
+
+    /// Construct a [`ConsoleContext`] with an explicit shared [`ScriptEngine`].
+    pub fn with_script_engine(
+        syscall_executor: Arc<dyn SyscallExecutor>,
+        llm_engine: Arc<dyn LlmConstrainedEngine>,
+        reflex: Arc<dyn ReflexController>,
+        system_control: Arc<dyn SystemControl>,
+        script_engine: Arc<ScriptEngine>,
+    ) -> Self {
         Self {
             syscall_executor,
             llm_engine,
             reflex,
             system_control,
+            script_engine,
         }
     }
 }
@@ -86,6 +108,7 @@ impl ReplOutcome {
                 || line.starts_with("[gemma] error:")
                 || line.starts_with("[chaos] error:")
                 || line.starts_with("[svc0] shutdown error:")
+                || line.starts_with("[script-rollback]")
                 || (line.starts_with("[tier0] ") && !is_tier0_timing_header(line))
         });
         u32::from(failed)
@@ -200,11 +223,7 @@ impl ReplSession {
         }
 
         if let Some(parsed) = parse_tier0_command(trimmed) {
-            let outcome = self.handle_tier0(parsed);
-            if !outcome.output.is_empty() {
-                on_stream(&outcome.output);
-            }
-            return outcome;
+            return self.handle_tier0_streaming(parsed, &mut on_stream);
         }
 
         self.handle_tier1_streaming(trimmed, &mut on_stream)
@@ -290,6 +309,50 @@ impl ReplSession {
         ReplOutcome::text(out)
     }
 
+    fn handle_tier0_streaming<F: FnMut(&str)>(
+        &mut self,
+        parsed: Result<Tier0Command, String>,
+        on_stream: &mut F,
+    ) -> ReplOutcome {
+        if let Ok(Tier0Command::Script(ScriptCliCommand::Run {
+            target,
+            args,
+            dry_run,
+            atomic,
+            yes,
+            verbose,
+        })) = parsed
+        {
+            let opts = RunOptions {
+                args,
+                dry_run,
+                force_rollback_policy: atomic,
+                caller_auto_approve: yes || self.auto_approve,
+                interactive_session: true,
+                verbose,
+                auto_cache_lockfile: false,
+            };
+            return match self.ctx.script_engine.run_script_streaming(
+                &target,
+                &opts,
+                self.ctx.syscall_executor.as_ref(),
+                self.ctx.llm_engine.as_ref(),
+                self.ctx.reflex.as_ref(),
+                Some(self.ctx.system_control.as_ref()),
+                &mut *on_stream,
+            ) {
+                ScriptRunOutcome::Completed(rep) => ReplOutcome::text(rep.transcript),
+                ScriptRunOutcome::Failed { report, .. } => ReplOutcome::text(report.transcript),
+            };
+        }
+
+        let outcome = self.handle_tier0(parsed);
+        if !outcome.output.is_empty() {
+            on_stream(&outcome.output);
+        }
+        outcome
+    }
+
     fn handle_tier0(&mut self, parsed: Result<Tier0Command, String>) -> ReplOutcome {
         let started = Instant::now();
         let cmd = match parsed {
@@ -299,6 +362,7 @@ impl ReplSession {
 
         match cmd {
             Tier0Command::Help => ReplOutcome::text(help_text()),
+            Tier0Command::Script(sub) => self.handle_script_subcommand(sub, started),
             Tier0Command::Ping => {
                 let pid = std::process::id();
                 let uptime_ms = read_uptime_ms();
@@ -450,6 +514,141 @@ impl ReplSession {
                 let elapsed_us = started.elapsed().as_micros();
                 let body = self.format_guarded_outcome(outcome, None);
                 ReplOutcome::text(format!("[tier0] {elapsed_us} us\n{body}"))
+            }
+        }
+    }
+
+    fn handle_script_subcommand(
+        &mut self,
+        sub: ScriptCliCommand,
+        started: Instant,
+    ) -> ReplOutcome {
+        match sub {
+            ScriptCliCommand::List => match self.ctx.script_engine.list_scripts() {
+                Ok(list) => {
+                    let elapsed = started.elapsed().as_micros() as u64;
+                    let res = ToolResult::success(
+                        &SysAdminTool::ListScripts,
+                        elapsed,
+                        ToolOutput::Scripts(list),
+                    );
+                    ReplOutcome::text(format!("[tier0] {elapsed} us\n{res}"))
+                }
+                Err(err) => ReplOutcome::text(format!("[err] list_scripts: {err}\n")),
+            },
+            ScriptCliCommand::Show { target } => {
+                match self.ctx.script_engine.read_script_source(&target) {
+                    Ok((vpath, src)) => {
+                        let mut out = format!("[script] {vpath} ({} bytes):\n", src.len());
+                        for (idx, l) in src.lines().enumerate() {
+                            let _ = writeln!(out, "  {:>3} | {l}", idx + 1);
+                        }
+                        ReplOutcome::text(out)
+                    }
+                    Err(err) => ReplOutcome::text(format!("[err] script show: {err}\n")),
+                }
+            }
+            ScriptCliCommand::Check { target } => {
+                match self.ctx.script_engine.check_script(&target) {
+                    Ok((vpath, parsed)) => {
+                        let trig = parsed
+                            .trigger
+                            .as_ref()
+                            .map(|t| t.display_label())
+                            .unwrap_or_else(|| "manual".to_string());
+                        let params: Vec<String> = parsed
+                            .params
+                            .iter()
+                            .map(|p| match &p.default {
+                                Some(d) => format!("{}={d}", p.name),
+                                None => p.name.clone(),
+                            })
+                            .collect();
+                        ReplOutcome::text(format!(
+                            "[ok] script check '{vpath}': valid ({} step(s), trigger={trig}, on_error={:?}, params={params:?})\n",
+                            parsed.count_executable_steps(),
+                            parsed.on_error
+                        ))
+                    }
+                    Err(err) => ReplOutcome::text(format!("[err] script check: {err}\n")),
+                }
+            }
+            ScriptCliCommand::Compile { target, args } => {
+                match self.ctx.script_engine.compile_script(
+                    &target,
+                    &args,
+                    self.ctx.llm_engine.as_ref(),
+                    self.ctx.reflex.as_ref(),
+                ) {
+                    Ok(msg) => ReplOutcome::text(format!("{msg}\n")),
+                    Err(err) => ReplOutcome::text(format!("[err] script compile: {err}\n")),
+                }
+            }
+            ScriptCliCommand::SaveHistory { name, count } => {
+                let hist: Vec<ConversationTurn> = self.history.iter().cloned().collect();
+                match self
+                    .ctx
+                    .script_engine
+                    .save_history_as_script(&name, &hist, count)
+                {
+                    Ok(msg) => ReplOutcome::text(format!("[script] {msg}\n")),
+                    Err(err) => ReplOutcome::text(format!("[err] script save-history: {err}\n")),
+                }
+            }
+            ScriptCliCommand::Enable { target } => {
+                match self.ctx.script_engine.set_trigger_enabled(&target, true) {
+                    Ok(msg) => ReplOutcome::text(format!("[script] {msg}\n")),
+                    Err(err) => ReplOutcome::text(format!("[err] script enable: {err}\n")),
+                }
+            }
+            ScriptCliCommand::Disable { target } => {
+                match self.ctx.script_engine.set_trigger_enabled(&target, false) {
+                    Ok(msg) => ReplOutcome::text(format!("[script] {msg}\n")),
+                    Err(err) => ReplOutcome::text(format!("[err] script disable: {err}\n")),
+                }
+            }
+            ScriptCliCommand::Logs { target, lines } => {
+                let entries = self.ctx.script_engine.read_logs(&target, lines);
+                if entries.is_empty() {
+                    return ReplOutcome::text(format!(
+                        "[script] no execution logs recorded for '{target}'\n"
+                    ));
+                }
+                let mut out = format!("[script] logs for '{target}' ({} line(s)):\n", entries.len());
+                for e in entries {
+                    let _ = writeln!(out, "  {e}");
+                }
+                ReplOutcome::text(out)
+            }
+            ScriptCliCommand::Run {
+                target,
+                args,
+                dry_run,
+                atomic,
+                yes,
+                verbose,
+            } => {
+                let opts = RunOptions {
+                    args,
+                    dry_run,
+                    force_rollback_policy: atomic,
+                    caller_auto_approve: yes || self.auto_approve,
+                    interactive_session: true,
+                    verbose,
+                    auto_cache_lockfile: false,
+                };
+                match self.ctx.script_engine.run_script_streaming(
+                    &target,
+                    &opts,
+                    self.ctx.syscall_executor.as_ref(),
+                    self.ctx.llm_engine.as_ref(),
+                    self.ctx.reflex.as_ref(),
+                    Some(self.ctx.system_control.as_ref()),
+                    |_| {},
+                ) {
+                    ScriptRunOutcome::Completed(rep) => ReplOutcome::text(rep.transcript),
+                    ScriptRunOutcome::Failed { report, .. } => ReplOutcome::text(report.transcript),
+                }
             }
         }
     }
@@ -1456,5 +1655,65 @@ mod tests {
         assert!(rb_out
             .output
             .contains("[reply] Reverted eth0 link change after failed probe.\n"));
+    }
+
+    #[test]
+    fn repl_script_save_history_check_compile_and_run_e2e() {
+        let tmp = std::env::temp_dir().join(format!(
+            "svc0-repl-scripts-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let exec = Arc::new(MockSyscallExecutor::new());
+        let llm = Arc::new(MockLlmEngine::new(SysAdminTool::GetMemoryStats));
+        let reflex = Arc::new(MockReflexController::new());
+        let sys = Arc::new(MockSystemControl::new());
+        let script_engine = Arc::new(ScriptEngine::new(ScriptEngineConfig {
+            root_dir: tmp.clone(),
+        }));
+        let ctx = Arc::new(ConsoleContext::with_script_engine(
+            exec.clone(),
+            llm,
+            reflex,
+            sys,
+            script_engine,
+        ));
+        let mut repl = ReplSession::new(ctx);
+
+        // Run a plain-English turn, then export session history into a `.svc0` script!
+        let _ = repl.handle_line("check free memory");
+        let saved = repl.handle_line("!script save-history mem-audit 1");
+        assert_eq!(saved.exit_code(), 0, "{}", saved.output);
+        assert!(saved.output.contains("saved /data/scripts/mem-audit.svc0"));
+
+        let chk = repl.handle_line("!script check mem-audit");
+        assert_eq!(chk.exit_code(), 0, "{}", chk.output);
+        assert!(chk.output.contains("[ok] script check"));
+
+        let comp = repl.handle_line("!script compile mem-audit");
+        assert_eq!(comp.exit_code(), 0, "{}", comp.output);
+        assert!(comp.output.contains("compiled 'mem-audit'"));
+
+        let run_out = repl.handle_line("!script run mem-audit");
+        assert_eq!(run_out.exit_code(), 0, "{}", run_out.output);
+        assert!(run_out.output.contains("locked Tier-0 fast path"));
+        assert!(run_out.output.contains("[ok] get_memory_stats"));
+
+        // Verify Tier-0 !gpio and !i2c dispatch cleanly
+        for cmd in [
+            "!gpio info",
+            "!gpio set 4 high",
+            "!gpio read 4",
+            "!i2c scan 1",
+            "!i2c write 1 0x76 0xF4 0x27",
+            "!i2c read 1 0x76 0xD0 1",
+        ] {
+            let r = repl.handle_line(cmd);
+            assert_eq!(r.exit_code(), 0, "failed on {cmd}: {}", r.output);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1,0 +1,441 @@
+//! Reactive IoT automation scheduler (`@trigger boot`, `@trigger every`, `@trigger on`)
+//! and headless Raspberry Pi 5 `/boot/firstboot.svc0` SD-card provisioner.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use abi_contract::{
+    KernelEvent, LlmConstrainedEngine, ReflexController, SysAdminTool, SyscallExecutor,
+    SystemControl, ToolOutput,
+};
+use tokio::sync::{broadcast, watch};
+
+use crate::ast::{GpioEdge, TriggerSpec};
+use crate::interp::{RunOptions, ScriptEngine, ScriptRunOutcome};
+use crate::parser::{parse_script, sha256_hex};
+
+/// Handle stopping background reactive IoT script tasks cleanly on PID 1 shutdown.
+pub struct ScriptSchedulerHandle {
+    stop_tx: watch::Sender<bool>,
+}
+
+impl ScriptSchedulerHandle {
+    pub fn stop(&self) {
+        let _ = self.stop_tx.send(true);
+    }
+}
+
+impl Drop for ScriptSchedulerHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Import and execute `/boot/firstboot.svc0` once if present on the FAT32 `BOOTFS` partition
+/// and its SHA-256 differs from `/var/lib/svc0/firstboot.sha256`.
+pub fn run_firstboot_if_needed(
+    engine: &Arc<ScriptEngine>,
+    executor: &dyn SyscallExecutor,
+    llm_engine: &dyn LlmConstrainedEngine,
+    reflex: &dyn ReflexController,
+    system_control: Option<&dyn SystemControl>,
+) -> Option<Result<String, String>> {
+    let root = engine.root_dir();
+    let boot_script = if root == Path::new("/") {
+        PathBuf::from("/boot/firstboot.svc0")
+    } else {
+        root.join("boot/firstboot.svc0")
+    };
+    if !boot_script.is_file() {
+        return None;
+    }
+
+    let src = match fs::read_to_string(&boot_script) {
+        Ok(s) => s,
+        Err(e) => return Some(Err(format!("failed reading /boot/firstboot.svc0: {e}"))),
+    };
+    let sha = sha256_hex(src.as_bytes());
+
+    let marker_path = if root == Path::new("/") {
+        PathBuf::from("/var/lib/svc0/firstboot.sha256")
+    } else {
+        root.join("var/lib/svc0/firstboot.sha256")
+    };
+    if let Ok(done_sha) = fs::read_to_string(&marker_path) {
+        if done_sha.trim() == sha {
+            return None;
+        }
+    }
+
+    let etc_copy = if root == Path::new("/") {
+        PathBuf::from("/etc/svc0/scripts/firstboot.svc0")
+    } else {
+        root.join("etc/svc0/scripts/firstboot.svc0")
+    };
+    if let Some(parent) = etc_copy.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(&etc_copy, src.as_bytes());
+
+    let opts = RunOptions {
+        args: Vec::new(),
+        dry_run: false,
+        force_rollback_policy: false,
+        caller_auto_approve: false,
+        interactive_session: false,
+        verbose: false,
+        auto_cache_lockfile: true,
+    };
+
+    match engine.run_script_streaming(
+        "/etc/svc0/scripts/firstboot.svc0",
+        &opts,
+        executor,
+        llm_engine,
+        reflex,
+        system_control,
+        |_| {},
+    ) {
+        ScriptRunOutcome::Completed(rep) => {
+            if let Some(parent) = marker_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(&marker_path, format!("{sha}\n"));
+            Some(Ok(format!(
+                "completed /boot/firstboot.svc0 ({} step(s), sha256={}..)",
+                rep.steps_executed,
+                &sha[..12]
+            )))
+        }
+        ScriptRunOutcome::Failed { error, .. } => Some(Err(format!(
+            "/boot/firstboot.svc0 failed: {error}"
+        ))),
+    }
+}
+
+/// Spawn the non-overlapping async IoT trigger scheduler onto `rt`.
+pub fn spawn_script_scheduler(
+    rt: &tokio::runtime::Handle,
+    engine: Arc<ScriptEngine>,
+    executor: Arc<dyn SyscallExecutor>,
+    llm_engine: Arc<dyn LlmConstrainedEngine>,
+    reflex: Arc<dyn ReflexController>,
+    system_control: Arc<dyn SystemControl>,
+    mut event_rx: broadcast::Receiver<KernelEvent>,
+) -> ScriptSchedulerHandle {
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+
+    rt.spawn(async move {
+        // 1. Run `/boot/firstboot.svc0` + `@trigger boot` scripts on a blocking worker thread.
+        {
+            let eng = Arc::clone(&engine);
+            let ex = Arc::clone(&executor);
+            let llm = Arc::clone(&llm_engine);
+            let rf = Arc::clone(&reflex);
+            let sc = Arc::clone(&system_control);
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(res) =
+                    run_firstboot_if_needed(&eng, ex.as_ref(), llm.as_ref(), rf.as_ref(), Some(sc.as_ref()))
+                {
+                    match res {
+                        Ok(msg) => eprintln!("[firstboot] {msg}"),
+                        Err(err) => eprintln!("[firstboot] WARN: {err}"),
+                    }
+                }
+                run_matching_boot_scripts(&eng, ex.as_ref(), llm.as_ref(), rf.as_ref(), sc.as_ref());
+            })
+            .await;
+        }
+
+        let active_runs: Arc<std::sync::Mutex<BTreeSet<String>>> =
+            Arc::new(std::sync::Mutex::new(BTreeSet::new()));
+        let mut next_every_due: BTreeMap<String, Instant> = BTreeMap::new();
+        let mut last_reactive_fire: BTreeMap<String, Instant> = BTreeMap::new();
+        let mut prev_gpio_levels: BTreeMap<(u8, u8), bool> = BTreeMap::new();
+
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                ev_res = event_rx.recv() => {
+                    match ev_res {
+                        Ok(ev) => {
+                            let candidates = collect_enabled_triggered_scripts(&engine);
+                            let now = Instant::now();
+                            for (name, vpath, trig, cooldown_ms) in candidates {
+                                if kernel_event_matches(&trig, &ev)
+                                    && cooldown_ready(&last_reactive_fire, &name, cooldown_ms, now)
+                                {
+                                    last_reactive_fire.insert(name.clone(), now);
+                                    dispatch_background_run(
+                                        &name,
+                                        &vpath,
+                                        false,
+                                        &active_runs,
+                                        &engine,
+                                        &executor,
+                                        &llm_engine,
+                                        &reflex,
+                                        &system_control,
+                                    );
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                _ = tick.tick() => {
+                    let candidates = collect_enabled_triggered_scripts(&engine);
+                    let now = Instant::now();
+
+                    for (name, vpath, trig, cooldown_ms) in candidates {
+                        match trig {
+                            TriggerSpec::Every { interval_ms } => {
+                                let interval = Duration::from_millis(interval_ms);
+                                let due = *next_every_due
+                                    .entry(name.clone())
+                                    .or_insert_with(|| now + interval);
+                                if now >= due {
+                                    next_every_due.insert(name.clone(), now + interval);
+                                    dispatch_background_run(
+                                        &name,
+                                        &vpath,
+                                        true,
+                                        &active_runs,
+                                        &engine,
+                                        &executor,
+                                        &llm_engine,
+                                        &reflex,
+                                        &system_control,
+                                    );
+                                }
+                            }
+                            TriggerSpec::OnThermal { min_millicelsius } => {
+                                if !cooldown_ready(&last_reactive_fire, &name, cooldown_ms, now) {
+                                    continue;
+                                }
+                                let res = executor.execute(&SysAdminTool::GetHardwareTelemetry);
+                                if let Some(ToolOutput::Hardware(hw)) = res.output {
+                                    if hw.thermal_millicelsius.iter().any(|(_, mc)| *mc >= min_millicelsius) {
+                                        last_reactive_fire.insert(name.clone(), now);
+                                        dispatch_background_run(
+                                            &name,
+                                            &vpath,
+                                            false,
+                                            &active_runs,
+                                            &engine,
+                                            &executor,
+                                            &llm_engine,
+                                            &reflex,
+                                            &system_control,
+                                        );
+                                    }
+                                }
+                            }
+                            TriggerSpec::OnGpio { chip, pin, edge } => {
+                                let res = executor.execute(&SysAdminTool::GpioRead { chip, pin });
+                                let Some(ToolOutput::GpioValue(gv)) = res.output else {
+                                    continue;
+                                };
+                                let key = (gv.chip, gv.pin);
+                                let prev = prev_gpio_levels.insert(key, gv.high);
+                                let matched = match edge {
+                                    GpioEdge::High => gv.high,
+                                    GpioEdge::Low => !gv.high,
+                                    GpioEdge::Rising => prev == Some(false) && gv.high,
+                                    GpioEdge::Falling => prev == Some(true) && !gv.high,
+                                };
+                                if matched && cooldown_ready(&last_reactive_fire, &name, cooldown_ms, now) {
+                                    last_reactive_fire.insert(name.clone(), now);
+                                    dispatch_background_run(
+                                        &name,
+                                        &vpath,
+                                        false,
+                                        &active_runs,
+                                        &engine,
+                                        &executor,
+                                        &llm_engine,
+                                        &reflex,
+                                        &system_control,
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    ScriptSchedulerHandle { stop_tx }
+}
+
+fn run_matching_boot_scripts(
+    engine: &Arc<ScriptEngine>,
+    executor: &dyn SyscallExecutor,
+    llm_engine: &dyn LlmConstrainedEngine,
+    reflex: &dyn ReflexController,
+    system_control: &dyn SystemControl,
+) {
+    for (name, vpath, trig, _) in collect_enabled_triggered_scripts(engine) {
+        if matches!(trig, TriggerSpec::Boot) {
+            let opts = RunOptions {
+                args: Vec::new(),
+                dry_run: false,
+                force_rollback_policy: false,
+                caller_auto_approve: false,
+                interactive_session: false,
+                verbose: false,
+                auto_cache_lockfile: true,
+            };
+            let _ = engine.run_script_streaming(
+                &vpath,
+                &opts,
+                executor,
+                llm_engine,
+                reflex,
+                Some(system_control),
+                |_| {},
+            );
+            engine.append_log(&name, "executed @trigger boot");
+        }
+    }
+}
+
+fn collect_enabled_triggered_scripts(
+    engine: &ScriptEngine,
+) -> Vec<(String, String, TriggerSpec, u64)> {
+    let Ok(summaries) = engine.list_scripts() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for s in summaries {
+        if !s.enabled || s.trigger.is_none() || s.path.starts_with("/boot/") {
+            continue;
+        }
+        if let Ok((vpath, src)) = engine.read_script_source(&s.path) {
+            if let Ok(parsed) = parse_script(&src) {
+                if let Some(trig) = parsed.trigger {
+                    out.push((s.name, vpath, trig, parsed.cooldown_ms));
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn kernel_event_matches(trig: &TriggerSpec, ev: &KernelEvent) -> bool {
+    match (trig, ev) {
+        (
+            TriggerSpec::OnPsi {
+                resource: r_want,
+                min_avg10,
+            },
+            KernelEvent::PsiSpike {
+                resource: r_got,
+                some_avg10,
+                ..
+            },
+        ) => r_want == r_got && *some_avg10 >= *min_avg10,
+        (
+            TriggerSpec::OnUevent { action, subsystem },
+            KernelEvent::Uevent {
+                action: ev_act,
+                subsystem: ev_sub,
+                ..
+            },
+        ) => {
+            let act_ok = action
+                .as_ref()
+                .map_or(true, |a| a.eq_ignore_ascii_case(ev_act));
+            let sub_ok = subsystem
+                .as_ref()
+                .map_or(true, |s| s.eq_ignore_ascii_case(ev_sub));
+            act_ok && sub_ok
+        }
+        (TriggerSpec::OnKmsg { contains }, KernelEvent::KernelLogAlert { message, .. }) => {
+            message
+                .to_ascii_lowercase()
+                .contains(&contains.to_ascii_lowercase())
+        }
+        _ => false,
+    }
+}
+
+fn cooldown_ready(
+    last_map: &BTreeMap<String, Instant>,
+    name: &str,
+    cooldown_ms: u64,
+    now: Instant,
+) -> bool {
+    match last_map.get(name) {
+        Some(&prev) => now.saturating_duration_since(prev) >= Duration::from_millis(cooldown_ms),
+        None => true,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_background_run(
+    name: &str,
+    vpath: &str,
+    auto_cache_lockfile: bool,
+    active_runs: &Arc<std::sync::Mutex<BTreeSet<String>>>,
+    engine: &Arc<ScriptEngine>,
+    executor: &Arc<dyn SyscallExecutor>,
+    llm_engine: &Arc<dyn LlmConstrainedEngine>,
+    reflex: &Arc<dyn ReflexController>,
+    system_control: &Arc<dyn SystemControl>,
+) {
+    {
+        let Ok(mut guard) = active_runs.lock() else {
+            return;
+        };
+        if !guard.insert(name.to_string()) {
+            return;
+        }
+    }
+
+    let name_owned = name.to_string();
+    let vpath_owned = vpath.to_string();
+    let active = Arc::clone(active_runs);
+    let eng = Arc::clone(engine);
+    let ex = Arc::clone(executor);
+    let llm = Arc::clone(llm_engine);
+    let rf = Arc::clone(reflex);
+    let sc = Arc::clone(system_control);
+
+    tokio::task::spawn_blocking(move || {
+        let opts = RunOptions {
+            args: Vec::new(),
+            dry_run: false,
+            force_rollback_policy: false,
+            caller_auto_approve: false,
+            interactive_session: false,
+            verbose: false,
+            auto_cache_lockfile,
+        };
+        let _ = eng.run_script_streaming(
+            &vpath_owned,
+            &opts,
+            ex.as_ref(),
+            llm.as_ref(),
+            rf.as_ref(),
+            Some(sc.as_ref()),
+            |_| {},
+        );
+        if let Ok(mut guard) = active.lock() {
+            guard.remove(&name_owned);
+        }
+    });
+}

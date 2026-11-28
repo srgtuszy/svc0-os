@@ -18,6 +18,8 @@ if [[ -n "$COMMON_GIT_DIR" ]]; then
     MAIN_REPO_ROOT="$(cd "$COMMON_GIT_DIR/.." && pwd)"
     if [[ "$MAIN_REPO_ROOT" != "$REPO_ROOT" && -d "$MAIN_REPO_ROOT" ]]; then
         EXTRA_MOUNTS+=(-v "$MAIN_REPO_ROOT:$MAIN_REPO_ROOT")
+    elif [[ "$COMMON_GIT_DIR" != "$REPO_ROOT/.git" && -d "$COMMON_GIT_DIR" ]]; then
+        EXTRA_MOUNTS+=(-v "$COMMON_GIT_DIR:$COMMON_GIT_DIR")
     fi
 fi
 

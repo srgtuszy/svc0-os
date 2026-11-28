@@ -228,6 +228,48 @@ pub enum SysAdminTool {
         #[serde(default)]
         psk: Option<String>,
     },
+    /// List available GPIO character-device controllers (`/dev/gpiochip*`), labels, and line counts.
+    GpioInfo,
+    /// Read digital logic level (`high`/`low`) from a GPIO pin (`chip` defaults to RPi5 RP1 header).
+    GpioRead {
+        #[serde(default)]
+        chip: Option<u8>,
+        pin: u8,
+    },
+    /// Drive a GPIO output line `high` (`true`) or `low` (`false`) with `StateSnapshot` rollback.
+    GpioWrite {
+        #[serde(default)]
+        chip: Option<u8>,
+        pin: u8,
+        high: bool,
+    },
+    /// Scan 7-bit peripheral addresses (`0x08..=0x77`) on `/dev/i2c-<bus>`.
+    I2cScan {
+        bus: u8,
+    },
+    /// Read `1..=32` bytes starting at `reg` from 7-bit I2C peripheral `addr` on `/dev/i2c-<bus>`.
+    I2cReadReg {
+        bus: u8,
+        addr: u8,
+        reg: u8,
+        #[serde(default)]
+        len: Option<u8>,
+    },
+    /// Write a single byte `value` to `reg` on 7-bit I2C peripheral `addr` with rollback snapshot.
+    I2cWriteReg {
+        bus: u8,
+        addr: u8,
+        reg: u8,
+        value: u8,
+    },
+    /// List `.svc0` automation scripts across `/data/scripts`, `/etc/svc0/scripts`, and `/boot`.
+    ListScripts,
+    /// Execute a `.svc0` script by name or path with optional `key=value` parameters.
+    RunScript {
+        script: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
 }
 
 /// Multi-step conversational agent turn decision constrained by `AgentDecisionMasker`.
@@ -333,6 +375,14 @@ impl SysAdminTool {
             Self::GetWifiStatus => "get_wifi_status",
             Self::ScanWifiNetworks => "scan_wifi_networks",
             Self::ConnectWifi { .. } => "connect_wifi",
+            Self::GpioInfo => "gpio_info",
+            Self::GpioRead { .. } => "gpio_read",
+            Self::GpioWrite { .. } => "gpio_write",
+            Self::I2cScan { .. } => "i2c_scan",
+            Self::I2cReadReg { .. } => "i2c_read_reg",
+            Self::I2cWriteReg { .. } => "i2c_write_reg",
+            Self::ListScripts => "list_scripts",
+            Self::RunScript { .. } => "run_script",
         }
     }
 
@@ -352,7 +402,13 @@ impl SysAdminTool {
             | Self::ReadServiceLogs { .. }
             | Self::ReadConfigFile { .. }
             | Self::GetWifiStatus
-            | Self::ScanWifiNetworks => ToolSafetyClass::ReadOnly,
+            | Self::ScanWifiNetworks
+            | Self::GpioInfo
+            | Self::GpioRead { .. }
+            | Self::I2cScan { .. }
+            | Self::I2cReadReg { .. }
+            | Self::ListScripts
+            | Self::RunScript { .. } => ToolSafetyClass::ReadOnly,
 
             Self::SetLinkState { .. }
             | Self::SetCpuGovernor { .. }
@@ -360,7 +416,9 @@ impl SysAdminTool {
             | Self::InstallPackage { .. }
             | Self::UpsertService { .. }
             | Self::WriteManagedFile { .. }
-            | Self::ConnectWifi { .. } => ToolSafetyClass::Reversible,
+            | Self::ConnectWifi { .. }
+            | Self::GpioWrite { .. }
+            | Self::I2cWriteReg { .. } => ToolSafetyClass::Reversible,
 
             Self::ControlService { action, .. } => match action {
                 ServiceAction::Start | ServiceAction::Restart => ToolSafetyClass::Reversible,
@@ -493,6 +551,66 @@ impl SysAdminTool {
                 }
                 Ok(())
             }
+            Self::GpioRead { chip, pin } | Self::GpioWrite { chip, pin, .. } => {
+                if chip.unwrap_or(0) > 15 {
+                    return Err(ContractValidationError::InvalidGpioSpec(format!(
+                        "GPIO chip index {} out of bounds (0..=15)",
+                        chip.unwrap_or(0)
+                    )));
+                }
+                if *pin > 63 {
+                    return Err(ContractValidationError::InvalidGpioSpec(format!(
+                        "GPIO pin offset {pin} out of bounds (0..=63)"
+                    )));
+                }
+                Ok(())
+            }
+            Self::I2cScan { bus } => {
+                if *bus > 15 {
+                    return Err(ContractValidationError::InvalidI2cSpec(format!(
+                        "I2C bus {bus} out of bounds (0..=15)"
+                    )));
+                }
+                Ok(())
+            }
+            Self::I2cReadReg {
+                bus,
+                addr,
+                len,
+                ..
+            } => {
+                if *bus > 15 {
+                    return Err(ContractValidationError::InvalidI2cSpec(format!(
+                        "I2C bus {bus} out of bounds (0..=15)"
+                    )));
+                }
+                if !(0x08..=0x77).contains(addr) {
+                    return Err(ContractValidationError::InvalidI2cSpec(format!(
+                        "I2C 7-bit address 0x{addr:02x} out of valid peripheral range (0x08..=0x77)"
+                    )));
+                }
+                let n = len.unwrap_or(1);
+                if !(1..=32).contains(&n) {
+                    return Err(ContractValidationError::InvalidI2cSpec(format!(
+                        "I2C read length {n} out of bounds (1..=32)"
+                    )));
+                }
+                Ok(())
+            }
+            Self::I2cWriteReg { bus, addr, .. } => {
+                if *bus > 15 {
+                    return Err(ContractValidationError::InvalidI2cSpec(format!(
+                        "I2C bus {bus} out of bounds (0..=15)"
+                    )));
+                }
+                if !(0x08..=0x77).contains(addr) {
+                    return Err(ContractValidationError::InvalidI2cSpec(format!(
+                        "I2C 7-bit address 0x{addr:02x} out of valid peripheral range (0x08..=0x77)"
+                    )));
+                }
+                Ok(())
+            }
+            Self::RunScript { script, args } => validate_script_invocation(script, args),
             _ => Ok(()),
         }
     }
@@ -538,6 +656,77 @@ fn validate_binary_and_args(
     Ok(())
 }
 
+/// Validate `.svc0` script target identifier or managed script path and `key=value` parameters.
+pub fn validate_script_invocation(
+    script: &str,
+    args: &[String],
+) -> Result<(), ContractValidationError> {
+    if script.is_empty() || script.len() > 256 || script.contains("..") || script.contains('\0') {
+        return Err(ContractValidationError::InvalidScriptSpec(format!(
+            "invalid script name or path '{script}'"
+        )));
+    }
+    if script.starts_with('/') {
+        let allowed_script_prefix = script.starts_with("/data/scripts/")
+            || script.starts_with("/etc/svc0/scripts/")
+            || script.starts_with("/boot/");
+        if !allowed_script_prefix
+            || !script.ends_with(".svc0")
+            || !script
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-'))
+        {
+            return Err(ContractValidationError::InvalidScriptSpec(format!(
+                "script path '{script}' must reside under /data/scripts/, /etc/svc0/scripts/, or /boot/ and end with .svc0"
+            )));
+        }
+    } else {
+        let first = script.as_bytes()[0];
+        if !(first.is_ascii_alphanumeric() || first == b'_')
+            || !script
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+            || script.len() > 64
+        {
+            return Err(ContractValidationError::InvalidScriptSpec(format!(
+                "invalid script identifier '{script}'"
+            )));
+        }
+    }
+
+    if args.len() > MAX_BINARY_ARGS {
+        return Err(ContractValidationError::TooManyBinaryArgs(args.len()));
+    }
+    for arg in args {
+        if arg.is_empty()
+            || arg.len() > 256
+            || arg.contains('\0')
+            || arg.contains('\r')
+            || arg.contains('\n')
+            || arg.contains("..")
+        {
+            return Err(ContractValidationError::InvalidScriptSpec(format!(
+                "invalid script argument '{arg}'"
+            )));
+        }
+        let Some((k, _v)) = arg.split_once('=') else {
+            return Err(ContractValidationError::InvalidScriptSpec(format!(
+                "script argument '{arg}' must have key=value format"
+            )));
+        };
+        if k.is_empty()
+            || k.len() > 32
+            || !(k.as_bytes()[0].is_ascii_alphabetic() || k.as_bytes()[0] == b'_')
+            || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(ContractValidationError::InvalidScriptSpec(format!(
+                "invalid script parameter name '{k}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ContractValidationError {
     #[error("refusing to signal protected process pid={0} (PID 0/1 is immutable)")]
@@ -566,6 +755,12 @@ pub enum ContractValidationError {
     InvalidFileContent(String),
     #[error("invalid Wi-Fi configuration: {0}")]
     InvalidWifiConfig(String),
+    #[error("invalid GPIO specification: {0}")]
+    InvalidGpioSpec(String),
+    #[error("invalid I2C specification: {0}")]
+    InvalidI2cSpec(String),
+    #[error("invalid script invocation: {0}")]
+    InvalidScriptSpec(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -711,6 +906,60 @@ pub struct WifiStatusInfo {
     pub ipv4_addrs: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpioChipSummary {
+    pub chip: u8,
+    pub name: String,
+    pub label: String,
+    pub lines: u32,
+    pub is_rpi_header: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpioLineValue {
+    pub chip: u8,
+    pub pin: u8,
+    pub high: bool,
+    pub backend: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct I2cScanReport {
+    pub bus: u8,
+    pub detected_addrs: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct I2cRegData {
+    pub bus: u8,
+    pub addr: u8,
+    pub reg: u8,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptSummary {
+    pub name: String,
+    pub path: String,
+    pub description: String,
+    pub params: Vec<String>,
+    pub trigger: Option<String>,
+    pub enabled: bool,
+    pub locked: bool,
+    pub bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptRunReport {
+    pub script: String,
+    pub path: String,
+    pub steps_executed: usize,
+    pub steps_total: usize,
+    pub used_lockfile: bool,
+    pub rolled_back: bool,
+    pub transcript: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum ToolOutput {
@@ -728,6 +977,12 @@ pub enum ToolOutput {
     FileContent(ManagedFileContent),
     WifiStatus(WifiStatusInfo),
     WifiScan(Vec<WifiNetworkInfo>),
+    GpioChips(Vec<GpioChipSummary>),
+    GpioValue(GpioLineValue),
+    I2cBusScan(I2cScanReport),
+    I2cData(I2cRegData),
+    Scripts(Vec<ScriptSummary>),
+    ScriptRun(ScriptRunReport),
     Mutated { summary: String },
 }
 
@@ -906,6 +1161,79 @@ impl ToolResult {
                     format!("{} Wi-Fi network(s): {}", nets.len(), top.join(", "))
                 }
             }
+            Some(ToolOutput::GpioChips(chips)) => {
+                if chips.is_empty() {
+                    "no GPIO controllers detected".to_string()
+                } else {
+                    let items: Vec<String> = chips
+                        .iter()
+                        .map(|c| {
+                            format!(
+                                "gpiochip{}({}, {} lines{})",
+                                c.chip,
+                                c.label,
+                                c.lines,
+                                if c.is_rpi_header { ", RPi header" } else { "" }
+                            )
+                        })
+                        .collect();
+                    format!("{} GPIO chip(s): {}", chips.len(), items.join(", "))
+                }
+            }
+            Some(ToolOutput::GpioValue(gv)) => format!(
+                "gpiochip{} line {} = {} ({})",
+                gv.chip,
+                gv.pin,
+                if gv.high { "HIGH (1)" } else { "LOW (0)" },
+                gv.backend
+            ),
+            Some(ToolOutput::I2cBusScan(scan)) => {
+                if scan.detected_addrs.is_empty() {
+                    format!("i2c-{} scan: 0 devices responded", scan.bus)
+                } else {
+                    let hex: Vec<String> = scan
+                        .detected_addrs
+                        .iter()
+                        .map(|a| format!("0x{a:02x}"))
+                        .collect();
+                    format!(
+                        "i2c-{} scan: {} device(s) at {}",
+                        scan.bus,
+                        hex.len(),
+                        hex.join(", ")
+                    )
+                }
+            }
+            Some(ToolOutput::I2cData(d)) => {
+                let hex: Vec<String> = d.bytes.iter().map(|b| format!("0x{b:02x}")).collect();
+                format!(
+                    "i2c-{} 0x{:02x} reg 0x{:02x} ({} B): {}",
+                    d.bus,
+                    d.addr,
+                    d.reg,
+                    d.bytes.len(),
+                    hex.join(" ")
+                )
+            }
+            Some(ToolOutput::Scripts(scripts)) => {
+                if scripts.is_empty() {
+                    "no .svc0 scripts found".to_string()
+                } else {
+                    let items: Vec<String> = scripts
+                        .iter()
+                        .take(8)
+                        .map(|s| {
+                            let trig = s.trigger.as_deref().unwrap_or("manual");
+                            format!("{}({}{})", s.name, trig, if s.locked { ",locked" } else { "" })
+                        })
+                        .collect();
+                    format!("{} script(s): {}", scripts.len(), items.join(", "))
+                }
+            }
+            Some(ToolOutput::ScriptRun(rep)) => format!(
+                "script '{}' executed {}/{} step(s) (lockfile={}, rolled_back={})",
+                rep.script, rep.steps_executed, rep.steps_total, rep.used_lockfile, rep.rolled_back
+            ),
             Some(ToolOutput::Mutated { summary }) => summary.clone(),
             None => format!("{} succeeded", self.tool_name),
         }
@@ -1143,6 +1471,101 @@ impl fmt::Display for ToolResult {
                     }
                 }
             }
+            Some(ToolOutput::GpioChips(chips)) => {
+                if chips.is_empty() {
+                    writeln!(f, "  (no GPIO controllers detected)")?;
+                } else {
+                    writeln!(
+                        f,
+                        "  {:<10} {:<16} {:<24} {:>6}  HEADER",
+                        "CHIP", "NAME", "LABEL", "LINES"
+                    )?;
+                    for c in chips {
+                        writeln!(
+                            f,
+                            "  gpiochip{:<2} {:<16} {:<24} {:>6}  {}",
+                            c.chip,
+                            c.name,
+                            c.label,
+                            c.lines,
+                            if c.is_rpi_header { "rpi-40pin" } else { "-" }
+                        )?;
+                    }
+                }
+            }
+            Some(ToolOutput::GpioValue(gv)) => {
+                writeln!(
+                    f,
+                    "  gpiochip{} pin {} = {} ({}) [{}]",
+                    gv.chip,
+                    gv.pin,
+                    if gv.high { 1 } else { 0 },
+                    if gv.high { "HIGH" } else { "LOW" },
+                    gv.backend
+                )?;
+            }
+            Some(ToolOutput::I2cBusScan(scan)) => {
+                if scan.detected_addrs.is_empty() {
+                    writeln!(f, "  i2c-{}: (no devices responded on 0x08..=0x77)", scan.bus)?;
+                } else {
+                    let hex: Vec<String> = scan
+                        .detected_addrs
+                        .iter()
+                        .map(|a| format!("0x{a:02x}"))
+                        .collect();
+                    writeln!(f, "  i2c-{}: {}", scan.bus, hex.join(" "))?;
+                }
+            }
+            Some(ToolOutput::I2cData(d)) => {
+                let hex: Vec<String> = d.bytes.iter().map(|b| format!("0x{b:02x}")).collect();
+                writeln!(
+                    f,
+                    "  i2c-{} @ 0x{:02x} reg 0x{:02x}: [{}]",
+                    d.bus,
+                    d.addr,
+                    d.reg,
+                    hex.join(", ")
+                )?;
+            }
+            Some(ToolOutput::Scripts(scripts)) => {
+                if scripts.is_empty() {
+                    writeln!(f, "  (no .svc0 scripts installed)")?;
+                } else {
+                    writeln!(
+                        f,
+                        "  {:<20} {:<18} {:<7} {:<6}  PATH & DESCRIPTION",
+                        "SCRIPT", "TRIGGER", "ENABLED", "LOCKED"
+                    )?;
+                    for s in scripts {
+                        let trig = s.trigger.as_deref().unwrap_or("manual");
+                        writeln!(
+                            f,
+                            "  {:<20} {:<18} {:<7} {:<6}  {} — {}",
+                            s.name,
+                            trig,
+                            if s.enabled { "yes" } else { "no" },
+                            if s.locked { "yes" } else { "no" },
+                            s.path,
+                            s.description
+                        )?;
+                    }
+                }
+            }
+            Some(ToolOutput::ScriptRun(rep)) => {
+                writeln!(
+                    f,
+                    "  script={} path={} steps={}/{} lockfile={} rolled_back={}",
+                    rep.script,
+                    rep.path,
+                    rep.steps_executed,
+                    rep.steps_total,
+                    rep.used_lockfile,
+                    rep.rolled_back
+                )?;
+                for line in rep.transcript.lines() {
+                    writeln!(f, "  {line}")?;
+                }
+            }
             Some(ToolOutput::Mutated { summary }) => {
                 writeln!(f, "  {summary}")?;
             }
@@ -1259,6 +1682,17 @@ pub enum StateSnapshot {
         interface: String,
         previous_conf: Option<Vec<u8>>,
         was_service_running: bool,
+    },
+    GpioLine {
+        chip: u8,
+        pin: u8,
+        previous_high: Option<bool>,
+    },
+    I2cRegister {
+        bus: u8,
+        addr: u8,
+        reg: u8,
+        previous_value: Option<u8>,
     },
 }
 

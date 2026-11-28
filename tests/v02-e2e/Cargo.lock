@@ -191,6 +191,7 @@ dependencies = [
  "libc",
  "rand 0.10.4",
  "rustix 0.38.44",
+ "script-engine",
  "serde",
  "serde_json",
  "sunset",
@@ -1173,6 +1174,18 @@ dependencies = [
  "quote",
  "serde_derive_internals",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "script-engine"
+version = "0.2.0"
+dependencies = [
+ "abi-contract",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

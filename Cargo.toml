@@ -6,6 +6,7 @@ members = [
     "crates/pkg-manager",
     "crates/svc-supervisor",
     "crates/llm-harness",
+    "crates/script-engine",
     "crates/console-io",
     "crates/kernel-reflex",
     "crates/pid1-init",
@@ -23,6 +24,7 @@ syscall-tools = { path = "crates/syscall-tools" }
 pkg-manager = { path = "crates/pkg-manager" }
 svc-supervisor = { path = "crates/svc-supervisor" }
 llm-harness = { path = "crates/llm-harness" }
+script-engine = { path = "crates/script-engine" }
 console-io = { path = "crates/console-io" }
 kernel-reflex = { path = "crates/kernel-reflex" }
 

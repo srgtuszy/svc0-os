@@ -4,9 +4,11 @@
 
 use crate::wifi::WifiManager;
 use abi_contract::{
-    ProcessSummary, StateSnapshot, SysAdminTool, SyscallExecutor, ToolOutput, ToolResult,
+    LlmConstrainedEngine, ProcessSummary, ReflexController, StateSnapshot, SysAdminTool,
+    SyscallExecutor, ToolOutput, ToolResult,
 };
 use pkg_manager::ApkPackageManager;
+use script_engine::{execute_script_tool, ScriptEngine};
 use std::sync::Arc;
 use std::time::Instant;
 use svc_supervisor::ServiceSupervisor;
@@ -17,6 +19,9 @@ pub struct CompositeSyscallExecutor {
     pkg: Arc<ApkPackageManager>,
     supervisor: Arc<ServiceSupervisor>,
     wifi: Arc<WifiManager>,
+    script_engine: Arc<ScriptEngine>,
+    llm_engine: Arc<dyn LlmConstrainedEngine>,
+    reflex: Arc<dyn ReflexController>,
 }
 
 impl CompositeSyscallExecutor {
@@ -25,12 +30,18 @@ impl CompositeSyscallExecutor {
         pkg: Arc<ApkPackageManager>,
         supervisor: Arc<ServiceSupervisor>,
         wifi: Arc<WifiManager>,
+        script_engine: Arc<ScriptEngine>,
+        llm_engine: Arc<dyn LlmConstrainedEngine>,
+        reflex: Arc<dyn ReflexController>,
     ) -> Self {
         Self {
             kernel,
             pkg,
             supervisor,
             wifi,
+            script_engine,
+            llm_engine,
+            reflex,
         }
     }
 
@@ -92,6 +103,14 @@ impl CompositeSyscallExecutor {
                 self.wifi
                     .connect(&self.supervisor, ssid, psk.as_deref())
                     .map(|summary| ToolOutput::Mutated { summary }),
+            ),
+            SysAdminTool::ListScripts | SysAdminTool::RunScript { .. } => execute_script_tool(
+                &self.script_engine,
+                tool,
+                self,
+                self.llm_engine.as_ref(),
+                self.reflex.as_ref(),
+                None,
             ),
             _ => None,
         }

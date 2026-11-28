@@ -67,11 +67,96 @@ impl NfaBuilder {
     }
 
     /// JSON bounded unsigned integer:
+    /// - `chip` / `bus`: `0..=15`
+    /// - `pin`: `0..=63`
+    /// - `addr`: `8..=119` (`0x08..=0x77` 7-bit I2C slave addresses)
+    /// - `reg` / `value`: `0..=255` (`u8`)
+    /// - `len`: `1..=32` (`I2cReadReg` byte count)
     /// - `mtu`: exact IPv4/Ethernet bounds `68..=65535`
     /// - `port`: exact TCP/UDP port bounds `1..=65535`
     /// - `min_two` (`pid`): `2..=999_999_999` (rejects protected PIDs 0/1 and `u32` overflow)
     /// - default (`limit`, `lines`): `0..=999_999_999`
     fn add_uint(&mut self, from: usize, field_name: &str, min_two: bool) -> usize {
+        if field_name == "chip" || field_name == "bus" {
+            let end = self.new_state();
+            // 0..=9
+            self.add_bytes(from, b"0123456789", end);
+            // 10..=15
+            let d1 = self.new_state();
+            self.add_byte(from, b'1', d1);
+            self.add_bytes(d1, b"012345", end);
+            return end;
+        }
+        if field_name == "pin" {
+            let end = self.new_state();
+            // 0..=9
+            self.add_bytes(from, b"0123456789", end);
+            // 10..=59
+            let d15 = self.new_state();
+            self.add_bytes(from, b"12345", d15);
+            self.add_bytes(d15, b"0123456789", end);
+            // 60..=63
+            let d6 = self.new_state();
+            self.add_byte(from, b'6', d6);
+            self.add_bytes(d6, b"0123", end);
+            return end;
+        }
+        if field_name == "addr" {
+            let end = self.new_state();
+            // 8..=9
+            self.add_bytes(from, b"89", end);
+            // 10..=99
+            let d19 = self.new_state();
+            self.add_bytes(from, b"123456789", d19);
+            self.add_bytes(d19, b"0123456789", end);
+            // 100..=119
+            let c1 = self.new_state();
+            self.add_byte(from, b'1', c1);
+            let c1_01 = self.new_state();
+            self.add_bytes(c1, b"01", c1_01);
+            self.add_bytes(c1_01, b"0123456789", end);
+            return end;
+        }
+        if field_name == "reg" || field_name == "value" {
+            let end = self.new_state();
+            // 0..=9
+            self.add_bytes(from, b"0123456789", end);
+            // 10..=99
+            let d19 = self.new_state();
+            self.add_bytes(from, b"123456789", d19);
+            self.add_bytes(d19, b"0123456789", end);
+            // 100..=199
+            let c1 = self.new_state();
+            self.add_byte(from, b'1', c1);
+            let c1_d = self.new_state();
+            self.add_bytes(c1, b"0123456789", c1_d);
+            self.add_bytes(c1_d, b"0123456789", end);
+            // 200..=249
+            let c2 = self.new_state();
+            self.add_byte(from, b'2', c2);
+            let c2_04 = self.new_state();
+            self.add_bytes(c2, b"01234", c2_04);
+            self.add_bytes(c2_04, b"0123456789", end);
+            // 250..=255
+            let c25 = self.new_state();
+            self.add_byte(c2, b'5', c25);
+            self.add_bytes(c25, b"012345", end);
+            return end;
+        }
+        if field_name == "len" {
+            let end = self.new_state();
+            // 1..=9
+            self.add_bytes(from, b"123456789", end);
+            // 10..=29
+            let d12 = self.new_state();
+            self.add_bytes(from, b"12", d12);
+            self.add_bytes(d12, b"0123456789", end);
+            // 30..=32
+            let d3 = self.new_state();
+            self.add_byte(from, b'3', d3);
+            self.add_bytes(d3, b"012", end);
+            return end;
+        }
         if field_name == "port" {
             let end = self.new_state();
             // 1..=9
@@ -453,6 +538,60 @@ impl NfaBuilder {
                     prev = next;
                 }
             }
+            "script" => {
+                // Script name `[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,47}` (excluding `..`)
+                // OR `/data/scripts/<name>.svc0` / `/etc/svc0/scripts/<name>.svc0`.
+                let mut non_dot = Vec::new();
+                non_dot.extend(b'a'..=b'z');
+                non_dot.extend(b'A'..=b'Z');
+                non_dot.extend(b'0'..=b'9');
+                non_dot.extend([b'_', b'-']);
+
+                let mut first = Vec::new();
+                first.extend(b'a'..=b'z');
+                first.extend(b'A'..=b'Z');
+                first.extend(b'0'..=b'9');
+                first.push(b'_');
+
+                // Bare script identifier (1..=32 chars, no `..`)
+                let mut prev_nd = self.new_state();
+                self.add_bytes(q_open, &first, prev_nd);
+                let qc0 = self.add_literal(prev_nd, "\"");
+                self.add_eps(qc0, end);
+
+                let mut prev_dot: Option<usize> = None;
+                for _ in 1..32 {
+                    let next_nd = self.new_state();
+                    let next_dot = self.new_state();
+                    self.add_bytes(prev_nd, &non_dot, next_nd);
+                    self.add_byte(prev_nd, b'.', next_dot);
+                    if let Some(pd) = prev_dot {
+                        self.add_bytes(pd, &non_dot, next_nd);
+                    }
+                    let qc_nd = self.add_literal(next_nd, "\"");
+                    self.add_eps(qc_nd, end);
+                    let qc_d = self.add_literal(next_dot, "\"");
+                    self.add_eps(qc_d, end);
+                    prev_nd = next_nd;
+                    prev_dot = Some(next_dot);
+                }
+
+                // Explicit script paths under `/data/scripts/` or `/etc/svc0/scripts/` ending in `.svc0`
+                for dir_prefix in ["/data/scripts/", "/etc/svc0/scripts/"] {
+                    let p_st = self.add_literal(q_open, dir_prefix);
+                    let mut prev = self.new_state();
+                    self.add_bytes(p_st, &first, prev);
+                    let ext0 = self.add_literal(prev, ".svc0\"");
+                    self.add_eps(ext0, end);
+                    for _ in 1..32 {
+                        let nxt = self.new_state();
+                        self.add_bytes(prev, &non_dot, nxt);
+                        let ext = self.add_literal(nxt, ".svc0\"");
+                        self.add_eps(ext, end);
+                        prev = nxt;
+                    }
+                }
+            }
             _ => {
                 // `value` or generic safe ASCII string: [a-zA-Z0-9_.,:/ -=+], no quotes/backslash/shell metachars
                 let mut val_chars = Vec::new();
@@ -605,24 +744,47 @@ impl NfaBuilder {
         end
     }
 
+    fn build_bounded_rel_chain(
+        &mut self,
+        max_len: usize,
+        seg_non_dot: &[u8],
+        end: usize,
+    ) -> (usize, usize, usize) {
+        let mut normal = Vec::with_capacity(max_len);
+        let mut dot = Vec::with_capacity(max_len);
+        let mut slash = Vec::with_capacity(max_len - 1);
+        for _ in 0..max_len {
+            normal.push(self.new_state());
+            dot.push(self.new_state());
+        }
+        for _ in 0..(max_len - 1) {
+            slash.push(self.new_state());
+        }
+        for i in 0..max_len {
+            self.add_eps(normal[i], end);
+            self.add_eps(dot[i], end);
+            if i + 1 < max_len {
+                self.add_bytes(normal[i], seg_non_dot, normal[i + 1]);
+                self.add_byte(normal[i], b'.', dot[i + 1]);
+                self.add_bytes(dot[i], seg_non_dot, normal[i + 1]);
+            }
+            if i + 2 < max_len {
+                self.add_byte(normal[i], b'/', slash[i + 1]);
+                self.add_byte(dot[i], b'/', slash[i + 1]);
+            }
+        }
+        for i in 0..(max_len - 1) {
+            self.add_bytes(slash[i], seg_non_dot, normal[i + 1]);
+        }
+        (normal[0], dot[0], slash[0])
+    }
+
     fn add_rel_path_simple(&mut self, from: usize, seg_non_dot: &[u8]) -> usize {
-        // Non-empty `/` separated segments where no segment is `.` or `..` and no `..` appears
-        let seg_normal = self.new_state();
-        let seg_dot = self.new_state();
-        let after_slash = self.new_state();
+        // Bounded (`<= 64` chars) `/` separated segments without `.` or `..` segments
         let end = self.new_state();
-
-        self.add_bytes(from, seg_non_dot, seg_normal);
-        self.add_bytes(seg_normal, seg_non_dot, seg_normal);
-        self.add_byte(seg_normal, b'.', seg_dot);
-        self.add_bytes(seg_dot, seg_non_dot, seg_normal);
-
-        self.add_byte(seg_normal, b'/', after_slash);
-        self.add_byte(seg_dot, b'/', after_slash);
-        self.add_bytes(after_slash, seg_non_dot, seg_normal);
-
-        self.add_eps(seg_normal, end);
-        self.add_eps(seg_dot, end);
+        let (safe_normal, _safe_dot, _safe_slash) =
+            self.build_bounded_rel_chain(64, seg_non_dot, end);
+        self.add_bytes(from, seg_non_dot, safe_normal);
         end
     }
 
@@ -665,22 +827,8 @@ impl NfaBuilder {
         }
 
         let end = self.new_state();
-        // Generic safe continuation states once diverged from forbidden trie:
-        // - `safe_normal`: last char was in `seg_non_dot` (valid end of path)
-        // - `safe_dot`: last char was `.` after `seg_non_dot` (valid end of path, next cannot be `.`)
-        // - `safe_slash`: last char was `/` (must be followed by `seg_non_dot`)
-        let safe_normal = self.new_state();
-        let safe_dot = self.new_state();
-        let safe_slash = self.new_state();
-
-        self.add_bytes(safe_normal, &seg_non_dot, safe_normal);
-        self.add_byte(safe_normal, b'.', safe_dot);
-        self.add_byte(safe_normal, b'/', safe_slash);
-        self.add_bytes(safe_dot, &seg_non_dot, safe_normal);
-        self.add_byte(safe_dot, b'/', safe_slash);
-        self.add_bytes(safe_slash, &seg_non_dot, safe_normal);
-        self.add_eps(safe_normal, end);
-        self.add_eps(safe_dot, end);
+        let (safe_normal, safe_dot, safe_slash) =
+            self.build_bounded_rel_chain(64, &seg_non_dot, end);
 
         let mut node_states = Vec::with_capacity(trie_children.len());
         node_states.push(from);
@@ -734,8 +882,8 @@ impl NfaBuilder {
     }
 
     /// Emit JSON array of `0..=6` safe CLI argument strings (`[]` or `["--port","8080"]`),
-    /// disallowing `..`, empty args, and `/bin/{sh,ash,bash}`.
-    fn add_string_array(&mut self, from: usize) -> usize {
+    /// or `key=value` bindings when `tag == "run_script"`.
+    fn add_string_array(&mut self, from: usize, tag: &str) -> usize {
         let open_br = self.add_literal(from, "[");
         let after_open = self.add_opt_space(open_br);
         let end = self.new_state();
@@ -744,7 +892,12 @@ impl NfaBuilder {
         let empty_close = self.add_literal(after_open, "]");
         self.add_eps(empty_close, end);
 
-        let mut prev_elem_end = self.add_arg_item(after_open);
+        let is_kv = tag == "run_script";
+        let mut prev_elem_end = if is_kv {
+            self.add_kv_arg_item(after_open)
+        } else {
+            self.add_arg_item(after_open)
+        };
         let close1 = self.add_opt_space(prev_elem_end);
         let closed1 = self.add_literal(close1, "]");
         self.add_eps(closed1, end);
@@ -752,7 +905,11 @@ impl NfaBuilder {
         for _ in 1..6 {
             let comma = self.add_literal(prev_elem_end, ",");
             let ws = self.add_opt_space(comma);
-            let elem_end = self.add_arg_item(ws);
+            let elem_end = if is_kv {
+                self.add_kv_arg_item(ws)
+            } else {
+                self.add_arg_item(ws)
+            };
             let before_close = self.add_opt_space(elem_end);
             let closed = self.add_literal(before_close, "]");
             self.add_eps(closed, end);
@@ -762,19 +919,79 @@ impl NfaBuilder {
         end
     }
 
+    fn add_kv_arg_item(&mut self, from: usize) -> usize {
+        let q_open = self.add_literal(from, "\"");
+        let end = self.new_state();
+
+        let mut key_first = Vec::new();
+        key_first.extend(b'a'..=b'z');
+        key_first.extend(b'A'..=b'Z');
+        key_first.push(b'_');
+
+        let mut key_rest = key_first.clone();
+        key_rest.extend(b'0'..=b'9');
+
+        let mut val_non_dot = Vec::new();
+        val_non_dot.extend(b'a'..=b'z');
+        val_non_dot.extend(b'A'..=b'Z');
+        val_non_dot.extend(b'0'..=b'9');
+        val_non_dot.extend([b'_', b':', b'/', b'-', b'+']);
+
+        let k1 = self.new_state();
+        self.add_bytes(q_open, &key_first, k1);
+        let mut k_prev = k1;
+        let eq = self.new_state();
+        self.add_byte(k1, b'=', eq);
+        for _ in 1..16 {
+            let k_nxt = self.new_state();
+            self.add_bytes(k_prev, &key_rest, k_nxt);
+            self.add_byte(k_nxt, b'=', eq);
+            k_prev = k_nxt;
+        }
+
+        const MAX_KV_VAL: usize = 32;
+        let mut v_norm = Vec::with_capacity(MAX_KV_VAL);
+        let mut v_dot = Vec::with_capacity(MAX_KV_VAL);
+        for _ in 0..MAX_KV_VAL {
+            v_norm.push(self.new_state());
+            v_dot.push(self.new_state());
+        }
+        self.add_bytes(eq, &val_non_dot, v_norm[0]);
+        for i in 0..MAX_KV_VAL {
+            let qc1 = self.add_literal(v_norm[i], "\"");
+            self.add_eps(qc1, end);
+            let qc2 = self.add_literal(v_dot[i], "\"");
+            self.add_eps(qc2, end);
+            if i + 1 < MAX_KV_VAL {
+                self.add_bytes(v_norm[i], &val_non_dot, v_norm[i + 1]);
+                self.add_byte(v_norm[i], b'.', v_dot[i + 1]);
+                self.add_bytes(v_dot[i], &val_non_dot, v_norm[i + 1]);
+            }
+        }
+        end
+    }
+
     fn add_arg_item(&mut self, from: usize) -> usize {
         let q_open = self.add_literal(from, "\"");
         let end = self.new_state();
 
-        // Non-empty safe CLI argument up to 32 chars without `..` and without `/bin/`
+        // Non-empty safe CLI argument (`<= 48` chars) without `..` and without `/bin/`
         let mut non_dot_non_slash = Vec::new();
         non_dot_non_slash.extend(b'a'..=b'z');
         non_dot_non_slash.extend(b'A'..=b'Z');
         non_dot_non_slash.extend(b'0'..=b'9');
         non_dot_non_slash.extend([b'_', b',', b':', b'-', b'=', b'+']);
 
-        let normal = self.new_state();
-        let after_dot = self.new_state();
+        const MAX_ARG_LEN: usize = 48;
+        let mut norm = Vec::with_capacity(MAX_ARG_LEN);
+        let mut dot = Vec::with_capacity(MAX_ARG_LEN);
+        for _ in 0..MAX_ARG_LEN {
+            norm.push(self.new_state());
+            dot.push(self.new_state());
+        }
+        let normal = norm[0];
+        let after_dot = dot[0];
+
         // Allow `/` inside paths like `/var/www` or `http://...`, while blocking leading `/bin/`
         let lead_slash = self.new_state();
         let lead_b = self.new_state();
@@ -808,13 +1025,21 @@ impl NfaBuilder {
         self.add_byte(lead_bi, b'/', normal);
         // Note: `lead_bin` intentionally has NO `/` transition, blocking `/bin/*` in args!
 
-        self.add_bytes(normal, &non_dot_non_slash, normal);
-        self.add_byte(normal, b'/', normal);
-        self.add_byte(normal, b'.', after_dot);
-        self.add_bytes(after_dot, &non_dot_non_slash, normal);
-        self.add_byte(after_dot, b'/', normal);
+        for i in 0..MAX_ARG_LEN {
+            let qc_n = self.add_literal(norm[i], "\"");
+            self.add_eps(qc_n, end);
+            let qc_d = self.add_literal(dot[i], "\"");
+            self.add_eps(qc_d, end);
+            if i + 1 < MAX_ARG_LEN {
+                self.add_bytes(norm[i], &non_dot_non_slash, norm[i + 1]);
+                self.add_byte(norm[i], b'/', norm[i + 1]);
+                self.add_byte(norm[i], b'.', dot[i + 1]);
+                self.add_bytes(dot[i], &non_dot_non_slash, norm[i + 1]);
+                self.add_byte(dot[i], b'/', norm[i + 1]);
+            }
+        }
 
-        for st in [normal, after_dot, lead_slash, lead_b, lead_bi, lead_bin] {
+        for st in [lead_slash, lead_b, lead_bi, lead_bin] {
             let qc = self.add_literal(st, "\"");
             self.add_eps(qc, end);
         }
@@ -1275,6 +1500,12 @@ fn canonical_property_order<'a>(
         "read_config_file" => &["file_path"],
         "write_managed_file" => &["file_path", "content"],
         "connect_wifi" => &["ssid", "psk"],
+        "gpio_read" => &["chip", "pin"],
+        "gpio_write" => &["chip", "pin", "high"],
+        "i2c_scan" => &["bus"],
+        "i2c_read_reg" => &["bus", "addr", "reg", "len"],
+        "i2c_write_reg" => &["bus", "addr", "reg", "value"],
+        "run_script" => &["script", "args"],
         _ => &[],
     };
 
@@ -1393,7 +1624,7 @@ fn emit_object_value(
         }
         Some(InstanceType::Boolean) => nfa.add_bool(from),
         Some(InstanceType::String) => nfa.add_string_field(from, field_name),
-        Some(InstanceType::Array) => nfa.add_string_array(from),
+        Some(InstanceType::Array) => nfa.add_string_array(from, tag),
         other => {
             return Err(format!(
                 "unsupported schema type {other:?} for `{tag}.{field_name}`"
@@ -2002,6 +2233,56 @@ mod tests {
                     content: "hello svc0".into(),
                 },
             },
+            AgentDecision::Tool {
+                tool: SysAdminTool::GpioInfo,
+            },
+            AgentDecision::Tool {
+                tool: SysAdminTool::GpioRead {
+                    chip: Some(4),
+                    pin: 17,
+                },
+            },
+            AgentDecision::Tool {
+                tool: SysAdminTool::GpioWrite {
+                    chip: None,
+                    pin: 4,
+                    high: true,
+                },
+            },
+            AgentDecision::Tool {
+                tool: SysAdminTool::I2cScan { bus: 1 },
+            },
+            AgentDecision::Tool {
+                tool: SysAdminTool::I2cReadReg {
+                    bus: 1,
+                    addr: 0x76,
+                    reg: 0xD0,
+                    len: Some(2),
+                },
+            },
+            AgentDecision::Tool {
+                tool: SysAdminTool::I2cWriteReg {
+                    bus: 1,
+                    addr: 0x40,
+                    reg: 0x00,
+                    value: 0x27,
+                },
+            },
+            AgentDecision::Tool {
+                tool: SysAdminTool::ListScripts,
+            },
+            AgentDecision::Tool {
+                tool: SysAdminTool::RunScript {
+                    script: "edge-gateway".into(),
+                    args: vec!["mqtt_port=1883".into()],
+                },
+            },
+            AgentDecision::Tool {
+                tool: SysAdminTool::RunScript {
+                    script: "/data/scripts/fan_ctl.svc0".into(),
+                    args: vec![],
+                },
+            },
         ];
 
         for dec in valid_decisions {
@@ -2028,6 +2309,12 @@ mod tests {
             r#"{"action":"tool","tool":{"tool":"read_config_file","file_path":"/etc/shadow"}}"#,
             r#"{"action":"tool","tool":{"tool":"read_config_file","file_path":"/etc/apk/keys/x"}}"#,
             r#"{"action":"tool","tool":{"tool":"kill_process","pid":1,"signal":"SIGKILL"}}"#,
+            r#"{"action":"tool","tool":{"tool":"gpio_read","chip":16,"pin":4}}"#,
+            r#"{"action":"tool","tool":{"tool":"gpio_write","chip":4,"pin":64,"high":true}}"#,
+            r#"{"action":"tool","tool":{"tool":"i2c_read_reg","bus":1,"addr":3,"reg":0,"len":1}}"#,
+            r#"{"action":"tool","tool":{"tool":"i2c_read_reg","bus":1,"addr":120,"reg":0,"len":1}}"#,
+            r#"{"action":"tool","tool":{"tool":"run_script","script":"../evil","args":[]}}"#,
+            r#"{"action":"tool","tool":{"tool":"run_script","script":"ok","args":["no_equals"]}}"#,
         ];
 
         for bad in hostile_decisions {

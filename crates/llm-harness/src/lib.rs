@@ -45,7 +45,9 @@ Tools:
 - Packages: search_packages(query), list_installed_packages, install_package(name), remove_package(name)
 - Services: list_services, read_service_logs(service,lines), upsert_service(service,binary,args,port), control_service(service,action), run_package_binary(binary,args)
 - Files: read_config_file(file_path), write_managed_file(file_path,content)
-- Wi-Fi: get_wifi_status, scan_wifi_networks, connect_wifi(ssid,psk)";
+- Wi-Fi: get_wifi_status, scan_wifi_networks, connect_wifi(ssid,psk)
+- IoT (RPi5): gpio_info, gpio_read(chip,pin), gpio_write(chip,pin,high), i2c_scan(bus), i2c_read_reg(bus,addr,reg,len), i2c_write_reg(bus,addr,reg,value)
+- Scripts: list_scripts, run_script(script,args)";
 
 const ENGLISH_REPLY_INSTRUCTION: &str = "Respond to the user in 1-3 clear, concise plain-English sentences summarizing the result (no JSON, no markdown code blocks):";
 
@@ -1445,6 +1447,36 @@ fn describe_tool_result_in_english(tool: Option<&SysAdminTool>, raw_result: &str
         }
         Some(SysAdminTool::ConnectWifi { ssid, .. }) => {
             ensure_period(&format!("Wi-Fi connection to '{ssid}': {single_line}"))
+        }
+        Some(SysAdminTool::GpioInfo) => {
+            ensure_period(&format!("GPIO controller summary: {single_line}"))
+        }
+        Some(SysAdminTool::GpioRead { pin, .. }) => {
+            ensure_period(&format!("GPIO pin {pin} state: {single_line}"))
+        }
+        Some(SysAdminTool::GpioWrite { pin, high, .. }) => ensure_period(&format!(
+            "Set GPIO pin {pin} to {}: {single_line}",
+            if *high { "HIGH" } else { "LOW" }
+        )),
+        Some(SysAdminTool::I2cScan { bus }) => {
+            ensure_period(&format!("I2C bus {bus} scan: {single_line}"))
+        }
+        Some(SysAdminTool::I2cReadReg { bus, addr, reg, .. }) => ensure_period(&format!(
+            "Read I2C bus {bus} device 0x{addr:02x} register 0x{reg:02x}: {single_line}"
+        )),
+        Some(SysAdminTool::I2cWriteReg {
+            bus,
+            addr,
+            reg,
+            value,
+        }) => ensure_period(&format!(
+            "Wrote 0x{value:02x} to I2C bus {bus} device 0x{addr:02x} register 0x{reg:02x}: {single_line}"
+        )),
+        Some(SysAdminTool::ListScripts) => {
+            ensure_period(&format!("Installed .svc0 automation scripts: {single_line}"))
+        }
+        Some(SysAdminTool::RunScript { script, .. }) => {
+            ensure_period(&format!("Executed .svc0 script '{script}': {single_line}"))
         }
         None => {
             if let Some(rest) = single_line.strip_prefix("RAM ") {

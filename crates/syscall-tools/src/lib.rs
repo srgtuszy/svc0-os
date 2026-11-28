@@ -5,6 +5,7 @@
 
 pub mod bench;
 pub mod dhcp;
+pub mod iot;
 pub mod managed_files;
 pub mod net;
 pub mod process;
@@ -98,6 +99,34 @@ impl KernelSyscallExecutor {
                 let summary = managed_files::write_managed_file(&self.root, file_path, content)?;
                 Ok(ToolOutput::Mutated { summary })
             }
+            SysAdminTool::GpioInfo => Ok(ToolOutput::GpioChips(iot::list_gpio_chips(&self.root)?)),
+            SysAdminTool::GpioRead { chip, pin } => {
+                Ok(ToolOutput::GpioValue(iot::gpio_read(&self.root, *chip, *pin)?))
+            }
+            SysAdminTool::GpioWrite { chip, pin, high } => {
+                let summary = iot::gpio_write(&self.root, *chip, *pin, *high)?;
+                Ok(ToolOutput::Mutated { summary })
+            }
+            SysAdminTool::I2cScan { bus } => {
+                Ok(ToolOutput::I2cBusScan(iot::i2c_scan(&self.root, *bus)?))
+            }
+            SysAdminTool::I2cReadReg {
+                bus,
+                addr,
+                reg,
+                len,
+            } => Ok(ToolOutput::I2cData(iot::i2c_read_reg(
+                &self.root, *bus, *addr, *reg, *len,
+            )?)),
+            SysAdminTool::I2cWriteReg {
+                bus,
+                addr,
+                reg,
+                value,
+            } => {
+                let summary = iot::i2c_write_reg(&self.root, *bus, *addr, *reg, *value)?;
+                Ok(ToolOutput::Mutated { summary })
+            }
             SysAdminTool::SearchPackages { .. }
             | SysAdminTool::ListInstalledPackages
             | SysAdminTool::InstallPackage { .. }
@@ -109,7 +138,9 @@ impl KernelSyscallExecutor {
             | SysAdminTool::RunPackageBinary { .. }
             | SysAdminTool::GetWifiStatus
             | SysAdminTool::ScanWifiNetworks
-            | SysAdminTool::ConnectWifi { .. } => {
+            | SysAdminTool::ConnectWifi { .. }
+            | SysAdminTool::ListScripts
+            | SysAdminTool::RunScript { .. } => {
                 Err(format!("{} requires v0.2 subsystem wiring", tool.name()))
             }
         }
@@ -154,6 +185,12 @@ impl SyscallExecutor for KernelSyscallExecutor {
             SysAdminTool::WriteManagedFile { file_path, .. } => Ok(Some(
                 managed_files::snapshot_managed_file(&self.root, file_path)?,
             )),
+            SysAdminTool::GpioWrite { chip, pin, .. } => {
+                Ok(Some(iot::snapshot_gpio_line(&self.root, *chip, *pin)?))
+            }
+            SysAdminTool::I2cWriteReg { bus, addr, reg, .. } => Ok(Some(iot::snapshot_i2c_reg(
+                &self.root, *bus, *addr, *reg,
+            )?)),
             _ => Ok(None),
         }
     }
@@ -176,6 +213,8 @@ impl SyscallExecutor for KernelSyscallExecutor {
             StateSnapshot::ManagedFile { .. } => {
                 managed_files::restore_managed_file(&self.root, snapshot)
             }
+            StateSnapshot::GpioLine { .. } => iot::restore_gpio_line(&self.root, snapshot),
+            StateSnapshot::I2cRegister { .. } => iot::restore_i2c_reg(&self.root, snapshot),
             StateSnapshot::PackageTransaction { package_name, .. } => {
                 Err(format!("package rollback handler not bound for '{package_name}'"))
             }
@@ -198,6 +237,8 @@ impl SyscallExecutor for KernelSyscallExecutor {
             StateSnapshot::ManagedFile { .. } => {
                 managed_files::probe_managed_file(&self.root, snapshot)
             }
+            StateSnapshot::GpioLine { .. } => iot::probe_gpio_line(&self.root, snapshot),
+            StateSnapshot::I2cRegister { .. } => iot::probe_i2c_reg(&self.root, snapshot),
             StateSnapshot::PackageTransaction { .. }
             | StateSnapshot::ServiceSpec { .. }
             | StateSnapshot::WifiConnection { .. } => Ok(()),

@@ -4,6 +4,7 @@ use abi_contract::{
     BenchOptions, BenchScope, ChaosKind, CpuGovernor, RebootMode, ServiceAction, SignalKind,
     SysAdminTool, MAX_PROCESS_ROWS,
 };
+use script_engine::{parse_gpio_cli, parse_i2c_cli};
 
 /// Action requested by `!auto [on|off]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,12 +21,51 @@ pub enum ModelControlAction {
     Load,
 }
 
+/// Subcommands for `!script` managing `.svc0` IoT runbooks and reactive triggers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScriptCliCommand {
+    List,
+    Show {
+        target: String,
+    },
+    Check {
+        target: String,
+    },
+    Run {
+        target: String,
+        args: Vec<String>,
+        dry_run: bool,
+        atomic: bool,
+        yes: bool,
+        verbose: bool,
+    },
+    Compile {
+        target: String,
+        args: Vec<String>,
+    },
+    SaveHistory {
+        name: String,
+        count: Option<usize>,
+    },
+    Enable {
+        target: String,
+    },
+    Disable {
+        target: String,
+    },
+    Logs {
+        target: String,
+        lines: usize,
+    },
+}
+
 /// Parsed Tier-0 command dispatched directly in-process without LLM inference.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Tier0Command {
     Help,
     Ping,
     Tool(SysAdminTool),
+    Script(ScriptCliCommand),
     ProveNoShell,
     Chaos(ChaosKind),
     Auto(AutoModeAction),
@@ -94,6 +134,9 @@ pub fn parse_tier0_command(line: &str) -> Option<Result<Tier0Command, String>> {
         "!cat" => parse_cat(rest).map(Tier0Command::Tool),
         "!write" => parse_write(rest).map(Tier0Command::Tool),
         "!wifi" => parse_wifi(rest).map(Tier0Command::Tool),
+        "!gpio" => parse_gpio_cli(rest).map(Tier0Command::Tool),
+        "!i2c" => parse_i2c_cli(rest).map(Tier0Command::Tool),
+        "!script" => parse_script_cli(rest).map(Tier0Command::Script),
         "!prove-noshell" => expect_no_args(cmd, rest, Tier0Command::ProveNoShell),
         "!chaos" => parse_chaos(rest).map(Tier0Command::Chaos),
         "!auto" => parse_auto(rest).map(Tier0Command::Auto),
@@ -139,6 +182,12 @@ pub fn help_text() -> &'static str {
         "  !write <file_path> <content>        Atomically write managed file (reversible)\n",
         "  !wifi [status|scan|connect <ssid> [psk]]\n",
         "                                      Inspect, scan, or join Wi-Fi (reversible)\n",
+        "  !gpio [info|read <pin>|set <pin> <high|low>]\n",
+        "                                      Raspberry Pi 5 RP1 / gpio_v2 line I/O\n",
+        "  !i2c <scan <bus>|read <bus> <addr> <reg> [len]|write <bus> <addr> <reg> <val>>\n",
+        "                                      Raspberry Pi 5 I2C sensor scan & register I/O\n",
+        "  !script <list|show|check|run|compile|save-history|enable|disable|logs> ...\n",
+        "                                      Run, compile, or schedule .svc0 IoT scripts\n",
         "  !history | !clear                   Inspect or clear session conversation turns\n",
         "  !prove-noshell                      Prove seccomp execve(sh) -> EPERM\n",
         "  !chaos <memhog [mb]|netdrop|stop>   Inject/stop synthetic kernel faults\n",
@@ -578,6 +627,150 @@ fn parse_model(rest: &str) -> Result<Tier0Command, String> {
     }
 }
 
+fn parse_script_cli(rest: &str) -> Result<ScriptCliCommand, String> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("list") {
+        return Ok(ScriptCliCommand::List);
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    let sub = parts[0].to_ascii_lowercase();
+    match sub.as_str() {
+        "list" => {
+            if parts.len() != 1 {
+                return Err("usage: !script list".to_string());
+            }
+            Ok(ScriptCliCommand::List)
+        }
+        "show" | "cat" => {
+            if parts.len() != 2 {
+                return Err("usage: !script show <name|path>".to_string());
+            }
+            Ok(ScriptCliCommand::Show {
+                target: parts[1].to_string(),
+            })
+        }
+        "check" | "lint" => {
+            if parts.len() != 2 {
+                return Err("usage: !script check <name|path>".to_string());
+            }
+            Ok(ScriptCliCommand::Check {
+                target: parts[1].to_string(),
+            })
+        }
+        "enable" => {
+            if parts.len() != 2 {
+                return Err("usage: !script enable <name|path>".to_string());
+            }
+            Ok(ScriptCliCommand::Enable {
+                target: parts[1].to_string(),
+            })
+        }
+        "disable" => {
+            if parts.len() != 2 {
+                return Err("usage: !script disable <name|path>".to_string());
+            }
+            Ok(ScriptCliCommand::Disable {
+                target: parts[1].to_string(),
+            })
+        }
+        "logs" => {
+            if parts.len() < 2 || parts.len() > 3 {
+                return Err("usage: !script logs <name> [lines]".to_string());
+            }
+            let lines = if let Some(n_str) = parts.get(2) {
+                let n = n_str
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid line count '{n_str}' for !script logs"))?;
+                if n == 0 {
+                    return Err("line count must be >= 1".to_string());
+                }
+                n
+            } else {
+                25
+            };
+            Ok(ScriptCliCommand::Logs {
+                target: parts[1].to_string(),
+                lines,
+            })
+        }
+        "save-history" | "export-history" => {
+            if parts.len() < 2 || parts.len() > 3 {
+                return Err("usage: !script save-history <name> [count]".to_string());
+            }
+            let count = if let Some(c_str) = parts.get(2) {
+                let n = c_str
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid count '{c_str}' for !script save-history"))?;
+                if n == 0 {
+                    return Err("count must be >= 1".to_string());
+                }
+                Some(n)
+            } else {
+                None
+            };
+            Ok(ScriptCliCommand::SaveHistory {
+                name: parts[1].to_string(),
+                count,
+            })
+        }
+        "compile" | "lock" => {
+            if parts.len() < 2 {
+                return Err("usage: !script compile <name|path> [key=val ...]".to_string());
+            }
+            Ok(ScriptCliCommand::Compile {
+                target: parts[1].to_string(),
+                args: parts[2..].iter().map(|s| (*s).to_string()).collect(),
+            })
+        }
+        "run" => {
+            let mut dry_run = false;
+            let mut atomic = false;
+            let mut yes = false;
+            let mut verbose = false;
+            let mut target: Option<String> = None;
+            let mut args: Vec<String> = Vec::new();
+
+            for &tok in &parts[1..] {
+                if target.is_none() && tok.starts_with("--") {
+                    match tok {
+                        "--dry-run" => dry_run = true,
+                        "--atomic" | "--rollback" => atomic = true,
+                        "--yes" | "-y" => yes = true,
+                        "--verbose" | "-v" => verbose = true,
+                        other => {
+                            return Err(format!(
+                                "unknown !script run flag '{other}' (expected --dry-run, --atomic, --yes, --verbose)"
+                            ));
+                        }
+                    }
+                } else if target.is_none() {
+                    target = Some(tok.to_string());
+                } else {
+                    args.push(tok.to_string());
+                }
+            }
+
+            let Some(target) = target else {
+                return Err(
+                    "usage: !script run [--dry-run] [--atomic] [--yes] [--verbose] <name|path> [key=val ...]"
+                        .to_string(),
+                );
+            };
+            Ok(ScriptCliCommand::Run {
+                target,
+                args,
+                dry_run,
+                atomic,
+                yes,
+                verbose,
+            })
+        }
+        other => Err(format!(
+            "unknown !script subcommand '{other}' (expected list, show, check, run, compile, save-history, enable, disable, or logs)"
+        )),
+    }
+}
+
 fn parse_bench(rest: &str) -> Result<Tier0Command, String> {
     let mut opts = BenchOptions::default();
     let mut json = false;
@@ -663,7 +856,6 @@ fn parse_bench(rest: &str) -> Result<Tier0Command, String> {
 
     Ok(Tier0Command::Bench { opts, json })
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -881,6 +1073,34 @@ mod tests {
         assert_eq!(
             parse_tier0_command("!poweroff"),
             Some(Ok(Tier0Command::Shutdown(RebootMode::PowerOff)))
+        );
+        assert_eq!(
+            parse_tier0_command("!gpio set 17 high"),
+            Some(Ok(Tier0Command::Tool(SysAdminTool::GpioWrite {
+                chip: None,
+                pin: 17,
+                high: true,
+            })))
+        );
+        assert_eq!(
+            parse_tier0_command("!i2c read 1 0x76 0xD0 1"),
+            Some(Ok(Tier0Command::Tool(SysAdminTool::I2cReadReg {
+                bus: 1,
+                addr: 0x76,
+                reg: 0xD0,
+                len: Some(1),
+            })))
+        );
+        assert_eq!(
+            parse_tier0_command("!script run --atomic fan-guard relay_pin=17"),
+            Some(Ok(Tier0Command::Script(ScriptCliCommand::Run {
+                target: "fan-guard".into(),
+                args: vec!["relay_pin=17".into()],
+                dry_run: false,
+                atomic: true,
+                yes: false,
+                verbose: false,
+            })))
         );
     }
 

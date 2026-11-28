@@ -219,10 +219,12 @@ fn ensure_fhs_directories() {
         "/etc/apk/keys",
         "/etc/ssh",
         "/etc/svc0/services",
+        "/etc/svc0/scripts",
         "/etc/wpa_supplicant",
         "/var/cache/apk",
         "/var/lib/svc0",
         "/var/www",
+        "/data/scripts",
         "/run/wpa_supplicant",
     ] {
         ensure_dir_all(dir, 0o755);
@@ -237,6 +239,7 @@ fn mount_persistent_overlay() -> bool {
         "/data/overlay/upper",
         "/data/overlay/work",
         "/data/apps",
+        "/data/scripts",
         "/mnt/sysroot",
     ] {
         ensure_dir_all(dir, 0o755);

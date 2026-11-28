@@ -15,6 +15,7 @@ use executor::CompositeSyscallExecutor;
 use kernel_reflex::EpollReflexController;
 use llm_lazy::LazyGemmaEngine;
 use pkg_manager::{ApkConfig, ApkPackageManager};
+use script_engine::{spawn_script_scheduler, ScriptEngine, ScriptEngineConfig};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -76,17 +77,23 @@ fn main() {
     let wifi_manager = Arc::new(WifiManager::new());
     wifi_manager.bootstrap_from_bootfs(Arc::clone(&supervisor));
 
+    let reflex = Arc::new(EpollReflexController::new());
+    if let Err(err) = reflex.try_start_background_monitors() {
+        eprintln!("[reflex] WARN: {err}");
+    }
+
+    let script_engine = Arc::new(ScriptEngine::new(ScriptEngineConfig::default()));
+    let reflex_trait: Arc<dyn abi_contract::ReflexController> = reflex.clone();
+
     let executor = Arc::new(CompositeSyscallExecutor::new(
         KernelSyscallExecutor::new(),
         Arc::clone(&pkg_manager),
         Arc::clone(&supervisor),
         Arc::clone(&wifi_manager),
+        Arc::clone(&script_engine),
+        Arc::clone(&llm_engine),
+        Arc::clone(&reflex_trait),
     ));
-
-    let reflex = Arc::new(EpollReflexController::new());
-    if let Err(err) = reflex.try_start_background_monitors() {
-        eprintln!("[reflex] WARN: {err}");
-    }
 
     let sys_ctrl = Arc::new(Pid1SystemControl::with_all_subsystems(
         executor.clone(),
@@ -108,11 +115,12 @@ fn main() {
     };
     let ssh_listen_addr = ssh_cfg.as_ref().map(|c| c.bind_addr.to_string());
 
-    let ctx = Arc::new(ConsoleContext::new(
-        executor,
+    let ctx = Arc::new(ConsoleContext::with_script_engine(
+        executor.clone(),
         llm_engine.clone(),
         reflex.clone(),
         sys_ctrl.clone(),
+        Arc::clone(&script_engine),
     ));
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -121,6 +129,16 @@ fn main() {
         .enable_all()
         .build()
         .expect("failed to build PID 1 tokio runtime");
+
+    let script_scheduler = spawn_script_scheduler(
+        rt.handle(),
+        Arc::clone(&script_engine),
+        executor,
+        llm_engine.clone(),
+        reflex.clone(),
+        sys_ctrl.clone(),
+        reflex.subscribe(),
+    );
 
     if let Some(cfg) = ssh_cfg {
         let (ssh_event_tx, _) = broadcast::channel::<KernelEvent>(64);
@@ -175,6 +193,7 @@ fn main() {
         eprintln!("[console] UART REPL exited with error: {err}");
     }
 
+    script_scheduler.stop();
     lazy_gemma.shutdown();
     supervisor.stop_all();
     let _ = sys_ctrl.trigger_chaos(ChaosKind::StopAll);

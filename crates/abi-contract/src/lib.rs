@@ -22,6 +22,12 @@ pub const MAX_SERVICE_LOG_LINES: usize = 40;
 pub const MAX_BINARY_ARGS: usize = 8;
 /// Hard ceiling on managed file content written via `WriteManagedFile` (16 KiB).
 pub const MAX_MANAGED_FILE_BYTES: usize = 16 * 1024;
+/// Hard ceiling on BLE scan results returned per call (sorted descending by RSSI).
+pub const MAX_BLE_SCAN_ROWS: usize = 20;
+/// Hard ceiling on BLE Advertisement / Scan-Response hex payload length (`502` hex chars = `251` B Ext Adv).
+pub const MAX_BLE_ADV_HEX_CHARS: usize = 502;
+/// Hard ceiling on BLE GATT attribute write hex payload length (`1024` hex chars = `512` B ATT max).
+pub const MAX_BLE_GATT_HEX_CHARS: usize = 1024;
 
 /// Shell binary names unconditionally banned from `UpsertService` and `RunPackageBinary`.
 pub const FORBIDDEN_SHELL_BINARIES: &[&str] = &[
@@ -51,6 +57,10 @@ pub const PROTECTED_FILE_PATHS: &[&str] = &[
     "/etc/wpa_supplicant/wpa_supplicant.conf",
     "/data/etc/wpa_supplicant/wpa_supplicant.conf",
     "/boot/wifi.conf",
+    "/var/lib/svc0/ble/bonds.json",
+    "/data/var/lib/svc0/ble/bonds.json",
+    "/data/overlay/upper/var/lib/svc0/ble/bonds.json",
+    "/boot/ble.conf",
 ];
 
 /// 3-tier safety classification governing execution and watchdog rollback.
@@ -109,6 +119,65 @@ pub enum ServiceAction {
     Start,
     Stop,
     Restart,
+}
+
+/// Bluetooth Low Energy device address type (`BDADDR_LE_PUBLIC` vs `BDADDR_LE_RANDOM`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BleAddrType {
+    Public,
+    Random,
+}
+
+/// Kernel `BT_SECURITY` link encryption and authentication tier (`low`=1, `medium`=2, `high`=3 MITM, `fips`=4 SC+MITM).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BleSecurityLevel {
+    Low,
+    Medium,
+    High,
+    Fips,
+}
+
+/// Controller LE Secure Connections (`MGMT_OP_SET_SC`) enforcement mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BleScMode {
+    Off,
+    On,
+    Only,
+}
+
+/// SMP Pairing Input/Output capability (`MGMT_OP_SET_IO_CAPABILITY`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BleIoCapability {
+    NoInputNoOutput,
+    DisplayOnly,
+    DisplayYesNo,
+    KeyboardOnly,
+    KeyboardDisplay,
+}
+
+/// High-level or custom BLE advertising payload preset (`custom`, `bthome_telemetry`, `ibeacon`, `eddystone_url`, `gatt_peripheral`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BleAdvPreset {
+    Custom,
+    BthomeTelemetry,
+    Ibeacon,
+    EddystoneUrl,
+    GattPeripheral,
+}
+
+/// Attribute access and notification flags for a local GATT Peripheral characteristic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BleGattPermission {
+    Read,
+    ReadWrite,
+    ReadNotify,
+    ReadWriteNotify,
 }
 
 /// Schema-locked syscall, package, service, and config tool enum.
@@ -270,6 +339,117 @@ pub enum SysAdminTool {
         #[serde(default)]
         args: Vec<String>,
     },
+    /// Inspect BLE controller status (`hci0`), radio/security settings, active advertisements, and bonds.
+    BleStatus,
+    /// Configure BLE controller radio, authentication (`SC`, `IO` capability, passkey), and privacy (`RPA`).
+    BleConfigureAdapter {
+        #[serde(default)]
+        powered: Option<bool>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        connectable: Option<bool>,
+        #[serde(default)]
+        bondable: Option<bool>,
+        #[serde(default)]
+        sc_mode: Option<BleScMode>,
+        #[serde(default)]
+        io_cap: Option<BleIoCapability>,
+        #[serde(default)]
+        privacy: Option<bool>,
+        #[serde(default)]
+        passkey: Option<u32>,
+    },
+    /// Scan nearby BLE devices and optionally decode IoT beacons (`BTHome v2`, `MiThermometer`, `RuuviTag`, `iBeacon`, `Eddystone`).
+    BleScan {
+        #[serde(default)]
+        duration_ms: Option<u32>,
+        #[serde(default)]
+        filter: Option<String>,
+        #[serde(default)]
+        decode_iot: Option<bool>,
+    },
+    /// Configure or stop a BLE advertisement instance (IoT presets or custom raw AD / Scan-Response hex packets).
+    BleConfigureAdvertising {
+        enabled: bool,
+        #[serde(default)]
+        instance: Option<u8>,
+        #[serde(default)]
+        preset: Option<BleAdvPreset>,
+        #[serde(default)]
+        raw_adv_hex: Option<String>,
+        #[serde(default)]
+        raw_scan_rsp_hex: Option<String>,
+        #[serde(default)]
+        beacon_target: Option<String>,
+        #[serde(default)]
+        interval_ms: Option<u32>,
+        #[serde(default)]
+        tx_power_dbm: Option<i32>,
+        #[serde(default)]
+        connectable: Option<bool>,
+        #[serde(default)]
+        raw_unchecked: Option<bool>,
+    },
+    /// Initiate SMP pairing and persistent `0600` LTK/IRK bonding with a BLE device.
+    BlePairDevice {
+        bdaddr: String,
+        #[serde(default)]
+        addr_type: Option<BleAddrType>,
+        #[serde(default)]
+        security: Option<BleSecurityLevel>,
+        #[serde(default)]
+        passkey: Option<u32>,
+    },
+    /// Remove a BLE device's SMP bond keys from the kernel controller and `/var/lib/svc0/ble/bonds.json`.
+    BleUnpairDevice {
+        bdaddr: String,
+    },
+    /// Connect as GATT Central (`L2CAP ATT_CID=4`) and inspect remote services, characteristics, and IoT profiles.
+    BleGattInspect {
+        bdaddr: String,
+        #[serde(default)]
+        addr_type: Option<BleAddrType>,
+        #[serde(default)]
+        security: Option<BleSecurityLevel>,
+    },
+    /// Read a remote BLE GATT characteristic by UUID, standard IoT alias, or ATT handle.
+    BleGattRead {
+        bdaddr: String,
+        target: String,
+        #[serde(default)]
+        addr_type: Option<BleAddrType>,
+        #[serde(default)]
+        security: Option<BleSecurityLevel>,
+    },
+    /// Write hex bytes to a remote BLE GATT characteristic (`WRITE_REQ` or `WRITE_CMD`) with rollback snapshot.
+    BleGattWrite {
+        bdaddr: String,
+        target: String,
+        value_hex: String,
+        #[serde(default)]
+        with_response: Option<bool>,
+        #[serde(default)]
+        addr_type: Option<BleAddrType>,
+        #[serde(default)]
+        security: Option<BleSecurityLevel>,
+    },
+    /// Configure the local GATT Peripheral server (`env_telemetry`, `nordic_uart`, or custom UUIDs + security level).
+    BleConfigureGattServer {
+        enabled: bool,
+        #[serde(default)]
+        profile: Option<String>,
+        #[serde(default)]
+        service_uuid: Option<String>,
+        #[serde(default)]
+        char_uuid: Option<String>,
+        #[serde(default)]
+        value_hex: Option<String>,
+        #[serde(default)]
+        permissions: Option<BleGattPermission>,
+        #[serde(default)]
+        security: Option<BleSecurityLevel>,
+    },
 }
 
 /// Multi-step conversational agent turn decision constrained by `AgentDecisionMasker`.
@@ -383,6 +563,16 @@ impl SysAdminTool {
             Self::I2cWriteReg { .. } => "i2c_write_reg",
             Self::ListScripts => "list_scripts",
             Self::RunScript { .. } => "run_script",
+            Self::BleStatus => "ble_status",
+            Self::BleConfigureAdapter { .. } => "ble_configure_adapter",
+            Self::BleScan { .. } => "ble_scan",
+            Self::BleConfigureAdvertising { .. } => "ble_configure_advertising",
+            Self::BlePairDevice { .. } => "ble_pair_device",
+            Self::BleUnpairDevice { .. } => "ble_unpair_device",
+            Self::BleGattInspect { .. } => "ble_gatt_inspect",
+            Self::BleGattRead { .. } => "ble_gatt_read",
+            Self::BleGattWrite { .. } => "ble_gatt_write",
+            Self::BleConfigureGattServer { .. } => "ble_configure_gatt_server",
         }
     }
 
@@ -408,7 +598,11 @@ impl SysAdminTool {
             | Self::I2cScan { .. }
             | Self::I2cReadReg { .. }
             | Self::ListScripts
-            | Self::RunScript { .. } => ToolSafetyClass::ReadOnly,
+            | Self::RunScript { .. }
+            | Self::BleStatus
+            | Self::BleScan { .. }
+            | Self::BleGattInspect { .. }
+            | Self::BleGattRead { .. } => ToolSafetyClass::ReadOnly,
 
             Self::SetLinkState { .. }
             | Self::SetCpuGovernor { .. }
@@ -418,7 +612,12 @@ impl SysAdminTool {
             | Self::WriteManagedFile { .. }
             | Self::ConnectWifi { .. }
             | Self::GpioWrite { .. }
-            | Self::I2cWriteReg { .. } => ToolSafetyClass::Reversible,
+            | Self::I2cWriteReg { .. }
+            | Self::BleConfigureAdapter { .. }
+            | Self::BleConfigureAdvertising { .. }
+            | Self::BlePairDevice { .. }
+            | Self::BleGattWrite { .. }
+            | Self::BleConfigureGattServer { .. } => ToolSafetyClass::Reversible,
 
             Self::ControlService { action, .. } => match action {
                 ServiceAction::Start | ServiceAction::Restart => ToolSafetyClass::Reversible,
@@ -435,6 +634,7 @@ impl SysAdminTool {
 
             Self::KillProcess { .. }
             | Self::RemovePackage { .. }
+            | Self::BleUnpairDevice { .. }
             | Self::SystemReboot { .. } => ToolSafetyClass::Destructive,
         }
     }
@@ -611,6 +811,228 @@ impl SysAdminTool {
                 Ok(())
             }
             Self::RunScript { script, args } => validate_script_invocation(script, args),
+            Self::BleConfigureAdapter { name, passkey, .. } => {
+                if let Some(n) = name {
+                    if n.is_empty()
+                        || n.len() > 32
+                        || n.bytes().any(|b| !(0x20..=0x7E).contains(&b) || b == b'"' || b == b'\\')
+                    {
+                        return Err(ContractValidationError::InvalidBleSpec(
+                            "BLE adapter name must be 1..=32 printable ASCII characters".to_string(),
+                        ));
+                    }
+                }
+                if let Some(pk) = passkey {
+                    if *pk > 999_999 {
+                        return Err(ContractValidationError::InvalidBleSpec(format!(
+                            "BLE SMP passkey {pk} out of 6-digit bounds (0..=999999)"
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            Self::BleScan {
+                duration_ms,
+                filter,
+                ..
+            } => {
+                if let Some(ms) = duration_ms {
+                    if !(100..=30_000).contains(ms) {
+                        return Err(ContractValidationError::InvalidBleSpec(format!(
+                            "BLE scan duration {ms} ms out of bounds (100..=30000)"
+                        )));
+                    }
+                }
+                if let Some(f) = filter {
+                    if f.is_empty()
+                        || f.len() > 48
+                        || f.bytes().any(|b| !(0x20..=0x7E).contains(&b) || b == b'"' || b == b'\\')
+                    {
+                        return Err(ContractValidationError::InvalidBleSpec(
+                            "BLE scan filter must be 1..=48 printable ASCII characters".to_string(),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            Self::BleConfigureAdvertising {
+                enabled,
+                instance,
+                preset,
+                raw_adv_hex,
+                raw_scan_rsp_hex,
+                beacon_target,
+                interval_ms,
+                tx_power_dbm,
+                raw_unchecked,
+                ..
+            } => {
+                if let Some(inst) = instance {
+                    if !(1..=5).contains(inst) {
+                        return Err(ContractValidationError::InvalidBleSpec(format!(
+                            "BLE advertising instance {inst} out of bounds (1..=5)"
+                        )));
+                    }
+                }
+                if let Some(ms) = interval_ms {
+                    if !(20..=10_240).contains(ms) {
+                        return Err(ContractValidationError::InvalidBleSpec(format!(
+                            "BLE advertising interval {ms} ms out of bounds (20..=10240)"
+                        )));
+                    }
+                }
+                if let Some(dbm) = tx_power_dbm {
+                    if !(-40..=20).contains(dbm) {
+                        return Err(ContractValidationError::InvalidBleSpec(format!(
+                            "BLE TX power {dbm} dBm out of bounds (-40..=20)"
+                        )));
+                    }
+                }
+                let unchecked = raw_unchecked.unwrap_or(false);
+                if let Some(adv) = raw_adv_hex {
+                    let bytes = decode_valid_hex(adv, MAX_BLE_ADV_HEX_CHARS).map_err(|e| {
+                        ContractValidationError::InvalidBleSpec(format!("raw_adv_hex: {e}"))
+                    })?;
+                    if bytes.is_empty() {
+                        return Err(ContractValidationError::InvalidBleSpec(
+                            "raw_adv_hex must not be empty when specified".to_string(),
+                        ));
+                    }
+                    if !unchecked {
+                        validate_ble_ad_ltv(&bytes)
+                            .map_err(ContractValidationError::InvalidBleSpec)?;
+                    }
+                } else if *enabled && matches!(preset, Some(BleAdvPreset::Custom) | None) && beacon_target.is_none() {
+                    return Err(ContractValidationError::InvalidBleSpec(
+                        "custom BLE advertising requires raw_adv_hex or a non-custom preset".to_string(),
+                    ));
+                }
+                if let Some(rsp) = raw_scan_rsp_hex {
+                    let bytes = decode_valid_hex(rsp, MAX_BLE_ADV_HEX_CHARS).map_err(|e| {
+                        ContractValidationError::InvalidBleSpec(format!("raw_scan_rsp_hex: {e}"))
+                    })?;
+                    if !bytes.is_empty() && !unchecked {
+                        validate_ble_ad_ltv(&bytes)
+                            .map_err(ContractValidationError::InvalidBleSpec)?;
+                    }
+                }
+                if let Some(bt) = beacon_target {
+                    if bt.is_empty()
+                        || bt.len() > 96
+                        || bt.bytes().any(|b| !(0x20..=0x7E).contains(&b) || b == b'"' || b == b'\\')
+                    {
+                        return Err(ContractValidationError::InvalidBleSpec(
+                            "beacon_target must be 1..=96 printable ASCII characters".to_string(),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            Self::BlePairDevice {
+                bdaddr, passkey, ..
+            } => {
+                if !is_valid_bdaddr(bdaddr) {
+                    return Err(ContractValidationError::InvalidBleSpec(format!(
+                        "invalid BLE MAC address '{bdaddr}' (expected XX:XX:XX:XX:XX:XX)"
+                    )));
+                }
+                if let Some(pk) = passkey {
+                    if *pk > 999_999 {
+                        return Err(ContractValidationError::InvalidBleSpec(format!(
+                            "BLE SMP passkey {pk} out of 6-digit bounds (0..=999999)"
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            Self::BleUnpairDevice { bdaddr } | Self::BleGattInspect { bdaddr, .. } => {
+                if !is_valid_bdaddr(bdaddr) {
+                    return Err(ContractValidationError::InvalidBleSpec(format!(
+                        "invalid BLE MAC address '{bdaddr}' (expected XX:XX:XX:XX:XX:XX)"
+                    )));
+                }
+                Ok(())
+            }
+            Self::BleGattRead { bdaddr, target, .. } => {
+                if !is_valid_bdaddr(bdaddr) {
+                    return Err(ContractValidationError::InvalidBleSpec(format!(
+                        "invalid BLE MAC address '{bdaddr}' (expected XX:XX:XX:XX:XX:XX)"
+                    )));
+                }
+                if !is_valid_ble_gatt_target(target) {
+                    return Err(ContractValidationError::InvalidBleSpec(format!(
+                        "invalid BLE GATT target '{target}' (expected short/128-bit UUID, alias, or handle:0xNNNN)"
+                    )));
+                }
+                Ok(())
+            }
+            Self::BleGattWrite {
+                bdaddr,
+                target,
+                value_hex,
+                ..
+            } => {
+                if !is_valid_bdaddr(bdaddr) {
+                    return Err(ContractValidationError::InvalidBleSpec(format!(
+                        "invalid BLE MAC address '{bdaddr}' (expected XX:XX:XX:XX:XX:XX)"
+                    )));
+                }
+                if !is_valid_ble_gatt_target(target) {
+                    return Err(ContractValidationError::InvalidBleSpec(format!(
+                        "invalid BLE GATT target '{target}' (expected short/128-bit UUID, alias, or handle:0xNNNN)"
+                    )));
+                }
+                let bytes = decode_valid_hex(value_hex, MAX_BLE_GATT_HEX_CHARS).map_err(|e| {
+                    ContractValidationError::InvalidBleSpec(format!("value_hex: {e}"))
+                })?;
+                if bytes.is_empty() {
+                    return Err(ContractValidationError::InvalidBleSpec(
+                        "BLE GATT write value_hex must contain at least 1 byte".to_string(),
+                    ));
+                }
+                Ok(())
+            }
+            Self::BleConfigureGattServer {
+                enabled,
+                profile,
+                service_uuid,
+                char_uuid,
+                value_hex,
+                ..
+            } => {
+                if let Some(p) = profile {
+                    if !is_valid_identifier(p, 32, false) {
+                        return Err(ContractValidationError::InvalidBleSpec(format!(
+                            "invalid GATT server profile '{p}'"
+                        )));
+                    }
+                }
+                if let Some(su) = service_uuid {
+                    if !is_valid_ble_uuid(su) {
+                        return Err(ContractValidationError::InvalidBleSpec(format!(
+                            "invalid BLE service_uuid '{su}'"
+                        )));
+                    }
+                }
+                if let Some(cu) = char_uuid {
+                    if !is_valid_ble_uuid(cu) {
+                        return Err(ContractValidationError::InvalidBleSpec(format!(
+                            "invalid BLE char_uuid '{cu}'"
+                        )));
+                    }
+                }
+                if let Some(vh) = value_hex {
+                    let _ = decode_valid_hex(vh, MAX_BLE_GATT_HEX_CHARS).map_err(|e| {
+                        ContractValidationError::InvalidBleSpec(format!("value_hex: {e}"))
+                    })?;
+                }
+                if *enabled && profile.is_none() && service_uuid.is_none() {
+                    return Err(ContractValidationError::InvalidBleSpec(
+                        "enabling BLE GATT server requires profile or service_uuid".to_string(),
+                    ));
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -761,6 +1183,127 @@ pub enum ContractValidationError {
     InvalidI2cSpec(String),
     #[error("invalid script invocation: {0}")]
     InvalidScriptSpec(String),
+    #[error("invalid BLE specification: {0}")]
+    InvalidBleSpec(String),
+}
+
+/// Validate canonical 6-octet BLE MAC address (`"AA:BB:CC:DD:EE:FF"`).
+pub fn is_valid_bdaddr(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 17 {
+        return false;
+    }
+    for i in 0..17 {
+        if i % 3 == 2 {
+            if b[i] != b':' {
+                return false;
+            }
+        } else if !b[i].is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validate 16-bit short UUID (`"181a"`) or canonical 128-bit UUID (`"8-4-4-4-12"` hex).
+pub fn is_valid_ble_uuid(s: &str) -> bool {
+    let stripped = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    if stripped.len() == 4 {
+        return stripped.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (idx, &ch) in b.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if ch != b'-' {
+                return false;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validate BLE GATT target selector (UUID, `handle:0x0012` / `0x0012`, or standard IoT alias).
+pub fn is_valid_ble_gatt_target(s: &str) -> bool {
+    if is_valid_ble_uuid(s) {
+        return true;
+    }
+    if let Some(h_raw) = s.strip_prefix("handle:") {
+        let hex = h_raw
+            .strip_prefix("0x")
+            .or_else(|| h_raw.strip_prefix("0X"));
+        let parsed = match hex {
+            Some(hx) => u16::from_str_radix(hx, 16).ok(),
+            None => h_raw.parse::<u16>().ok(),
+        };
+        return parsed.is_some_and(|v| v >= 1);
+    }
+    if let Some(hx) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        if (1..=4).contains(&hx.len()) && hx.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return u16::from_str_radix(hx, 16).ok().is_some_and(|v| v >= 1);
+        }
+    }
+    is_valid_identifier(s, 32, false)
+}
+
+/// Decode an even-length ASCII hex string (accepting optional `0x` prefix) up to `max_hex_chars`.
+pub fn decode_valid_hex(s: &str, max_hex_chars: usize) -> Result<Vec<u8>, String> {
+    let clean = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    if clean.len() > max_hex_chars {
+        return Err(format!(
+            "hex length {} exceeds cap {}",
+            clean.len(),
+            max_hex_chars
+        ));
+    }
+    if clean.len() % 2 != 0 {
+        return Err("hex string must have an even number of nibbles".to_string());
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    let bytes = clean.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let pair = core::str::from_utf8(&bytes[idx..idx + 2])
+            .map_err(|_| "non-ASCII hex byte".to_string())?;
+        let val = u8::from_str_radix(pair, 16)
+            .map_err(|_| format!("invalid hex byte '{pair}'"))?;
+        out.push(val);
+        idx += 2;
+    }
+    Ok(out)
+}
+
+/// Validate Bluetooth Core Spec Vol 3 Part C Sec 11 Advertising Data (LTV: `[len, ad_type, value...]`).
+pub fn validate_ble_ad_ltv(raw: &[u8]) -> Result<(), String> {
+    if raw.len() > 251 {
+        return Err(format!(
+            "BLE AD payload ({} B) exceeds 251-byte Extended Advertising ceiling",
+            raw.len()
+        ));
+    }
+    let mut idx = 0usize;
+    while idx < raw.len() {
+        let len = usize::from(raw[idx]);
+        if len == 0 {
+            // Trailing zero-padding allowed by Core Spec only if all remaining bytes are 0
+            if raw[idx..].iter().all(|&b| b == 0) {
+                return Ok(());
+            }
+            return Err(format!("zero-length AD element at byte offset {idx} followed by non-zero data"));
+        }
+        if idx + 1 + len > raw.len() {
+            return Err(format!(
+                "truncated BLE AD LTV structure at offset {idx}: declared len={len} exceeds remaining {} B",
+                raw.len().saturating_sub(idx + 1)
+            ));
+        }
+        idx += 1 + len;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -960,6 +1503,105 @@ pub struct ScriptRunReport {
     pub transcript: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BleBondSummary {
+    pub bdaddr: String,
+    pub addr_type: BleAddrType,
+    pub security: BleSecurityLevel,
+    pub authenticated: bool,
+    pub has_irk: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BleAdapterStatus {
+    pub controller_index: u16,
+    pub present: bool,
+    pub bdaddr: String,
+    pub name: String,
+    pub powered: bool,
+    pub le_enabled: bool,
+    pub connectable: bool,
+    pub bondable: bool,
+    pub sc_mode: BleScMode,
+    pub io_cap: BleIoCapability,
+    pub privacy: bool,
+    pub passkey_armed: bool,
+    pub active_adv_instances: Vec<u8>,
+    pub connected_peers: Vec<String>,
+    pub bonds: Vec<BleBondSummary>,
+    pub gatt_server_active: bool,
+    pub backend: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BleSensorTelemetry {
+    pub format: String,
+    pub temperature_c: Option<f32>,
+    pub humidity_pct: Option<f32>,
+    pub pressure_hpa: Option<f32>,
+    pub battery_pct: Option<u8>,
+    pub voltage_mv: Option<u16>,
+    pub illuminance_lux: Option<f32>,
+    pub motion: Option<bool>,
+    pub contact_open: Option<bool>,
+    pub button_event: Option<u8>,
+    pub extra: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BleDeviceSummary {
+    pub bdaddr: String,
+    pub addr_type: BleAddrType,
+    pub rssi_dbm: i8,
+    pub name: Option<String>,
+    pub connectable: bool,
+    pub service_uuids: Vec<String>,
+    pub manufacturer_id: Option<u16>,
+    pub adv_hex: String,
+    pub sensor: Option<BleSensorTelemetry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BleGattCharSummary {
+    pub handle: u16,
+    pub value_handle: u16,
+    pub uuid: String,
+    pub alias: Option<String>,
+    pub properties: Vec<String>,
+    pub cccd_handle: Option<u16>,
+    pub sample_value_hex: Option<String>,
+    pub decoded_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BleGattServiceSummary {
+    pub start_handle: u16,
+    pub end_handle: u16,
+    pub uuid: String,
+    pub alias: Option<String>,
+    pub characteristics: Vec<BleGattCharSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BleGattInspectReport {
+    pub bdaddr: String,
+    pub mtu: u16,
+    pub security: BleSecurityLevel,
+    pub services: Vec<BleGattServiceSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BleGattReadData {
+    pub bdaddr: String,
+    pub target: String,
+    pub handle: u16,
+    pub uuid: String,
+    pub bytes: Vec<u8>,
+    pub value_hex: String,
+    pub utf8_lossy: Option<String>,
+    pub decoded_summary: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum ToolOutput {
@@ -983,6 +1625,10 @@ pub enum ToolOutput {
     I2cData(I2cRegData),
     Scripts(Vec<ScriptSummary>),
     ScriptRun(ScriptRunReport),
+    BleAdapter(BleAdapterStatus),
+    BleDevices(Vec<BleDeviceSummary>),
+    BleGattProfile(BleGattInspectReport),
+    BleGattValue(BleGattReadData),
     Mutated { summary: String },
 }
 
@@ -1234,6 +1880,67 @@ impl ToolResult {
                 "script '{}' executed {}/{} step(s) (lockfile={}, rolled_back={})",
                 rep.script, rep.steps_executed, rep.steps_total, rep.used_lockfile, rep.rolled_back
             ),
+            Some(ToolOutput::BleAdapter(st)) => {
+                if !st.present {
+                    format!("BLE controller hci{} not present ({})", st.controller_index, st.backend)
+                } else {
+                    format!(
+                        "hci{} {} '{}' powered={} le={} sc={:?} io={:?} adv={:?} bonds={} gatt_srv={}",
+                        st.controller_index,
+                        st.bdaddr,
+                        st.name,
+                        st.powered,
+                        st.le_enabled,
+                        st.sc_mode,
+                        st.io_cap,
+                        st.active_adv_instances,
+                        st.bonds.len(),
+                        st.gatt_server_active,
+                    )
+                }
+            }
+            Some(ToolOutput::BleDevices(devs)) => {
+                if devs.is_empty() {
+                    "no BLE devices discovered".to_string()
+                } else {
+                    let top: Vec<String> = devs
+                        .iter()
+                        .take(5)
+                        .map(|d| {
+                            let label = d.name.as_deref().unwrap_or("unnamed");
+                            if let Some(s) = &d.sensor {
+                                let t = s
+                                    .temperature_c
+                                    .map(|v| format!(",{v:.1}C"))
+                                    .unwrap_or_default();
+                                format!("{}({},{}dBm,{}{})", d.bdaddr, label, d.rssi_dbm, s.format, t)
+                            } else {
+                                format!("{}({},{}dBm)", d.bdaddr, label, d.rssi_dbm)
+                            }
+                        })
+                        .collect();
+                    format!("{} BLE device(s): {}", devs.len(), top.join(", "))
+                }
+            }
+            Some(ToolOutput::BleGattProfile(rep)) => format!(
+                "BLE GATT {} (mtu={}, sec={:?}): {} service(s)",
+                rep.bdaddr,
+                rep.mtu,
+                rep.security,
+                rep.services.len()
+            ),
+            Some(ToolOutput::BleGattValue(val)) => {
+                let extra = val
+                    .decoded_summary
+                    .as_deref()
+                    .or(val.utf8_lossy.as_deref())
+                    .map(|s| format!(" ({s})"))
+                    .unwrap_or_default();
+                format!(
+                    "BLE {} {} (0x{:04x}) = 0x{}{}",
+                    val.bdaddr, val.uuid, val.handle, val.value_hex, extra
+                )
+            }
             Some(ToolOutput::Mutated { summary }) => summary.clone(),
             None => format!("{} succeeded", self.tool_name),
         }
@@ -1566,6 +2273,145 @@ impl fmt::Display for ToolResult {
                     writeln!(f, "  {line}")?;
                 }
             }
+            Some(ToolOutput::BleAdapter(st)) => {
+                writeln!(
+                    f,
+                    "  hci{}: present={} bdaddr={} name={:?} powered={} le={} connectable={} bondable={} privacy={} [{}]",
+                    st.controller_index,
+                    st.present,
+                    st.bdaddr,
+                    st.name,
+                    st.powered,
+                    st.le_enabled,
+                    st.connectable,
+                    st.bondable,
+                    st.privacy,
+                    st.backend
+                )?;
+                writeln!(
+                    f,
+                    "  security: sc_mode={:?} io_cap={:?} passkey_armed={} adv_instances={:?} peers={:?} bonds={} gatt_server={}",
+                    st.sc_mode,
+                    st.io_cap,
+                    st.passkey_armed,
+                    st.active_adv_instances,
+                    st.connected_peers,
+                    st.bonds.len(),
+                    st.gatt_server_active
+                )?;
+                for b in &st.bonds {
+                    writeln!(
+                        f,
+                        "    bond: {} ({:?}, sec={:?}, auth={}, irk={})",
+                        b.bdaddr, b.addr_type, b.security, b.authenticated, b.has_irk
+                    )?;
+                }
+            }
+            Some(ToolOutput::BleDevices(devs)) => {
+                if devs.is_empty() {
+                    writeln!(f, "  (no BLE devices discovered)")?;
+                } else {
+                    writeln!(
+                        f,
+                        "  {:<17} {:<7} {:>7} {:<20}  IOT / AD PAYLOAD",
+                        "BDADDR", "TYPE", "RSSI", "NAME"
+                    )?;
+                    for d in devs {
+                        let name = d.name.as_deref().unwrap_or("-");
+                        let iot_str = if let Some(s) = &d.sensor {
+                            let mut fields = vec![s.format.clone()];
+                            if let Some(t) = s.temperature_c {
+                                fields.push(format!("temp={t:.2}C"));
+                            }
+                            if let Some(h) = s.humidity_pct {
+                                fields.push(format!("hum={h:.1}%"));
+                            }
+                            if let Some(p) = s.pressure_hpa {
+                                fields.push(format!("press={p:.1}hPa"));
+                            }
+                            if let Some(b) = s.battery_pct {
+                                fields.push(format!("bat={b}%"));
+                            }
+                            if let Some(mv) = s.voltage_mv {
+                                fields.push(format!("v={mv}mV"));
+                            }
+                            if let Some(m) = s.motion {
+                                fields.push(format!("motion={m}"));
+                            }
+                            if let Some(c) = s.contact_open {
+                                fields.push(format!("open={c}"));
+                            }
+                            if let Some(ex) = &s.extra {
+                                fields.push(ex.clone());
+                            }
+                            fields.join(" ")
+                        } else {
+                            format!("ad=0x{}", d.adv_hex)
+                        };
+                        writeln!(
+                            f,
+                            "  {:<17} {:<7?} {:>4}dBm {:<20}  {}",
+                            d.bdaddr, d.addr_type, d.rssi_dbm, name, iot_str
+                        )?;
+                    }
+                }
+            }
+            Some(ToolOutput::BleGattProfile(rep)) => {
+                writeln!(
+                    f,
+                    "  peer={} mtu={} security={:?} services={}",
+                    rep.bdaddr,
+                    rep.mtu,
+                    rep.security,
+                    rep.services.len()
+                )?;
+                for svc in &rep.services {
+                    let alias = svc
+                        .alias
+                        .as_deref()
+                        .map(|a| format!(" ({a})"))
+                        .unwrap_or_default();
+                    writeln!(
+                        f,
+                        "  service 0x{:04x}..0x{:04x} {}{}",
+                        svc.start_handle, svc.end_handle, svc.uuid, alias
+                    )?;
+                    for ch in &svc.characteristics {
+                        let calias = ch
+                            .alias
+                            .as_deref()
+                            .map(|a| format!(" ({a})"))
+                            .unwrap_or_default();
+                        let val = ch
+                            .decoded_summary
+                            .as_deref()
+                            .or(ch.sample_value_hex.as_deref())
+                            .map(|v| format!(" = {v}"))
+                            .unwrap_or_default();
+                        writeln!(
+                            f,
+                            "    char val=0x{:04x} {}{} props=[{}]{}",
+                            ch.value_handle,
+                            ch.uuid,
+                            calias,
+                            ch.properties.join(","),
+                            val
+                        )?;
+                    }
+                }
+            }
+            Some(ToolOutput::BleGattValue(val)) => {
+                writeln!(
+                    f,
+                    "  peer={} target={} handle=0x{:04x} uuid={} hex=0x{}",
+                    val.bdaddr, val.target, val.handle, val.uuid, val.value_hex
+                )?;
+                if let Some(dec) = &val.decoded_summary {
+                    writeln!(f, "  decoded: {dec}")?;
+                } else if let Some(txt) = &val.utf8_lossy {
+                    writeln!(f, "  utf8: {txt:?}")?;
+                }
+            }
             Some(ToolOutput::Mutated { summary }) => {
                 writeln!(f, "  {summary}")?;
             }
@@ -1610,6 +2456,29 @@ pub enum KernelEvent {
         reason: String,
         restored_summary: String,
     },
+    BleAdvertisement {
+        bdaddr: String,
+        rssi_dbm: i8,
+        name: Option<String>,
+        adv_hex: String,
+        sensor: Option<BleSensorTelemetry>,
+    },
+    BleGattNotification {
+        bdaddr: String,
+        uuid: String,
+        handle: u16,
+        value_hex: String,
+    },
+    BleGattWrite {
+        peer_bdaddr: String,
+        uuid: String,
+        value_hex: String,
+    },
+    BlePairingEvent {
+        bdaddr: String,
+        authenticated: bool,
+        status: String,
+    },
 }
 
 impl fmt::Display for KernelEvent {
@@ -1640,6 +2509,45 @@ impl fmt::Display for KernelEvent {
                 f,
                 "[rollback] {} auto-reverted ({}) -> {}",
                 tool_name, reason, restored_summary
+            ),
+            Self::BleAdvertisement {
+                bdaddr,
+                rssi_dbm,
+                name,
+                sensor,
+                ..
+            } => {
+                let lbl = name.as_deref().unwrap_or("-");
+                let iot = sensor
+                    .as_ref()
+                    .map(|s| format!(" [{}]", s.format))
+                    .unwrap_or_default();
+                write!(f, "[reflex] ble-adv {bdaddr} ({lbl}, {rssi_dbm} dBm){iot}")
+            }
+            Self::BleGattNotification {
+                bdaddr,
+                uuid,
+                handle,
+                value_hex,
+            } => write!(
+                f,
+                "[reflex] ble-notify {bdaddr} {uuid} (0x{handle:04x}) = 0x{value_hex}"
+            ),
+            Self::BleGattWrite {
+                peer_bdaddr,
+                uuid,
+                value_hex,
+            } => write!(
+                f,
+                "[reflex] ble-write from {peer_bdaddr} -> {uuid} = 0x{value_hex}"
+            ),
+            Self::BlePairingEvent {
+                bdaddr,
+                authenticated,
+                status,
+            } => write!(
+                f,
+                "[reflex] ble-auth {bdaddr} (auth={authenticated}): {status}"
             ),
         }
     }
@@ -1693,6 +2601,28 @@ pub enum StateSnapshot {
         addr: u8,
         reg: u8,
         previous_value: Option<u8>,
+    },
+    BleAdapterConfig {
+        previous_json: String,
+    },
+    BleAdvertising {
+        instance: u8,
+        previous_json: Option<String>,
+    },
+    BleBond {
+        bdaddr: String,
+        previous_bonds_json: Option<Vec<u8>>,
+        had_bond: bool,
+    },
+    BleGattCharacteristic {
+        bdaddr: String,
+        addr_type: BleAddrType,
+        security: BleSecurityLevel,
+        target: String,
+        previous_value_hex: Option<String>,
+    },
+    BleLocalGattTable {
+        previous_json: String,
     },
 }
 
@@ -2400,5 +3330,78 @@ mod tests {
         let agent_schema = AgentDecision::json_schema();
         let agent_json = serde_json::to_string(&agent_schema).expect("agent schema json");
         assert!(agent_json.contains("reply"));
+        assert!(agent_json.contains("ble_configure_advertising"));
+    }
+
+    #[test]
+    fn ble_validation_and_protected_bond_vault_guards_hold() {
+        for protected in [
+            "/var/lib/svc0/ble/bonds.json",
+            "/data/var/lib/svc0/ble/bonds.json",
+            "/boot/ble.conf",
+        ] {
+            assert!(
+                SysAdminTool::ReadConfigFile {
+                    file_path: protected.into()
+                }
+                .validate()
+                .is_err(),
+                "expected {protected} to be protected"
+            );
+        }
+
+        // Valid custom AD LTV packet: Flags (02 01 06) + Complete Name "svc0" (05 09 73 76 63 30)
+        let adv_ok = SysAdminTool::BleConfigureAdvertising {
+            enabled: true,
+            instance: Some(1),
+            preset: Some(BleAdvPreset::Custom),
+            raw_adv_hex: Some("020106050973766330".into()),
+            raw_scan_rsp_hex: None,
+            beacon_target: None,
+            interval_ms: Some(250),
+            tx_power_dbm: Some(4),
+            connectable: Some(true),
+            raw_unchecked: Some(false),
+        };
+        assert_eq!(adv_ok.safety_class(), ToolSafetyClass::Reversible);
+        assert!(adv_ok.validate().is_ok());
+
+        // Malformed AD LTV packet (declared len 0x09 exceeds remaining bytes) rejected unless raw_unchecked
+        let adv_bad_ltv = SysAdminTool::BleConfigureAdvertising {
+            enabled: true,
+            instance: Some(1),
+            preset: Some(BleAdvPreset::Custom),
+            raw_adv_hex: Some("02010609097376".into()),
+            raw_scan_rsp_hex: None,
+            beacon_target: None,
+            interval_ms: None,
+            tx_power_dbm: None,
+            connectable: None,
+            raw_unchecked: Some(false),
+        };
+        assert!(adv_bad_ltv.validate().is_err());
+
+        let pair_ok = SysAdminTool::BlePairDevice {
+            bdaddr: "AA:BB:CC:11:22:33".into(),
+            addr_type: Some(BleAddrType::Random),
+            security: Some(BleSecurityLevel::Fips),
+            passkey: Some(123_456),
+        };
+        assert_eq!(pair_ok.safety_class(), ToolSafetyClass::Reversible);
+        assert!(pair_ok.validate().is_ok());
+
+        let pair_bad_pk = SysAdminTool::BlePairDevice {
+            bdaddr: "AA:BB:CC:11:22:33".into(),
+            addr_type: None,
+            security: None,
+            passkey: Some(1_000_000),
+        };
+        assert!(pair_bad_pk.validate().is_err());
+
+        let unpair = SysAdminTool::BleUnpairDevice {
+            bdaddr: "AA:BB:CC:11:22:33".into(),
+        };
+        assert_eq!(unpair.safety_class(), ToolSafetyClass::Destructive);
+        assert!(unpair.validate().is_ok());
     }
 }

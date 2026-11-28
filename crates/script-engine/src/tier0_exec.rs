@@ -143,6 +143,13 @@ pub fn parse_i2c_cli(rest: &str) -> Result<SysAdminTool, String> {
     }
 }
 
+pub fn parse_ble_cli(rest: &str) -> Result<SysAdminTool, String> {
+    if rest.trim().is_empty() || rest.trim().eq_ignore_ascii_case("status") {
+        return Ok(SysAdminTool::BleStatus);
+    }
+    Err(format!("!ble subcommand parser pending for '{rest}'"))
+}
+
 pub fn parse_script_tier0_line(line: &str) -> Result<ScriptTier0Action, String> {
     let trimmed = line.trim_start();
     if !trimmed.starts_with('!') {

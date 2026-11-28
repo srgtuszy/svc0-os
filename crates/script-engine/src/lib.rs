@@ -24,7 +24,9 @@ pub use parser::{expand_multiline_vars, expand_vars, parse_duration_ms, parse_sc
 pub use scheduler::{
     kernel_event_matches, run_firstboot_if_needed, spawn_script_scheduler, ScriptSchedulerHandle,
 };
-pub use tier0_exec::{parse_gpio_cli, parse_i2c_cli, parse_script_tier0_line, ScriptTier0Action};
+pub use tier0_exec::{
+    parse_ble_cli, parse_gpio_cli, parse_i2c_cli, parse_script_tier0_line, ScriptTier0Action,
+};
 
 #[cfg(test)]
 mod tests {

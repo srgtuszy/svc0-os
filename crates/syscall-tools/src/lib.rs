@@ -17,11 +17,36 @@ pub use net::{
 };
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use abi_contract::{
-    ProcessSummary, StateSnapshot, SysAdminTool, SyscallExecutor, ToolOutput, ToolResult,
+    KernelEvent, ProcessSummary, StateSnapshot, SysAdminTool, SyscallExecutor, ToolOutput,
+    ToolResult,
 };
+
+type BleEventSink = Arc<dyn Fn(KernelEvent) + Send + Sync>;
+
+fn ble_event_sink_slot() -> &'static Mutex<Option<BleEventSink>> {
+    static SINK: OnceLock<Mutex<Option<BleEventSink>>> = OnceLock::new();
+    SINK.get_or_init(|| Mutex::new(None))
+}
+
+/// Register the PID 1 `KernelEvent` sink receiving asynchronous BLE advertisements,
+/// GATT notifications, local GATT server writes, and SMP pairing events.
+pub fn register_ble_event_sink(sink: BleEventSink) {
+    if let Ok(mut guard) = ble_event_sink_slot().lock() {
+        *guard = Some(sink);
+    }
+}
+
+/// Emit an asynchronous BLE `KernelEvent` to the registered PID 1 reflex sink, if any.
+pub fn emit_ble_event(ev: KernelEvent) {
+    let sink = ble_event_sink_slot().lock().ok().and_then(|g| g.clone());
+    if let Some(cb) = sink {
+        cb(ev);
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct KernelSyscallExecutor {
@@ -143,6 +168,18 @@ impl KernelSyscallExecutor {
             | SysAdminTool::RunScript { .. } => {
                 Err(format!("{} requires v0.2 subsystem wiring", tool.name()))
             }
+            SysAdminTool::BleStatus
+            | SysAdminTool::BleConfigureAdapter { .. }
+            | SysAdminTool::BleScan { .. }
+            | SysAdminTool::BleConfigureAdvertising { .. }
+            | SysAdminTool::BlePairDevice { .. }
+            | SysAdminTool::BleUnpairDevice { .. }
+            | SysAdminTool::BleGattInspect { .. }
+            | SysAdminTool::BleGattRead { .. }
+            | SysAdminTool::BleGattWrite { .. }
+            | SysAdminTool::BleConfigureGattServer { .. } => {
+                Err(format!("{} BLE stack pending implementation", tool.name()))
+            }
         }
     }
 }
@@ -224,6 +261,13 @@ impl SyscallExecutor for KernelSyscallExecutor {
             StateSnapshot::WifiConnection { interface, .. } => {
                 Err(format!("Wi-Fi rollback handler not bound for '{interface}'"))
             }
+            StateSnapshot::BleAdapterConfig { .. }
+            | StateSnapshot::BleAdvertising { .. }
+            | StateSnapshot::BleBond { .. }
+            | StateSnapshot::BleGattCharacteristic { .. }
+            | StateSnapshot::BleLocalGattTable { .. } => {
+                Err("BLE rollback handler pending implementation".to_string())
+            }
         }
     }
 
@@ -241,7 +285,12 @@ impl SyscallExecutor for KernelSyscallExecutor {
             StateSnapshot::I2cRegister { .. } => iot::probe_i2c_reg(&self.root, snapshot),
             StateSnapshot::PackageTransaction { .. }
             | StateSnapshot::ServiceSpec { .. }
-            | StateSnapshot::WifiConnection { .. } => Ok(()),
+            | StateSnapshot::WifiConnection { .. }
+            | StateSnapshot::BleAdapterConfig { .. }
+            | StateSnapshot::BleAdvertising { .. }
+            | StateSnapshot::BleBond { .. }
+            | StateSnapshot::BleGattCharacteristic { .. }
+            | StateSnapshot::BleLocalGattTable { .. } => Ok(()),
         }
     }
 

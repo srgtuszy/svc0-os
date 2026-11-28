@@ -48,6 +48,9 @@ pub const PROTECTED_FILE_PATHS: &[&str] = &[
     "/etc/group",
     "/etc/ssh/ssh_host_ed25519_key",
     "/data/etc/ssh/ssh_host_ed25519_key",
+    "/etc/wpa_supplicant/wpa_supplicant.conf",
+    "/data/etc/wpa_supplicant/wpa_supplicant.conf",
+    "/boot/wifi.conf",
 ];
 
 /// 3-tier safety classification governing execution and watchdog rollback.
@@ -215,6 +218,16 @@ pub enum SysAdminTool {
         file_path: String,
         content: String,
     },
+    /// Read wireless interface status, current SSID, signal strength, and IPv4 lease (`wlan0`).
+    GetWifiStatus,
+    /// Scan nearby 2.4/5 GHz Wi-Fi networks sorted by signal strength (`iw dev wlan0 scan`).
+    ScanWifiNetworks,
+    /// Connect `wlan0` to a WPA2/WPA3-PSK (or open) Wi-Fi network with automatic rollback on failure.
+    ConnectWifi {
+        ssid: String,
+        #[serde(default)]
+        psk: Option<String>,
+    },
 }
 
 /// Multi-step conversational agent turn decision constrained by `AgentDecisionMasker`.
@@ -317,6 +330,9 @@ impl SysAdminTool {
             Self::RunPackageBinary { .. } => "run_package_binary",
             Self::ReadConfigFile { .. } => "read_config_file",
             Self::WriteManagedFile { .. } => "write_managed_file",
+            Self::GetWifiStatus => "get_wifi_status",
+            Self::ScanWifiNetworks => "scan_wifi_networks",
+            Self::ConnectWifi { .. } => "connect_wifi",
         }
     }
 
@@ -334,14 +350,17 @@ impl SysAdminTool {
             | Self::ListInstalledPackages
             | Self::ListServices
             | Self::ReadServiceLogs { .. }
-            | Self::ReadConfigFile { .. } => ToolSafetyClass::ReadOnly,
+            | Self::ReadConfigFile { .. }
+            | Self::GetWifiStatus
+            | Self::ScanWifiNetworks => ToolSafetyClass::ReadOnly,
 
             Self::SetLinkState { .. }
             | Self::SetCpuGovernor { .. }
             | Self::WriteSysctl { .. }
             | Self::InstallPackage { .. }
             | Self::UpsertService { .. }
-            | Self::WriteManagedFile { .. } => ToolSafetyClass::Reversible,
+            | Self::WriteManagedFile { .. }
+            | Self::ConnectWifi { .. } => ToolSafetyClass::Reversible,
 
             Self::ControlService { action, .. } => match action {
                 ServiceAction::Start | ServiceAction::Restart => ToolSafetyClass::Reversible,
@@ -450,6 +469,30 @@ impl SysAdminTool {
                 }
                 Ok(())
             }
+            Self::ConnectWifi { ssid, psk } => {
+                if ssid.is_empty()
+                    || ssid.len() > 32
+                    || ssid.bytes().any(|b| !(0x20..=0x7E).contains(&b) || b == b'"' || b == b'\\')
+                {
+                    return Err(ContractValidationError::InvalidWifiConfig(
+                        "SSID must be 1..=32 printable ASCII characters without quotes or backslashes"
+                            .to_string(),
+                    ));
+                }
+                if let Some(pass) = psk {
+                    if pass.len() < 8
+                        || pass.len() > 63
+                        || pass
+                            .bytes()
+                            .any(|b| !(0x20..=0x7E).contains(&b) || b == b'"' || b == b'\\')
+                    {
+                        return Err(ContractValidationError::InvalidWifiConfig(
+                            "WPA2/WPA3 PSK must be 8..=63 printable ASCII characters".to_string(),
+                        ));
+                    }
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -521,6 +564,8 @@ pub enum ContractValidationError {
     InvalidManagedPath(String),
     #[error("invalid managed file content: {0}")]
     InvalidFileContent(String),
+    #[error("invalid Wi-Fi configuration: {0}")]
+    InvalidWifiConfig(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -647,6 +692,25 @@ pub struct ManagedFileContent {
     pub content: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WifiNetworkInfo {
+    pub ssid: String,
+    pub signal_dbm: i32,
+    pub security: String,
+    pub connected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WifiStatusInfo {
+    pub interface: String,
+    pub present: bool,
+    pub up: bool,
+    pub connected: bool,
+    pub ssid: Option<String>,
+    pub signal_dbm: Option<i32>,
+    pub ipv4_addrs: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum ToolOutput {
@@ -662,6 +726,8 @@ pub enum ToolOutput {
     ServiceLogs(ServiceLogOutput),
     CommandExec(CommandExecOutput),
     FileContent(ManagedFileContent),
+    WifiStatus(WifiStatusInfo),
+    WifiScan(Vec<WifiNetworkInfo>),
     Mutated { summary: String },
 }
 
@@ -812,6 +878,33 @@ impl ToolResult {
             Some(ToolOutput::FileContent(fc)) => {
                 let clipped: String = fc.content.chars().take(160).collect();
                 format!("{} ({} B): {}", fc.path, fc.bytes, clipped)
+            }
+            Some(ToolOutput::WifiStatus(ws)) => {
+                if !ws.present {
+                    format!("wireless interface {} not present", ws.interface)
+                } else if ws.connected {
+                    format!(
+                        "{} connected to '{}' (signal={} dBm, addrs={:?})",
+                        ws.interface,
+                        ws.ssid.as_deref().unwrap_or("?"),
+                        ws.signal_dbm.unwrap_or(0),
+                        ws.ipv4_addrs
+                    )
+                } else {
+                    format!("{} disconnected (up={})", ws.interface, ws.up)
+                }
+            }
+            Some(ToolOutput::WifiScan(nets)) => {
+                if nets.is_empty() {
+                    "no Wi-Fi networks found".to_string()
+                } else {
+                    let top: Vec<String> = nets
+                        .iter()
+                        .take(6)
+                        .map(|n| format!("{} ({}dBm, {})", n.ssid, n.signal_dbm, n.security))
+                        .collect();
+                    format!("{} Wi-Fi network(s): {}", nets.len(), top.join(", "))
+                }
             }
             Some(ToolOutput::Mutated { summary }) => summary.clone(),
             None => format!("{} succeeded", self.tool_name),
@@ -1006,6 +1099,34 @@ impl fmt::Display for ToolResult {
                     writeln!(f, "  {line}")?;
                 }
             }
+            Some(ToolOutput::WifiStatus(ws)) => {
+                writeln!(
+                    f,
+                    "  {}: present={} up={} connected={} ssid={:?} signal_dbm={:?} addrs={:?}",
+                    ws.interface, ws.present, ws.up, ws.connected, ws.ssid, ws.signal_dbm, ws.ipv4_addrs
+                )?;
+            }
+            Some(ToolOutput::WifiScan(nets)) => {
+                if nets.is_empty() {
+                    writeln!(f, "  (no Wi-Fi networks detected)")?;
+                } else {
+                    writeln!(
+                        f,
+                        "  {:<28} {:>9} {:<14}  ACTIVE",
+                        "SSID", "SIGNAL", "SECURITY"
+                    )?;
+                    for n in nets {
+                        writeln!(
+                            f,
+                            "  {:<28} {:>6} dBm {:<14}  {}",
+                            n.ssid,
+                            n.signal_dbm,
+                            n.security,
+                            if n.connected { "*" } else { "" }
+                        )?;
+                    }
+                }
+            }
             Some(ToolOutput::Mutated { summary }) => {
                 writeln!(f, "  {summary}")?;
             }
@@ -1117,6 +1238,11 @@ pub enum StateSnapshot {
         existed: bool,
         previous_bytes: Vec<u8>,
         previous_mode: u32,
+    },
+    WifiConnection {
+        interface: String,
+        previous_conf: Option<Vec<u8>>,
+        was_service_running: bool,
     },
 }
 

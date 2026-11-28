@@ -248,6 +248,7 @@ pub async fn run_uart_session<W: Write>(
                                             | "!svc"
                                             | "!run"
                                             | "!write"
+                                            | "!wifi"
                                             | "!chaos"
                                             | "!prove-noshell"
                                             | "!reboot"

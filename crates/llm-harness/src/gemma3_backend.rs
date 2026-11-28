@@ -22,13 +22,13 @@ use crate::tokenizer::GemmaTokenizer;
 /// network, package, service, and managed-file intents.
 pub const STATIC_SYSTEM_PROMPT: &str = "\
 <start_of_turn>developer
-Output JSON {\"tool\":...} matching one declaration:
+Output JSON {\"tool\": ...} matching one declaration:
 <start_function_declaration>declaration:list_processes{description:<escape>list top processes eating memory or CPU by RSS<escape>,parameters:{properties:{limit:{type:<escape>INTEGER<escape>}},type:<escape>OBJECT<escape>}}<end_function_declaration>\
 <start_function_declaration>declaration:get_memory_stats{description:<escape>read free RAM and system memory usage<escape>,parameters:{type:<escape>OBJECT<escape>}}<end_function_declaration>\
-<start_function_declaration>declaration:get_disk_usage{description:<escape>check disk space and storage usage<escape>,parameters:{properties:{path:{type:<escape>STRING<escape>}},type:<escape>OBJECT<escape>}}<end_function_declaration>\
+<start_function_declaration>declaration:get_disk_usage{description:<escape>check free disk space on path /<escape>,parameters:{properties:{path:{type:<escape>STRING<escape>}},type:<escape>OBJECT<escape>}}<end_function_declaration>\
 <start_function_declaration>declaration:list_net_interfaces{description:<escape>show network interfaces and IP addresses<escape>,parameters:{type:<escape>OBJECT<escape>}}<end_function_declaration>\
-<start_function_declaration>declaration:get_psi_pressure{description:<escape>read CPU memory IO pressure stall<escape>,parameters:{type:<escape>OBJECT<escape>}}<end_function_declaration>\
-<start_function_declaration>declaration:read_kernel_logs{description:<escape>read recent kernel dmesg logs<escape>,parameters:{properties:{lines:{type:<escape>INTEGER<escape>}},type:<escape>OBJECT<escape>}}<end_function_declaration>\
+<start_function_declaration>declaration:get_psi_pressure{description:<escape>check cpu pressure right now<escape>,parameters:{type:<escape>OBJECT<escape>}}<end_function_declaration>\
+<start_function_declaration>declaration:read_kernel_logs{description:<escape>show last 10 kernel log messages<escape>,parameters:{properties:{lines:{type:<escape>INTEGER<escape>}},type:<escape>OBJECT<escape>}}<end_function_declaration>\
 <start_function_declaration>declaration:get_hardware_telemetry{description:<escape>read CPU governor and temperatures<escape>,parameters:{type:<escape>OBJECT<escape>}}<end_function_declaration>\
 <start_function_declaration>declaration:search_packages{description:<escape>search Alpine packages by keyword<escape>,parameters:{properties:{query:{type:<escape>STRING<escape>}},required:[<escape>query<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>\
 <start_function_declaration>declaration:list_installed_packages{description:<escape>list installed Alpine packages<escape>,parameters:{type:<escape>OBJECT<escape>}}<end_function_declaration>\
@@ -41,6 +41,9 @@ Output JSON {\"tool\":...} matching one declaration:
 <start_function_declaration>declaration:run_package_binary{description:<escape>run installed binary command<escape>,parameters:{properties:{binary:{type:<escape>STRING<escape>}},required:[<escape>binary<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>\
 <start_function_declaration>declaration:read_config_file{description:<escape>read config file path<escape>,parameters:{properties:{file_path:{type:<escape>STRING<escape>}},required:[<escape>file_path<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>\
 <start_function_declaration>declaration:write_managed_file{description:<escape>write content to managed file path<escape>,parameters:{properties:{content:{type:<escape>STRING<escape>},file_path:{type:<escape>STRING<escape>}},required:[<escape>content<escape>,<escape>file_path<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>\
+<start_function_declaration>declaration:get_wifi_status{description:<escape>check Wi-Fi wireless connection status and SSID<escape>,parameters:{type:<escape>OBJECT<escape>}}<end_function_declaration>\
+<start_function_declaration>declaration:scan_wifi_networks{description:<escape>scan nearby Wi-Fi networks and SSIDs<escape>,parameters:{type:<escape>OBJECT<escape>}}<end_function_declaration>\
+<start_function_declaration>declaration:connect_wifi{description:<escape>connect Wi-Fi wlan0 to SSID with optional WPA password psk<escape>,parameters:{properties:{psk:{type:<escape>STRING<escape>},ssid:{type:<escape>STRING<escape>}},required:[<escape>ssid<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>\
 <start_function_declaration>declaration:set_link_state{description:<escape>set link state up or down for network interface eth0<escape>,parameters:{properties:{iface:{type:<escape>STRING<escape>},up:{type:<escape>BOOLEAN<escape>}},required:[<escape>iface<escape>,<escape>up<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>\
 <start_function_declaration>declaration:set_cpu_governor{description:<escape>set CPU scaling governor<escape>,parameters:{properties:{governor:{enum:[<escape>performance<escape>,<escape>schedutil<escape>,<escape>powersave<escape>],type:<escape>STRING<escape>}},required:[<escape>governor<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>\
 <start_function_declaration>declaration:write_sysctl{description:<escape>write kernel sysctl key=value<escape>,parameters:{properties:{key:{type:<escape>STRING<escape>},value:{type:<escape>STRING<escape>}},required:[<escape>key<escape>,<escape>value<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>\
@@ -449,6 +452,39 @@ pub struct Gemma3Backend {
 }
 
 impl Gemma3Backend {
+    /// Load lazy `Gemma3` weights over `mmap` without running system prompt prefill yet,
+    /// allowing callers to drop transient GGUF metadata tables before prefill allocates KV tensors.
+    pub fn load_unprefilled(
+        mmap: Arc<Mmap>,
+        ct: &gguf_file::Content,
+        cursor: &mut Cursor<&[u8]>,
+    ) -> std::result::Result<Self, String> {
+        let base_model = LazyGemma3Model::from_gguf(mmap, ct, cursor, &Device::Cpu)
+            .map_err(|e| format!("failed to load gemma3 weights: {e}"))?;
+        Ok(Self {
+            base_model,
+            system_kv_tokens: 0,
+        })
+    }
+
+    /// Evaluate `sys_text` once into the cached KV prefix.
+    pub fn prefill_system_prompt(
+        &mut self,
+        tokenizer: &GemmaTokenizer,
+        sys_text: &str,
+    ) -> std::result::Result<(), String> {
+        let sys_tokens = tokenizer.encode(sys_text, tokenizer.add_bos_token());
+        self.system_kv_tokens = sys_tokens.len();
+
+        let sys_tensor = Tensor::new(sys_tokens.as_slice(), &Device::Cpu)
+            .and_then(|t| t.unsqueeze(0))
+            .map_err(|e| format!("failed to build system prefix tensor: {e}"))?;
+
+        self.base_model
+            .forward_prefill_only(&sys_tensor, 0)
+            .map_err(|e| format!("gemma3 system prompt prefill failed: {e}"))
+    }
+
     /// Load lazy `Gemma3` weights over `mmap` and evaluate `STATIC_SYSTEM_PROMPT` once.
     pub fn from_gguf(
         mmap: Arc<Mmap>,
@@ -469,24 +505,9 @@ impl Gemma3Backend {
         tokenizer: &GemmaTokenizer,
         sys_text: &str,
     ) -> std::result::Result<Self, String> {
-        let mut base_model = LazyGemma3Model::from_gguf(mmap, ct, cursor, &Device::Cpu)
-            .map_err(|e| format!("failed to load gemma3 weights: {e}"))?;
-
-        let sys_tokens = tokenizer.encode(sys_text, tokenizer.add_bos_token());
-        let system_kv_tokens = sys_tokens.len();
-
-        let sys_tensor = Tensor::new(sys_tokens.as_slice(), &Device::Cpu)
-            .and_then(|t| t.unsqueeze(0))
-            .map_err(|e| format!("failed to build system prefix tensor: {e}"))?;
-
-        base_model
-            .forward_prefill_only(&sys_tensor, 0)
-            .map_err(|e| format!("gemma3 system prompt prefill failed: {e}"))?;
-
-        Ok(Self {
-            base_model,
-            system_kv_tokens,
-        })
+        let mut backend = Self::load_unprefilled(mmap, ct, cursor)?;
+        backend.prefill_system_prompt(tokenizer, sys_text)?;
+        Ok(backend)
     }
 
     pub fn system_kv_tokens(&self) -> usize {

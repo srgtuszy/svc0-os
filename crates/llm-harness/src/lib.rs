@@ -43,7 +43,8 @@ Tools:
 - System: set_link_state(iface,up,mtu), set_cpu_governor(governor), write_sysctl(key,value), kill_process(pid,signal), system_reboot(mode)
 - Packages: search_packages(query), list_installed_packages, install_package(name), remove_package(name)
 - Services: list_services, read_service_logs(service,lines), upsert_service(service,binary,args,port), control_service(service,action), run_package_binary(binary,args)
-- Files: read_config_file(file_path), write_managed_file(file_path,content)";
+- Files: read_config_file(file_path), write_managed_file(file_path,content)
+- Wi-Fi: get_wifi_status, scan_wifi_networks, connect_wifi(ssid,psk)";
 
 const ENGLISH_REPLY_INSTRUCTION: &str = "Respond to the user in 1-3 clear, concise plain-English sentences summarizing the result (no JSON, no markdown code blocks):";
 
@@ -64,7 +65,7 @@ enum LoadedBackend {
 struct WorkerState {
     tokenizer: GemmaTokenizer,
     masker: SysAdminToolMasker,
-    agent_masker: SysAdminToolMasker,
+    agent_masker: Option<SysAdminToolMasker>,
     english_allowed_mask: Vec<bool>,
     is_function_router: bool,
     backend: LoadedBackend,
@@ -273,15 +274,43 @@ fn load_worker_state(
     let quant_format = detect_quant_format(&ct);
     let is_function_router = detect_is_function_router(&ct, &arch);
     let tokenizer = GemmaTokenizer::from_gguf(&ct)?;
-    let masker = SysAdminToolMasker::new(&tokenizer)?;
-    let agent_masker = masker.with_shared_vocab(SchemaDfa::from_agent_decision_schema()?);
-    let english_allowed_mask = build_english_allowed_mask(&tokenizer);
 
-    let backend = match arch.as_str() {
+    enum UnprefilledBackend {
+        Gemma3(Gemma3Backend),
+        Gemma4(Gemma4Weights),
+    }
+
+    let unprefilled = match arch.as_str() {
         "gemma4" => {
-            let mut base_model =
-                Gemma4Weights::from_gguf(mmap.clone(), &ct, &mut cursor, &Device::Cpu)
-                    .map_err(|e| format!("failed to load gemma4 weights: {e}"))?;
+            let base_model = Gemma4Weights::from_gguf(mmap.clone(), &ct, &mut cursor, &Device::Cpu)
+                .map_err(|e| format!("failed to load gemma4 weights: {e}"))?;
+            UnprefilledBackend::Gemma4(base_model)
+        }
+        "gemma3" | "gemma2" | "gemma" => {
+            let b = Gemma3Backend::load_unprefilled(mmap.clone(), &ct, &mut cursor)?;
+            UnprefilledBackend::Gemma3(b)
+        }
+        other => {
+            return Err(format!("unsupported GGUF architecture `{other}`"));
+        }
+    };
+
+    // Free ~40 MiB of parsed GGUF header/token metadata (`262k` Value::String entries) BEFORE
+    // constructing the vocabulary trie and allocating transient KV prefill tensors.
+    drop(ct);
+
+    let masker = SysAdminToolMasker::new(&tokenizer)?;
+    let (agent_masker, english_allowed_mask) = if is_function_router {
+        (None, Vec::new())
+    } else {
+        (
+            Some(masker.with_shared_vocab(SchemaDfa::from_agent_decision_schema()?)),
+            build_english_allowed_mask(&tokenizer),
+        )
+    };
+
+    let backend = match unprefilled {
+        UnprefilledBackend::Gemma4(mut base_model) => {
             let sys_text = format_conversational_system_prefix(&tokenizer);
             let sys_tokens = tokenizer.encode(&sys_text, tokenizer.add_bos_token());
             let system_kv_tokens = sys_tokens.len();
@@ -296,23 +325,14 @@ fn load_worker_state(
                 system_kv_tokens,
             }
         }
-        "gemma3" | "gemma2" | "gemma" => {
-            let b = if is_function_router {
-                Gemma3Backend::from_gguf(mmap.clone(), &ct, &mut cursor, &tokenizer)?
+        UnprefilledBackend::Gemma3(mut b) => {
+            let sys_text = if is_function_router {
+                tokenizer.format_user_prefix(gemma3_backend::STATIC_SYSTEM_PROMPT)
             } else {
-                let sys_text = format_conversational_system_prefix(&tokenizer);
-                Gemma3Backend::from_gguf_with_prefix_text(
-                    mmap.clone(),
-                    &ct,
-                    &mut cursor,
-                    &tokenizer,
-                    &sys_text,
-                )?
+                format_conversational_system_prefix(&tokenizer)
             };
+            b.prefill_system_prompt(&tokenizer, &sys_text)?;
             LoadedBackend::Gemma3(b)
-        }
-        other => {
-            return Err(format!("unsupported GGUF architecture `{other}`"));
         }
     };
 
@@ -631,11 +651,15 @@ fn run_agent_step(
 
     let t0 = Instant::now();
     let suffix = format_conversational_agent_suffix(&state.tokenizer, history, recent_events);
+    let agent_masker = state
+        .agent_masker
+        .as_mut()
+        .ok_or_else(|| "conversational agent_masker not initialized".to_string())?;
 
     let (raw_json, generated_tokens) = match &state.backend {
         LoadedBackend::Gemma3(b) => b.generate_constrained_raw_suffix(
             &state.tokenizer,
-            &mut state.agent_masker,
+            agent_masker,
             &suffix,
             MAX_AGENT_STEP_TOKENS,
         )?,
@@ -646,7 +670,7 @@ fn run_agent_step(
             base_model,
             *system_kv_tokens,
             &state.tokenizer,
-            &mut state.agent_masker,
+            agent_masker,
             &suffix,
             MAX_AGENT_STEP_TOKENS,
         )?,
@@ -1315,6 +1339,15 @@ fn describe_tool_result_in_english(tool: Option<&SysAdminTool>, raw_result: &str
         )),
         Some(SysAdminTool::SystemReboot { mode }) => {
             ensure_period(&format!("Initiated system {mode:?}: {single_line}"))
+        }
+        Some(SysAdminTool::GetWifiStatus) => {
+            ensure_period(&format!("Wi-Fi wireless status: {single_line}"))
+        }
+        Some(SysAdminTool::ScanWifiNetworks) => {
+            ensure_period(&format!("Wi-Fi scan results: {single_line}"))
+        }
+        Some(SysAdminTool::ConnectWifi { ssid, .. }) => {
+            ensure_period(&format!("Wi-Fi connection to '{ssid}': {single_line}"))
         }
         None => {
             if let Some(rest) = single_line.strip_prefix("RAM ") {

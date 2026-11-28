@@ -33,6 +33,13 @@ mkdir -p \
     "$STAGE/overlay/work" \
     "$STAGE/apps"
 
+if [[ -n "${SVC0_SEED_APKS:-}" ]]; then
+    SEED_ARCH="${SVC0_SEED_ARCH:-aarch64}"
+    echo "[data-disk] Pre-seeding RSA-verified Alpine ($SEED_ARCH) packages into overlay/upper: $SVC0_SEED_APKS"
+    # shellcheck disable=SC2086
+    cargo run --release -p pkg-manager --bin svc0-seed-apks -- "$STAGE/overlay/upper" "$SEED_ARCH" $SVC0_SEED_APKS
+fi
+
 cat > "$STAGE/overlay/lower/etc/apk/repositories" <<'EOF'
 http://dl-cdn.alpinelinux.org/alpine/v3.21/main
 http://dl-cdn.alpinelinux.org/alpine/v3.21/community

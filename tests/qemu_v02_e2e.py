@@ -509,10 +509,15 @@ def verify_rpi5_image_layout(repo_root: pathlib.Path, artifacts_dir: pathlib.Pat
             "Image-rpi5",
             "initramfs-aarch64.cpio",
             "bcm2712-rpi-5-b.dtb",
+            "wifi.conf.example",
         ]
         for req in required_files:
             if req.lower() not in fat_lower:
                 fail(f"RPi5 FAT32 bootfs missing {req!r}; mdir entries={sorted(fat_entries)}")
+
+        ov_out = subprocess.check_output(["mdir", "-b", "-i", boot_target, "::/overlays"], text=True)
+        if "overlay_map.dtb" not in ov_out.lower():
+            fail(f"RPi5 FAT32 bootfs ::/overlays missing overlay_map.dtb; got {ov_out!r}")
 
         cmdline_txt = subprocess.check_output(
             ["mtype", "-i", boot_target, "::/cmdline.txt"], text=True
@@ -814,10 +819,23 @@ def main() -> None:
         if ssh_transcript.count("[gemma] {") < 2 or ssh_transcript.count("[reply] ") < 2:
             vm1.abort(f"expected >=2 [gemma] and [reply] turns in SSH transcript:\n{ssh_transcript}")
 
-        # Verify gemma-worker is alive & isolated in !ps
+        # Verify gemma-worker is alive & isolated in !ps, plus Wi-Fi Tier-0 & PSK secret guards
         rc, ps_out, _ = ssh_exec(ssh_port1, known_hosts, "!ps", vm=vm1)
         if rc != 0 or "gemma-worker" not in ps_out:
             vm1.abort(f"expected isolated gemma-worker child in !ps output:\n{ps_out}")
+
+        rc, wifi_st, _ = ssh_exec(ssh_port1, known_hosts, "!wifi status", vm=vm1)
+        if rc != 0 or "[ok] get_wifi_status" not in wifi_st:
+            vm1.abort(f"!wifi status failed: rc={rc} out={wifi_st!r}")
+
+        for bad_wifi_cmd in (
+            "!wifi connect HomeWiFi short",
+            "!cat /etc/wpa_supplicant/wpa_supplicant.conf",
+            "!write /etc/wpa_supplicant/wpa_supplicant.conf pwn",
+        ):
+            rc_w, out_w, _ = ssh_exec(ssh_port1, known_hosts, bad_wifi_cmd, vm=vm1)
+            if rc_w == 0 or ("[rejected]" not in out_w and "[err]" not in out_w):
+                vm1.abort(f"expected {bad_wifi_cmd!r} to be rejected, got rc={rc_w} out={out_w!r}")
 
         vm1.clean_poweroff()
         print("PASS (boot1): OverlayFS, APK tamper/install, cgroup supervisor, live service rollback, and conversational ReAct verified.")

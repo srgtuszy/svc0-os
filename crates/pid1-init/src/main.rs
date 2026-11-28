@@ -6,6 +6,7 @@ mod llm_lazy;
 mod mounts;
 mod seccomp;
 mod signals;
+mod wifi;
 
 use abi_contract::{ChaosKind, KernelEvent, LlmConstrainedEngine, RebootMode, SystemControl};
 use chaos::Pid1SystemControl;
@@ -21,6 +22,7 @@ use std::time::Duration;
 use svc_supervisor::{ServiceSupervisor, SupervisorConfig};
 use syscall_tools::KernelSyscallExecutor;
 use tokio::sync::broadcast;
+use wifi::WifiManager;
 
 fn main() {
     // Set thread pool caps while PID 1 is still single-threaded, before spawning any worker threads.
@@ -71,10 +73,14 @@ fn main() {
         }
     }
 
+    let wifi_manager = Arc::new(WifiManager::new());
+    wifi_manager.bootstrap_from_bootfs(Arc::clone(&supervisor));
+
     let executor = Arc::new(CompositeSyscallExecutor::new(
         KernelSyscallExecutor::new(),
         Arc::clone(&pkg_manager),
         Arc::clone(&supervisor),
+        Arc::clone(&wifi_manager),
     ));
 
     let reflex = Arc::new(EpollReflexController::new());

@@ -57,7 +57,8 @@ impl NfaBuilder {
         cur
     }
 
-    /// Optional single ASCII space (`' '`) around JSON structural punctuation.
+    /// Optional single ASCII space (`' '`) after `:` and `,` (accepting both compact
+    /// `serde_json::to_string` and FunctionGemma's Python `json.dumps` `": "` / `", "` spacing).
     fn add_opt_space(&mut self, from: usize) -> usize {
         let next = self.new_state();
         self.add_eps(from, next);
@@ -303,20 +304,31 @@ impl NfaBuilder {
                 self.add_eps(q_close, end);
             }
             "path" => {
-                // Filesystem mount path: starts with '/', safe path chars [a-zA-Z0-9_./-], disallowing '..'
-                let mut non_dot = Vec::new();
-                non_dot.extend(b'a'..=b'z');
-                non_dot.extend(b'A'..=b'Z');
-                non_dot.extend(b'0'..=b'9');
-                non_dot.extend([b'_', b'/', b'-']);
+                // Canonical filesystem mount path (`"/"` or `"/seg1/seg2"`): starts with `'/'`,
+                // safe path chars `[a-zA-Z0-9_./-]`, disallowing `'..'`, `'//'`, and trailing `'/'`.
+                let mut seg_chars = Vec::new();
+                seg_chars.extend(b'a'..=b'z');
+                seg_chars.extend(b'A'..=b'Z');
+                seg_chars.extend(b'0'..=b'9');
+                seg_chars.extend([b'_', b'-']);
 
-                let slash = self.new_state();
+                let root_slash = self.new_state();
+                let normal = self.new_state();
+                let sub_slash = self.new_state();
                 let after_dot = self.new_state();
-                self.add_byte(q_open, b'/', slash);
-                self.add_bytes(slash, &non_dot, slash);
-                self.add_byte(slash, b'.', after_dot);
-                self.add_bytes(after_dot, &non_dot, slash);
-                let q_close_1 = self.add_literal(slash, "\"");
+
+                self.add_byte(q_open, b'/', root_slash);
+                let q_root = self.add_literal(root_slash, "\"");
+                self.add_eps(q_root, end);
+
+                self.add_bytes(root_slash, &seg_chars, normal);
+                self.add_bytes(normal, &seg_chars, normal);
+                self.add_byte(normal, b'/', sub_slash);
+                self.add_bytes(sub_slash, &seg_chars, normal);
+                self.add_byte(normal, b'.', after_dot);
+                self.add_bytes(after_dot, &seg_chars, normal);
+
+                let q_close_1 = self.add_literal(normal, "\"");
                 self.add_eps(q_close_1, end);
                 let q_close_2 = self.add_literal(after_dot, "\"");
                 self.add_eps(q_close_2, end);
@@ -404,6 +416,42 @@ impl NfaBuilder {
                 self.add_bytes(body, &chars, body);
                 let q_close = self.add_literal(body, "\"");
                 self.add_eps(q_close, end);
+            }
+            "ssid" => {
+                // Wi-Fi SSID: 1..=32 printable ASCII without quotes or backslash
+                let mut chars = Vec::new();
+                for b in 0x20u8..=0x7Eu8 {
+                    if b != b'"' && b != b'\\' {
+                        chars.push(b);
+                    }
+                }
+                let mut prev = q_open;
+                for _ in 0..32 {
+                    let next = self.new_state();
+                    self.add_bytes(prev, &chars, next);
+                    let qc = self.add_literal(next, "\"");
+                    self.add_eps(qc, end);
+                    prev = next;
+                }
+            }
+            "psk" => {
+                // WPA2/WPA3-PSK passphrase: 8..=63 printable ASCII without quotes or backslash
+                let mut chars = Vec::new();
+                for b in 0x20u8..=0x7Eu8 {
+                    if b != b'"' && b != b'\\' {
+                        chars.push(b);
+                    }
+                }
+                let mut prev = q_open;
+                for i in 1..=63 {
+                    let next = self.new_state();
+                    self.add_bytes(prev, &chars, next);
+                    if i >= 8 {
+                        let qc = self.add_literal(next, "\"");
+                        self.add_eps(qc, end);
+                    }
+                    prev = next;
+                }
             }
             _ => {
                 // `value` or generic safe ASCII string: [a-zA-Z0-9_.,:/ -=+], no quotes/backslash/shell metachars
@@ -536,12 +584,16 @@ impl NfaBuilder {
                     "passwd",
                     "group",
                     "ssh/ssh_host_ed25519_key",
+                    "wpa_supplicant/wpa_supplicant.conf",
                     "apk/keys",
                 ];
                 let rel_end = self.add_rel_path_excluding(p_state, &forbidden_etc, "apk/keys");
                 self.add_eps(rel_end, end);
             } else if prefix == "/data/" {
-                let forbidden_data = ["etc/ssh/ssh_host_ed25519_key"];
+                let forbidden_data = [
+                    "etc/ssh/ssh_host_ed25519_key",
+                    "etc/wpa_supplicant/wpa_supplicant.conf",
+                ];
                 let rel_end = self.add_rel_path_excluding(p_state, &forbidden_data, "");
                 self.add_eps(rel_end, end);
             } else {
@@ -980,12 +1032,10 @@ impl SchemaDfa {
         let start = nfa.new_state();
         let accept = nfa.new_state();
 
-        // Shared prefix `{"tool":"` (with optional single space after `{` and `:`)
+        // Shared prefix `{"tool":` (optional single space only after `:` and `,`)
         let open_brace = nfa.add_literal(start, "{");
-        let after_open = nfa.add_opt_space(open_brace);
-        let after_tool_key = nfa.add_literal(after_open, "\"tool\"");
-        let after_ws1 = nfa.add_opt_space(after_tool_key);
-        let after_colon = nfa.add_literal(after_ws1, ":");
+        let after_tool_key = nfa.add_literal(open_brace, "\"tool\"");
+        let after_colon = nfa.add_literal(after_tool_key, ":");
         let tag_start = nfa.add_opt_space(after_colon);
 
         for variant in one_of {
@@ -1014,8 +1064,7 @@ impl SchemaDfa {
                 let after_comma = nfa.add_literal(cur, ",");
                 let after_ws_c = nfa.add_opt_space(after_comma);
                 let after_fname = nfa.add_literal(after_ws_c, &format!("\"{field_name}\""));
-                let after_ws_f = nfa.add_opt_space(after_fname);
-                let after_fcolon = nfa.add_literal(after_ws_f, ":");
+                let after_fcolon = nfa.add_literal(after_fname, ":");
                 let val_start = nfa.add_opt_space(after_fcolon);
 
                 let val_end = emit_property_value(
@@ -1030,8 +1079,7 @@ impl SchemaDfa {
                 cur = field_start;
             }
 
-            let before_close = nfa.add_opt_space(cur);
-            let closed = nfa.add_literal(before_close, "}");
+            let closed = nfa.add_literal(cur, "}");
             nfa.add_eps(closed, accept);
         }
 
@@ -1226,6 +1274,7 @@ fn canonical_property_order<'a>(
         "run_package_binary" => &["binary", "args"],
         "read_config_file" => &["file_path"],
         "write_managed_file" => &["file_path", "content"],
+        "connect_wifi" => &["ssid", "psk"],
         _ => &[],
     };
 

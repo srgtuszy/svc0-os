@@ -24,8 +24,32 @@ const EMBEDDED_ALPINE_KEYS: &[(&str, &str)] = &[
         include_str!("../keys/alpine-devel@lists.alpinelinux.org-5243ef4b.rsa.pub"),
     ),
     (
+        "alpine-devel@lists.alpinelinux.org-524d27bb.rsa.pub",
+        include_str!("../keys/alpine-devel@lists.alpinelinux.org-524d27bb.rsa.pub"),
+    ),
+    (
         "alpine-devel@lists.alpinelinux.org-5261cecb.rsa.pub",
         include_str!("../keys/alpine-devel@lists.alpinelinux.org-5261cecb.rsa.pub"),
+    ),
+    (
+        "alpine-devel@lists.alpinelinux.org-58199dcc.rsa.pub",
+        include_str!("../keys/alpine-devel@lists.alpinelinux.org-58199dcc.rsa.pub"),
+    ),
+    (
+        "alpine-devel@lists.alpinelinux.org-58cbb476.rsa.pub",
+        include_str!("../keys/alpine-devel@lists.alpinelinux.org-58cbb476.rsa.pub"),
+    ),
+    (
+        "alpine-devel@lists.alpinelinux.org-58e4f17d.rsa.pub",
+        include_str!("../keys/alpine-devel@lists.alpinelinux.org-58e4f17d.rsa.pub"),
+    ),
+    (
+        "alpine-devel@lists.alpinelinux.org-5e69ca50.rsa.pub",
+        include_str!("../keys/alpine-devel@lists.alpinelinux.org-5e69ca50.rsa.pub"),
+    ),
+    (
+        "alpine-devel@lists.alpinelinux.org-60ac2099.rsa.pub",
+        include_str!("../keys/alpine-devel@lists.alpinelinux.org-60ac2099.rsa.pub"),
     ),
     (
         "alpine-devel@lists.alpinelinux.org-6165ee59.rsa.pub",
@@ -34,6 +58,34 @@ const EMBEDDED_ALPINE_KEYS: &[(&str, &str)] = &[
     (
         "alpine-devel@lists.alpinelinux.org-61666e3f.rsa.pub",
         include_str!("../keys/alpine-devel@lists.alpinelinux.org-61666e3f.rsa.pub"),
+    ),
+    (
+        "alpine-devel@lists.alpinelinux.org-616a9724.rsa.pub",
+        include_str!("../keys/alpine-devel@lists.alpinelinux.org-616a9724.rsa.pub"),
+    ),
+    (
+        "alpine-devel@lists.alpinelinux.org-616abc23.rsa.pub",
+        include_str!("../keys/alpine-devel@lists.alpinelinux.org-616abc23.rsa.pub"),
+    ),
+    (
+        "alpine-devel@lists.alpinelinux.org-616ac3bc.rsa.pub",
+        include_str!("../keys/alpine-devel@lists.alpinelinux.org-616ac3bc.rsa.pub"),
+    ),
+    (
+        "alpine-devel@lists.alpinelinux.org-616adfeb.rsa.pub",
+        include_str!("../keys/alpine-devel@lists.alpinelinux.org-616adfeb.rsa.pub"),
+    ),
+    (
+        "alpine-devel@lists.alpinelinux.org-616ae350.rsa.pub",
+        include_str!("../keys/alpine-devel@lists.alpinelinux.org-616ae350.rsa.pub"),
+    ),
+    (
+        "alpine-devel@lists.alpinelinux.org-616db30d.rsa.pub",
+        include_str!("../keys/alpine-devel@lists.alpinelinux.org-616db30d.rsa.pub"),
+    ),
+    (
+        "alpine-devel@lists.alpinelinux.org-66ba20fe.rsa.pub",
+        include_str!("../keys/alpine-devel@lists.alpinelinux.org-66ba20fe.rsa.pub"),
     ),
 ];
 

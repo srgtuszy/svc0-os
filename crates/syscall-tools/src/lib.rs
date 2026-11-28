@@ -10,7 +10,8 @@ pub mod process;
 pub mod system_stats;
 
 pub use net::{
-    bring_up_default_networking, ensure_etc_network_files, spawn_background_dhcp_watcher,
+    acquire_dhcp_on_interface, bring_up_default_networking, ensure_etc_network_files,
+    get_net_interface, set_link_state, spawn_background_dhcp_watcher,
 };
 
 use std::path::{Path, PathBuf};
@@ -104,7 +105,10 @@ impl KernelSyscallExecutor {
             | SysAdminTool::ReadServiceLogs { .. }
             | SysAdminTool::UpsertService { .. }
             | SysAdminTool::ControlService { .. }
-            | SysAdminTool::RunPackageBinary { .. } => {
+            | SysAdminTool::RunPackageBinary { .. }
+            | SysAdminTool::GetWifiStatus
+            | SysAdminTool::ScanWifiNetworks
+            | SysAdminTool::ConnectWifi { .. } => {
                 Err(format!("{} requires v0.2 subsystem wiring", tool.name()))
             }
         }
@@ -177,6 +181,9 @@ impl SyscallExecutor for KernelSyscallExecutor {
             StateSnapshot::ServiceSpec { service, .. } => {
                 Err(format!("service rollback handler not bound for '{service}'"))
             }
+            StateSnapshot::WifiConnection { interface, .. } => {
+                Err(format!("Wi-Fi rollback handler not bound for '{interface}'"))
+            }
         }
     }
 
@@ -190,7 +197,9 @@ impl SyscallExecutor for KernelSyscallExecutor {
             StateSnapshot::ManagedFile { .. } => {
                 managed_files::probe_managed_file(&self.root, snapshot)
             }
-            StateSnapshot::PackageTransaction { .. } | StateSnapshot::ServiceSpec { .. } => Ok(()),
+            StateSnapshot::PackageTransaction { .. }
+            | StateSnapshot::ServiceSpec { .. }
+            | StateSnapshot::WifiConnection { .. } => Ok(()),
         }
     }
 

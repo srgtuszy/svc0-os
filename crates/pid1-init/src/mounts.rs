@@ -69,8 +69,28 @@ fn mount_or_already_present(
     }
 }
 
-/// Inspect an ext4 superblock at byte offset 1024, returning `Some(volume_label)` if
+/// Candidate block devices probed for Partition 1 FAT32 `BOOTFS` on Raspberry Pi 5 (SD / NVMe).
+const BOOT_VFAT_CANDIDATES: &[&str] = &[
+    "/dev/mmcblk0p1",
+    "/dev/nvme0n1p1",
+    "/dev/sda1",
+    "/dev/vdc1",
+];
+
+/// Inspect a FAT32 boot sector (512 bytes) checking `0x55 0xAA` signature at offset 510
+/// and `"FAT32"` filesystem type tag at offset `0x52`.
+pub(crate) fn is_fat32_boot_partition(dev_path: &Path) -> bool {
+    let Ok(mut f) = File::open(dev_path) else {
+        return false;
+    };
+    let mut sector = [0u8; 512];
+    if f.read_exact(&mut sector).is_err() {
+        return false;
+    }
+    sector[510] == 0x55 && sector[511] == 0xAA && &sector[0x52..0x57] == b"FAT32"
+}
 /// the device holds a valid ext4 filesystem (`s_magic == 0xEF53`).
+/// Inspect an ext4 superblock at byte offset 1024, returning `Some(volume_label)` if
 pub(crate) fn probe_ext4_label(dev_path: &Path) -> Option<String> {
     let mut f = File::open(dev_path).ok()?;
     f.seek(SeekFrom::Start(EXT4_SUPERBLOCK_OFFSET)).ok()?;
@@ -199,10 +219,11 @@ fn ensure_fhs_directories() {
         "/etc/apk/keys",
         "/etc/ssh",
         "/etc/svc0/services",
+        "/etc/wpa_supplicant",
         "/var/cache/apk",
         "/var/lib/svc0",
         "/var/www",
-        "/run",
+        "/run/wpa_supplicant",
     ] {
         ensure_dir_all(dir, 0o755);
     }
@@ -361,6 +382,24 @@ pub fn mount_vfs() -> Vec<&'static str> {
             if mount_persistent_overlay() {
                 mounted.push("/mnt/sysroot");
             }
+        }
+    }
+
+    for &bdev in BOOT_VFAT_CANDIDATES {
+        let p = Path::new(bdev);
+        if p.exists()
+            && is_fat32_boot_partition(p)
+            && mount_or_already_present(
+                bdev,
+                "/boot",
+                "vfat",
+                MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+                0o555,
+                "/boot",
+            )
+        {
+            mounted.push("/boot");
+            break;
         }
     }
 

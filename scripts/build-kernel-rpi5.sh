@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Compile stripped CONFIG_MODULES=n, CONFIG_ARM64_4K_PAGES=y Linux kernel + DTBs
-# for Raspberry Pi 5 (BCM2712 + RP1 southbridge Gigabit Ethernet, SDHCI, PCIe NVMe,
-# /dev/ttyAMA10 debug UART, BCM2835 hardware watchdog, OverlayFS).
+# Compile stripped CONFIG_MODULES=n, CONFIG_ARM64_4K_PAGES=y Linux kernel + DTBs + Overlays
+# for Raspberry Pi 5 (BCM2712 + RP1 Gigabit Ethernet + CYW43455 Wi-Fi with built-in firmware,
+# SDHCI, PCIe NVMe, /dev/ttyAMA10 debug UART, BCM2835 hardware watchdog, OverlayFS).
 set -euo pipefail
 
 RPI_BRANCH="${SVC0_RPI_KERNEL_BRANCH:-rpi-6.12.y}"
@@ -11,14 +11,44 @@ ARTIFACTS_DIR="$REPO_ROOT/artifacts"
 RPI_OUT_DIR="$ARTIFACTS_DIR/rpi5"
 CACHE_DIR="$ARTIFACTS_DIR/cache"
 WORK_BASE="/tmp/svc0-kbuild-rpi5-${USER:-builder}"
+FW_DIR="$WORK_BASE/builtin-fw"
+FW_STAGE="$WORK_BASE/fw-apk-stage"
 TARBALL="$CACHE_DIR/raspberrypi-linux-${RPI_BRANCH}.tar.gz"
 SRC_DIR="$WORK_BASE/linux-${RPI_BRANCH}"
 
-mkdir -p "$RPI_OUT_DIR" "$CACHE_DIR" "$WORK_BASE"
+mkdir -p "$RPI_OUT_DIR/overlays" "$CACHE_DIR" "$WORK_BASE"
 
-if [[ -f "$RPI_OUT_DIR/Image-rpi5" && -f "$RPI_OUT_DIR/bcm2712-rpi-5-b.dtb" && "${SVC0_FORCE_KERNEL_REBUILD:-0}" != "1" ]]; then
-    echo "[rpi5-kernel] Found cached $RPI_OUT_DIR/Image-rpi5 and DTBs"
+if [[ -f "$RPI_OUT_DIR/Image-rpi5" && -f "$RPI_OUT_DIR/bcm2712-rpi-5-b.dtb" && -f "$RPI_OUT_DIR/overlays/overlay_map.dtb" && "${SVC0_FORCE_KERNEL_REBUILD:-0}" != "1" ]]; then
+    echo "[rpi5-kernel] Found cached $RPI_OUT_DIR/Image-rpi5, DTBs, and overlays"
     exit 0
+fi
+
+# 1. Fetch & RSA-verify official Alpine CYW43455 Wi-Fi firmware + regulatory.db via pure-Rust pkg-manager
+if [[ ! -f "$FW_DIR/brcm/brcmfmac43455-sdio.raspberrypi,5-model-b.bin" ]]; then
+    echo "[rpi5-kernel] Fetching RSA-verified CYW43455 SDIO Wi-Fi firmware & regulatory.db..."
+    rm -rf "$FW_STAGE" "$FW_DIR"
+    mkdir -p "$FW_STAGE" "$FW_DIR/brcm"
+    cargo run --release -p pkg-manager --bin svc0-seed-apks -- \
+        "$FW_STAGE" aarch64 linux-firmware-brcm linux-firmware-cypress wireless-regdb
+
+    zstd -d -q -f "$FW_STAGE/lib/firmware/cypress/cyfmac43455-sdio-standard.bin.zst" \
+        -o "$FW_DIR/brcm/brcmfmac43455-sdio.raspberrypi,5-model-b.bin"
+    cp -f "$FW_DIR/brcm/brcmfmac43455-sdio.raspberrypi,5-model-b.bin" \
+        "$FW_DIR/brcm/brcmfmac43455-sdio.bin"
+
+    zstd -d -q -f "$FW_STAGE/lib/firmware/cypress/cyfmac43455-sdio.rpiltd.clm_blob.zst" \
+        -o "$FW_DIR/brcm/brcmfmac43455-sdio.raspberrypi,5-model-b.clm_blob"
+    cp -f "$FW_DIR/brcm/brcmfmac43455-sdio.raspberrypi,5-model-b.clm_blob" \
+        "$FW_DIR/brcm/brcmfmac43455-sdio.clm_blob"
+
+    zstd -d -q -f "$FW_STAGE/lib/firmware/brcm/brcmfmac43455-sdio.txt.zst" \
+        -o "$FW_DIR/brcm/brcmfmac43455-sdio.raspberrypi,5-model-b.txt"
+    cp -f "$FW_DIR/brcm/brcmfmac43455-sdio.raspberrypi,5-model-b.txt" \
+        "$FW_DIR/brcm/brcmfmac43455-sdio.txt"
+
+    cp -f "$FW_STAGE/lib/firmware/regulatory.db" "$FW_DIR/regulatory.db"
+    cp -f "$FW_STAGE/lib/firmware/regulatory.db.p7s" "$FW_DIR/regulatory.db.p7s"
+    rm -rf "$FW_STAGE"
 fi
 
 if [[ ! -s "$TARBALL" ]]; then
@@ -35,11 +65,11 @@ fi
 BDIR="$WORK_BASE/build-bcm2712"
 mkdir -p "$BDIR"
 
-echo "[rpi5-kernel] Configuring bcm2712_defconfig (4K pages, CONFIG_MODULES=n, RP1 + NVMe + OverlayFS)..."
+EXTRA_FW_LIST="brcm/brcmfmac43455-sdio.raspberrypi,5-model-b.bin brcm/brcmfmac43455-sdio.raspberrypi,5-model-b.clm_blob brcm/brcmfmac43455-sdio.raspberrypi,5-model-b.txt brcm/brcmfmac43455-sdio.bin brcm/brcmfmac43455-sdio.clm_blob brcm/brcmfmac43455-sdio.txt regulatory.db regulatory.db.p7s"
+
+echo "[rpi5-kernel] Configuring bcm2712_defconfig (4K pages, CONFIG_MODULES=n, RP1 Eth + CYW43455 Wi-Fi + NVMe + OverlayFS)..."
 make -C "$SRC_DIR" O="$BDIR" ARCH=arm64 LLVM=1 bcm2712_defconfig
 
-# Enforce 4 KiB page size for 100% Alpine aarch64 ELF mmap compatibility, monolithic
-# CONFIG_MODULES=n security, and built-in RP1 Ethernet/NVMe/SD/Watchdog/OverlayFS drivers.
 "$SRC_DIR/scripts/config" --file "$BDIR/.config" \
     --disable ARM64_16K_PAGES \
     --disable ARM64_64K_PAGES \
@@ -50,8 +80,6 @@ make -C "$SRC_DIR" O="$BDIR" ARCH=arm64 LLVM=1 bcm2712_defconfig
     --disable SOUND \
     --disable DRM \
     --disable BLUETOOTH \
-    --disable WIRELESS \
-    --disable WLAN \
     --disable MEDIA_SUPPORT \
     --disable NFS_FS \
     --disable BTRFS_FS \
@@ -98,6 +126,19 @@ make -C "$SRC_DIR" O="$BDIR" ARCH=arm64 LLVM=1 bcm2712_defconfig
     --enable ETHERNET \
     --enable NET_VENDOR_CADENCE \
     --enable MACB \
+    --enable WIRELESS \
+    --enable WLAN \
+    --enable CFG80211 \
+    --enable CFG80211_WEXT \
+    --enable WLAN_VENDOR_BROADCOM \
+    --enable BRCMUTIL \
+    --enable BRCMFMAC \
+    --enable BRCMFMAC_SDIO \
+    --enable FW_LOADER \
+    --enable FW_LOADER_COMPRESS \
+    --enable FW_LOADER_COMPRESS_ZSTD \
+    --set-str EXTRA_FIRMWARE "$EXTRA_FW_LIST" \
+    --set-str EXTRA_FIRMWARE_DIR "$FW_DIR" \
     --enable MMC \
     --enable MMC_SDHCI \
     --enable MMC_SDHCI_PLTFM \
@@ -120,7 +161,7 @@ make -C "$SRC_DIR" O="$BDIR" ARCH=arm64 LLVM=1 bcm2712_defconfig
 
 make -C "$SRC_DIR" O="$BDIR" ARCH=arm64 LLVM=1 olddefconfig
 
-echo "[rpi5-kernel] Compiling Image + Broadcom BCM2712 DTBs with $(nproc) threads..."
+echo "[rpi5-kernel] Compiling Image + Broadcom BCM2712 DTBs & Overlays with $(nproc) threads..."
 make -C "$SRC_DIR" O="$BDIR" ARCH=arm64 LLVM=1 -j"$(nproc)" Image dtbs
 
 cp -f "$BDIR/arch/arm64/boot/Image" "$RPI_OUT_DIR/Image-rpi5"
@@ -130,5 +171,9 @@ for dtb in bcm2712-rpi-5-b.dtb bcm2712d0-rpi-5-b.dtb bcm2712-rpi-cm5-cm5io.dtb; 
     fi
 done
 
+if [[ -d "$BDIR/arch/arm64/boot/dts/overlays" ]]; then
+    cp -f "$BDIR/arch/arm64/boot/dts/overlays"/*.dtb* "$RPI_OUT_DIR/overlays/" 2>/dev/null || true
+fi
+
 ls -lh "$RPI_OUT_DIR"
-echo "[rpi5-kernel] Raspberry Pi 5 4K-page monolithic kernel & DTBs ready in $RPI_OUT_DIR"
+echo "[rpi5-kernel] Raspberry Pi 5 4K-page monolithic kernel (RP1 Eth + CYW43455 Wi-Fi) & overlays ready in $RPI_OUT_DIR"

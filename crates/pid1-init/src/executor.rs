@@ -1,7 +1,8 @@
 //! Unified `PID 1` [`SyscallExecutor`] composing kernel telemetry/net/file syscalls
 //! (`KernelSyscallExecutor`), pure-Rust Alpine APK package management (`ApkPackageManager`),
-//! and `cgroup v2` zero-shell service supervision (`ServiceSupervisor`).
+//! `cgroup v2` zero-shell service supervision (`ServiceSupervisor`), and `wlan0` Wi-Fi (`WifiManager`).
 
+use crate::wifi::WifiManager;
 use abi_contract::{
     ProcessSummary, StateSnapshot, SysAdminTool, SyscallExecutor, ToolOutput, ToolResult,
 };
@@ -15,6 +16,7 @@ pub struct CompositeSyscallExecutor {
     kernel: KernelSyscallExecutor,
     pkg: Arc<ApkPackageManager>,
     supervisor: Arc<ServiceSupervisor>,
+    wifi: Arc<WifiManager>,
 }
 
 impl CompositeSyscallExecutor {
@@ -22,11 +24,13 @@ impl CompositeSyscallExecutor {
         kernel: KernelSyscallExecutor,
         pkg: Arc<ApkPackageManager>,
         supervisor: Arc<ServiceSupervisor>,
+        wifi: Arc<WifiManager>,
     ) -> Self {
         Self {
             kernel,
             pkg,
             supervisor,
+            wifi,
         }
     }
 
@@ -76,6 +80,19 @@ impl CompositeSyscallExecutor {
                     .run_binary(binary, args)
                     .map(ToolOutput::CommandExec),
             ),
+            SysAdminTool::GetWifiStatus => Some(
+                self.wifi
+                    .status(&self.supervisor)
+                    .map(ToolOutput::WifiStatus),
+            ),
+            SysAdminTool::ScanWifiNetworks => {
+                Some(self.wifi.scan(&self.supervisor).map(ToolOutput::WifiScan))
+            }
+            SysAdminTool::ConnectWifi { ssid, psk } => Some(
+                self.wifi
+                    .connect(&self.supervisor, ssid, psk.as_deref())
+                    .map(|summary| ToolOutput::Mutated { summary }),
+            ),
             _ => None,
         }
     }
@@ -107,6 +124,9 @@ impl SyscallExecutor for CompositeSyscallExecutor {
             SysAdminTool::UpsertService { .. } | SysAdminTool::ControlService { .. } => {
                 self.supervisor.snapshot_service(tool)
             }
+            SysAdminTool::ConnectWifi { .. } => {
+                self.wifi.snapshot_before_connect(&self.supervisor).map(Some)
+            }
             _ => self.kernel.snapshot_before(tool),
         }
     }
@@ -115,6 +135,9 @@ impl SyscallExecutor for CompositeSyscallExecutor {
         match snapshot {
             StateSnapshot::PackageTransaction { .. } => self.pkg.restore_transaction(snapshot),
             StateSnapshot::ServiceSpec { .. } => self.supervisor.restore_service(snapshot),
+            StateSnapshot::WifiConnection { .. } => {
+                self.wifi.restore_wifi(&self.supervisor, snapshot)
+            }
             _ => self.kernel.restore_snapshot(snapshot),
         }
     }
@@ -132,6 +155,9 @@ impl SyscallExecutor for CompositeSyscallExecutor {
                 }
             }
             StateSnapshot::ServiceSpec { .. } => self.supervisor.probe_service(snapshot),
+            StateSnapshot::WifiConnection { .. } => {
+                self.wifi.probe_wifi(&self.supervisor, snapshot)
+            }
             _ => self.kernel.health_probe(snapshot),
         }
     }

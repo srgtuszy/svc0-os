@@ -34,10 +34,23 @@ pub struct GemmaTokenizer {
     end_of_turn_id: Option<u32>,
     add_bos_token: bool,
     add_space_prefix: bool,
-    vocab_map: HashMap<String, u32>,
+    /// Flat open-addressed hash table (`u32::MAX` = empty) indexing `token_spans` into `token_data`
+    /// with zero per-token heap `String` allocations.
+    vocab_slots: Vec<u32>,
+    vocab_mask: usize,
     byte_tokens: [Option<u32>; 256],
     /// Special/control token literals sorted descending by length for exact matching during encode.
     special_literals: Vec<(String, u32)>,
+}
+
+#[inline]
+fn hash_token_bytes(bytes: &[u8]) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    (h ^ (h >> 32)) as usize
 }
 
 fn value_to_u32(v: &gguf_file::Value) -> Option<u32> {
@@ -74,16 +87,16 @@ impl GemmaTokenizer {
             .to_vec()
             .map_err(|e| format!("invalid `tokenizer.ggml.tokens`: {e}"))?;
 
-        let mut tokens = Vec::with_capacity(tokens_arr.len());
+        let vocab_size = tokens_arr.len();
+        if vocab_size == 0 {
+            return Err("GGUF vocabulary is empty".to_string());
+        }
+        let mut token_refs: Vec<&str> = Vec::with_capacity(vocab_size);
         for (idx, val) in tokens_arr.iter().enumerate() {
             let s = val
                 .to_string()
                 .map_err(|e| format!("token {idx} is not a string: {e}"))?;
-            tokens.push(s.clone());
-        }
-        let vocab_size = tokens.len();
-        if vocab_size == 0 {
-            return Err("GGUF vocabulary is empty".to_string());
+            token_refs.push(s.as_str());
         }
 
         let scores: Vec<f32> = match ct.metadata.get("tokenizer.ggml.scores") {
@@ -117,10 +130,12 @@ impl GemmaTokenizer {
                     .map_err(|e| format!("invalid `tokenizer.ggml.token_type`: {e}"))?;
                 arr.iter()
                     .enumerate()
-                    .map(|(i, x)| value_to_u32(x).unwrap_or_else(|| infer_token_type(&tokens[i])))
+                    .map(|(i, x)| {
+                        value_to_u32(x).unwrap_or_else(|| infer_token_type(token_refs[i]))
+                    })
                     .collect()
             }
-            None => tokens.iter().map(|t| infer_token_type(t)).collect(),
+            None => token_refs.iter().map(|t| infer_token_type(t)).collect(),
         };
         if token_types.len() != vocab_size {
             return Err(format!(
@@ -156,8 +171,8 @@ impl GemmaTokenizer {
             .and_then(|v| v.to_bool().ok())
             .unwrap_or(false);
 
-        Self::from_parts(
-            tokens,
+        Self::from_str_slices(
+            &token_refs,
             scores,
             token_types,
             bos_token_id,
@@ -168,10 +183,34 @@ impl GemmaTokenizer {
         )
     }
 
-    /// Construct directly from raw vocabulary vectors (used by `from_gguf` and unit tests).
+    /// Construct directly from raw vocabulary vectors (used by unit tests).
     #[allow(clippy::too_many_arguments)]
     pub fn from_parts(
         tokens: Vec<String>,
+        scores: Vec<f32>,
+        token_types: Vec<u32>,
+        bos_token_id: u32,
+        eos_token_id: u32,
+        unk_token_id: u32,
+        add_bos_token: bool,
+        add_space_prefix: bool,
+    ) -> Result<Self, String> {
+        let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+        Self::from_str_slices(
+            &refs,
+            scores,
+            token_types,
+            bos_token_id,
+            eos_token_id,
+            unk_token_id,
+            add_bos_token,
+            add_space_prefix,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_str_slices(
+        tokens: &[&str],
         scores: Vec<f32>,
         token_types: Vec<u32>,
         bos_token_id: u32,
@@ -186,22 +225,26 @@ impl GemmaTokenizer {
         let mut piece_data = Vec::with_capacity(vocab_size * 6);
         let mut piece_spans = Vec::with_capacity(vocab_size);
         let mut byte_tokens = [None; 256];
-        let mut vocab_map: HashMap<String, u32> = HashMap::with_capacity(vocab_size);
+        let cap = (vocab_size.saturating_mul(2)).next_power_of_two().max(16);
+        let vocab_mask = cap - 1;
+        let mut vocab_slots = vec![u32::MAX; cap];
         let mut special_map: HashMap<String, u32> = HashMap::new();
+        let mut decoded_buf = String::with_capacity(64);
 
-        for (id, tok) in tokens.into_iter().enumerate() {
+        for (id, &tok) in tokens.iter().enumerate() {
             let ty = token_types[id];
             let id_u32 = id as u32;
 
             let t_start = token_data.len() as u32;
             let t_len = tok.len().min(u16::MAX as usize);
-            token_data.push_str(&tok[..t_len]);
+            let tok_slice = &tok[..t_len];
+            token_data.push_str(tok_slice);
             token_spans.push((t_start, t_len as u16));
 
             let mut p_span = (0u32, 0u16);
             match ty {
                 TOKEN_TYPE_BYTE => {
-                    if let Some(b) = parse_byte_token(&tok) {
+                    if let Some(b) = parse_byte_token(tok) {
                         byte_tokens[b as usize].get_or_insert(id_u32);
                         let p_start = piece_data.len() as u32;
                         piece_data.push(b);
@@ -214,28 +257,44 @@ impl GemmaTokenizer {
                             && tok.starts_with('<')
                             && tok.ends_with('>')
                             && tok.len() >= 3
-                            && parse_byte_token(&tok).is_none()
+                            && parse_byte_token(tok).is_none()
                         {
-                            special_map.entry(tok).or_insert(id_u32);
+                            special_map.entry(tok.to_string()).or_insert(id_u32);
                         } else {
-                            let decoded = tok.replace(SPIECE_UNDERLINE, " ");
-                            let d_bytes = decoded.as_bytes();
+                            decoded_buf.clear();
+                            for ch in tok.chars() {
+                                decoded_buf.push(if ch == SPIECE_UNDERLINE { ' ' } else { ch });
+                            }
+                            let d_bytes = decoded_buf.as_bytes();
                             if d_bytes.len() <= u16::MAX as usize {
                                 let p_start = piece_data.len() as u32;
                                 piece_data.extend_from_slice(d_bytes);
                                 p_span = (p_start, d_bytes.len() as u16);
                             }
-                            vocab_map.entry(tok).or_insert(id_u32);
+
+                            let mut slot_idx = hash_token_bytes(tok_slice.as_bytes()) & vocab_mask;
+                            loop {
+                                let existing = vocab_slots[slot_idx];
+                                if existing == u32::MAX {
+                                    vocab_slots[slot_idx] = id_u32;
+                                    break;
+                                }
+                                let (es, el) = token_spans[existing as usize];
+                                if &token_data[es as usize..es as usize + el as usize] == tok_slice {
+                                    break;
+                                }
+                                slot_idx = (slot_idx + 1) & vocab_mask;
+                            }
                         }
                     }
                 }
                 TOKEN_TYPE_CONTROL => {
                     if !tok.is_empty() && !tok.starts_with("<unused") {
-                        special_map.entry(tok).or_insert(id_u32);
+                        special_map.entry(tok.to_string()).or_insert(id_u32);
                     }
                 }
                 _ => {
-                    // TOKEN_TYPE_UNKNOWN | TOKEN_TYPE_UNUSED -> excluded from piece_bytes and vocab_map
+                    // TOKEN_TYPE_UNKNOWN | TOKEN_TYPE_UNUSED -> excluded from piece_bytes and vocab_slots
                 }
             }
             piece_spans.push(p_span);
@@ -287,10 +346,26 @@ impl GemmaTokenizer {
             end_of_turn_id,
             add_bos_token,
             add_space_prefix,
-            vocab_map,
+            vocab_slots,
+            vocab_mask,
             byte_tokens,
             special_literals,
         })
+    }
+
+    #[inline]
+    fn lookup_vocab_id(&self, piece: &str) -> Option<u32> {
+        let mut idx = hash_token_bytes(piece.as_bytes()) & self.vocab_mask;
+        loop {
+            let slot = self.vocab_slots[idx];
+            if slot == u32::MAX {
+                return None;
+            }
+            if self.token_str(slot) == Some(piece) {
+                return Some(slot);
+            }
+            idx = (idx + 1) & self.vocab_mask;
+        }
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -517,7 +592,7 @@ impl GemmaTokenizer {
                         symbols: &[Symbol],
                         heap: &mut BinaryHeap<BpeCandidate>| {
             let s = &normalized[symbols[left].start..symbols[right].end];
-            if let Some(&id) = self.vocab_map.get(s) {
+            if let Some(id) = self.lookup_vocab_id(s) {
                 heap.push(BpeCandidate {
                     score: self.scores[id as usize],
                     start: symbols[left].start,
@@ -566,7 +641,7 @@ impl GemmaTokenizer {
             let sym = symbols[idx];
             if sym.alive {
                 let piece = &normalized[sym.start..sym.end];
-                if let Some(&id) = self.vocab_map.get(piece) {
+                if let Some(id) = self.lookup_vocab_id(piece) {
                     out.push(id);
                 } else {
                     for &b in piece.as_bytes() {

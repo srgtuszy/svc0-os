@@ -670,6 +670,24 @@ fn apply_background_dhcp_lease(iface: &str, lease: &DhcpLease) -> Result<(), Str
     Ok(())
 }
 
+/// Request and apply a live UDP DHCPv4 lease on `iface` (e.g. `wlan0` after WPA2/WPA3 association),
+/// updating interface IPv4 CIDR, default route, and `/etc/resolv.conf`.
+pub fn acquire_dhcp_on_interface(
+    iface: &str,
+    timeout: std::time::Duration,
+) -> Result<String, String> {
+    let lease = dhcp::request_dhcp_lease(iface, timeout)?;
+    apply_background_dhcp_lease(iface, &lease)?;
+    let gw_str = lease
+        .gateway
+        .map(|g| format!(" gw={g}"))
+        .unwrap_or_default();
+    Ok(format!(
+        "{iface}={}/{}{gw_str} (dhcp)",
+        lease.ip, lease.prefix_len
+    ))
+}
+
 fn iface_carrier_is_up(iface: &str) -> bool {
     fs::read_to_string(format!("/sys/class/net/{iface}/carrier"))
         .ok()

@@ -82,6 +82,7 @@ pub fn parse_tier0_command(line: &str) -> Option<Result<Tier0Command, String>> {
         "!run" => parse_run(rest).map(Tier0Command::Tool),
         "!cat" => parse_cat(rest).map(Tier0Command::Tool),
         "!write" => parse_write(rest).map(Tier0Command::Tool),
+        "!wifi" => parse_wifi(rest).map(Tier0Command::Tool),
         "!prove-noshell" => expect_no_args(cmd, rest, Tier0Command::ProveNoShell),
         "!chaos" => parse_chaos(rest).map(Tier0Command::Chaos),
         "!auto" => parse_auto(rest).map(Tier0Command::Auto),
@@ -124,6 +125,8 @@ pub fn help_text() -> &'static str {
         "  !run <binary> [args...]             Execute verified package binary via argv\n",
         "  !cat <file_path>                    Read managed file (/etc, /var/www, /data)\n",
         "  !write <file_path> <content>        Atomically write managed file (reversible)\n",
+        "  !wifi [status|scan|connect <ssid> [psk]]\n",
+        "                                      Inspect, scan, or join Wi-Fi (reversible)\n",
         "  !history | !clear                   Inspect or clear session conversation turns\n",
         "  !prove-noshell                      Prove seccomp execve(sh) -> EPERM\n",
         "  !chaos <memhog [mb]|netdrop|stop>   Inject/stop synthetic kernel faults\n",
@@ -446,6 +449,43 @@ fn parse_write(rest: &str) -> Result<SysAdminTool, String> {
         file_path: file_path.to_string(),
         content: content.to_string(),
     })
+}
+
+fn parse_wifi(rest: &str) -> Result<SysAdminTool, String> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("status") {
+        return Ok(SysAdminTool::GetWifiStatus);
+    }
+    if trimmed.eq_ignore_ascii_case("scan") {
+        return Ok(SysAdminTool::ScanWifiNetworks);
+    }
+    let Some((sub, tail)) = trimmed.split_once(char::is_whitespace) else {
+        return Err("usage: !wifi [status|scan|connect <ssid> [psk]]".to_string());
+    };
+    if !sub.eq_ignore_ascii_case("connect") {
+        return Err(format!(
+            "unknown !wifi subcommand '{sub}' (expected status, scan, or connect)"
+        ));
+    }
+    let tail = tail.trim();
+    if tail.is_empty() {
+        return Err("usage: !wifi connect <ssid> [psk]".to_string());
+    }
+    let (ssid, psk) = match tail.split_once(char::is_whitespace) {
+        Some((s, p)) => {
+            let p_trim = p.trim();
+            (
+                s.to_string(),
+                if p_trim.is_empty() {
+                    None
+                } else {
+                    Some(p_trim.to_string())
+                },
+            )
+        }
+        None => (tail.to_string(), None),
+    };
+    Ok(SysAdminTool::ConnectWifi { ssid, psk })
 }
 
 fn parse_chaos(rest: &str) -> Result<ChaosKind, String> {

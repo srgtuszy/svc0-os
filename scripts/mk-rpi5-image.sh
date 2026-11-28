@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Assemble a 100% rootless (zero sudo, zero losetup) 3-partition flashable SD / M.2 NVMe
-# image for Raspberry Pi 5 (4 GB / 8 GB):
-#   p1: bootfs      (128 MiB FAT32 LBA, 0x0c) — config.txt, cmdline.txt, DTBs, Image-rpi5, initramfs
+# image for Raspberry Pi 5 (4 GB / 8 GB) with Gigabit Ethernet + onboard CYW43455 Wi-Fi:
+#   p1: bootfs      (128 MiB FAT32 LBA, 0x0c) — config.txt, cmdline.txt, DTBs, overlays/, Image-rpi5, initramfs, wifi.conf(.example)
 #   p2: svc0-models (read-only ext4, 0x83)    — GGUF weights (gemma3-1b, gemma4, or tiny)
-#   p3: svc0-data   (writable ext4, 0x83)     — OverlayFS persistent packages, /etc, services, SSH keys
+#   p3: svc0-data   (writable ext4, 0x83)     — OverlayFS pre-seeded with Alpine wpa_supplicant + iw + wireless-regdb
 set -euo pipefail
 
 PROFILE="${1:-gemma3-1b}"
-MODE="${2:-hw}" # "hw" (requires rpi5 Image+DTBs) or "--synthetic-boot-check" (uses Image-aarch64 for fast CI layout smoke)
+MODE="${2:-hw}" # "hw" (requires rpi5 Image+DTBs + seeds Wi-Fi APKs) or "--synthetic-boot-check"
 
 REPO_ROOT="$(git -C "$(dirname "${BASH_SOURCE[0]}")/.." rev-parse --show-toplevel)"
 ARTIFACTS_DIR="$REPO_ROOT/artifacts"
@@ -41,16 +41,16 @@ trap 'rm -rf "$WORK"' EXIT
 BOOT_MIB=128
 DATA_MIB="${SVC0_RPI5_DATA_MIB:-512}"
 MODEL_BYTES="$(stat -c '%s' "$MODEL_IMG")"
-# Round model partition up to 4 MiB boundary
 MODEL_MIB=$(( (MODEL_BYTES + 4194303) / 4194304 * 4 ))
 
 # 1. Build Partition 1: FAT32 bootfs via mkfs.vfat + mtools (zero root)
 BOOT_IMG="$WORK/bootfs.vfat"
 truncate -s "${BOOT_MIB}M" "$BOOT_IMG"
 mkfs.vfat -F 32 -n BOOTFS "$BOOT_IMG" >/dev/null
+mmd -i "$BOOT_IMG" ::/overlays
 
 cat > "$WORK/config.txt" <<'EOF'
-# svc0-os v0.2.0 — Raspberry Pi 5 (BCM2712 + RP1) Bare-Kernel Boot Configuration
+# svc0-os v0.2.0 — Raspberry Pi 5 (BCM2712 + RP1 + CYW43455 Wi-Fi) Boot Configuration
 arm_64bit=1
 kernel=Image-rpi5
 initramfs initramfs-aarch64.cpio followkernel
@@ -61,7 +61,6 @@ dtparam=watchdog=on
 disable_overscan=1
 EOF
 
-# Direct kernel cmdline: RP1 debug UART (ttyAMA10) + PL011 (ttyAMA0), panic=-1 watchdog safety
 echo "console=ttyAMA10,115200 console=ttyAMA0,115200 console=tty1 quiet panic=-1 init=/init rootwait" > "$WORK/cmdline.txt"
 
 mcopy -i "$BOOT_IMG" "$WORK/config.txt" ::/config.txt
@@ -69,26 +68,64 @@ mcopy -i "$BOOT_IMG" "$WORK/cmdline.txt" ::/cmdline.txt
 mcopy -i "$BOOT_IMG" "$KERNEL_SRC" ::/Image-rpi5
 mcopy -i "$BOOT_IMG" "$INITRAMFS" ::/initramfs-aarch64.cpio
 
+# Optional headless first-boot Wi-Fi provisioning on FAT32 bootfs (`/boot/wifi.conf`)
+if [[ -n "${SVC0_WIFI_SSID:-}" ]]; then
+    {
+        echo "# Auto-imported into /etc/wpa_supplicant/wpa_supplicant.conf (0600) on first boot"
+        echo "ssid=\"${SVC0_WIFI_SSID}\""
+        if [[ -n "${SVC0_WIFI_PSK:-}" ]]; then
+            echo "psk=\"${SVC0_WIFI_PSK}\""
+        fi
+    } > "$WORK/wifi.conf"
+    mcopy -i "$BOOT_IMG" "$WORK/wifi.conf" ::/wifi.conf
+else
+    cat > "$WORK/wifi.conf.example" <<'EOF'
+# Rename this file to `wifi.conf` on the BOOTFS partition for headless first-boot Wi-Fi:
+ssid="YourNetworkName"
+psk="YourWifiPassword"
+EOF
+    mcopy -i "$BOOT_IMG" "$WORK/wifi.conf.example" ::/wifi.conf.example
+fi
+
 for dtb in "$RPI_DIR"/*.dtb; do
     [[ -f "$dtb" ]] || continue
     mcopy -i "$BOOT_IMG" "$dtb" "::/$(basename "$dtb")"
 done
-if [[ "$MODE" == "--synthetic-boot-check" && ! -f "$RPI_DIR/bcm2712-rpi-5-b.dtb" ]]; then
-    # Placeholder marker DTB in CI layout verification mode when rpi-6.12.y was not downloaded
-    printf 'SVC0_SYNTHETIC_DTB' > "$WORK/bcm2712-rpi-5-b.dtb"
-    mcopy -i "$BOOT_IMG" "$WORK/bcm2712-rpi-5-b.dtb" ::/bcm2712-rpi-5-b.dtb
+if [[ -d "$RPI_DIR/overlays" ]]; then
+    shopt -s nullglob
+    ov_files=("$RPI_DIR/overlays"/*.dtb*)
+    shopt -u nullglob
+    if [[ ${#ov_files[@]} -gt 0 ]]; then
+        mcopy -i "$BOOT_IMG" "${ov_files[@]}" ::/overlays/
+    fi
 fi
 
-# Ensure labeled read-only model ext4 partition (`svc0-models`)
+if [[ "$MODE" == "--synthetic-boot-check" ]]; then
+    if [[ ! -f "$RPI_DIR/bcm2712-rpi-5-b.dtb" ]]; then
+        printf 'SVC0_SYNTHETIC_DTB' > "$WORK/bcm2712-rpi-5-b.dtb"
+        mcopy -i "$BOOT_IMG" "$WORK/bcm2712-rpi-5-b.dtb" ::/bcm2712-rpi-5-b.dtb
+    fi
+    if [[ ! -f "$RPI_DIR/overlays/overlay_map.dtb" ]]; then
+        printf 'SVC0_SYNTHETIC_OVERLAY_MAP' > "$WORK/overlay_map.dtb"
+        mcopy -i "$BOOT_IMG" "$WORK/overlay_map.dtb" ::/overlays/overlay_map.dtb
+    fi
+fi
+
+# 2. Ensure labeled read-only model ext4 partition (`svc0-models`)
 MODEL_PART="$WORK/models.ext4"
 cp --sparse=always "$MODEL_IMG" "$MODEL_PART"
 tune2fs -L svc0-models "$MODEL_PART" >/dev/null 2>&1 || true
 
-# 2. Build Partition 3: Writable `svc0-data` ext4 via mk-data-disk.sh
+# 3. Build Partition 3: Writable `svc0-data` ext4 (pre-seeding Alpine aarch64 Wi-Fi APKs in hw mode)
 DATA_IMG="$WORK/data.ext4"
-SVC0_DATA_SIZE_MIB="$DATA_MIB" SVC0_RESET_DATA_DISK=1 "$REPO_ROOT/scripts/mk-data-disk.sh" "$DATA_IMG" >/dev/null
+SEED_LIST=""
+if [[ "$MODE" != "--synthetic-boot-check" && "${SVC0_SKIP_WIFI_APK_SEED:-0}" != "1" ]]; then
+    SEED_LIST="wpa_supplicant iw wireless-regdb"
+fi
+SVC0_SEED_APKS="$SEED_LIST" SVC0_SEED_ARCH="aarch64" SVC0_DATA_SIZE_MIB="$DATA_MIB" SVC0_RESET_DATA_DISK=1 \
+    "$REPO_ROOT/scripts/mk-data-disk.sh" "$DATA_IMG" >/dev/null
 
-# 3. Assemble MBR/DOS partitioned disk image (4 MiB aligned partitions)
+# 4. Assemble MBR/DOS partitioned disk image (4 MiB aligned partitions)
 P1_START_MIB=4
 P2_START_MIB=$(( P1_START_MIB + BOOT_MIB ))
 P3_START_MIB=$(( P2_START_MIB + MODEL_MIB ))

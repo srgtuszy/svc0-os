@@ -782,15 +782,18 @@ impl NfaBuilder {
                 }
             }
             "value_hex" => {
-                // Non-empty even-length hex pairs: ([0-9a-fA-F]{2})+ (3 NFA states)
+                // Bounded non-empty even-length hex pairs: ([0-9a-fA-F]{2}){1,64} (2..=128 hex chars <= MAX_BLE_GATT_HEX_CHARS)
                 let hex = b"0123456789abcdefABCDEF";
-                let h1 = self.new_state();
-                let h2 = self.new_state();
-                self.add_bytes(q_open, hex, h1);
-                self.add_bytes(h1, hex, h2);
-                self.add_bytes(h2, hex, h1);
-                let q_close = self.add_literal(h2, "\"");
-                self.add_eps(q_close, end);
+                let mut prev = q_open;
+                for _ in 0..64 {
+                    let h1 = self.new_state();
+                    let h2 = self.new_state();
+                    self.add_bytes(prev, hex, h1);
+                    self.add_bytes(h1, hex, h2);
+                    let qc = self.add_literal(h2, "\"");
+                    self.add_eps(qc, end);
+                    prev = h2;
+                }
             }
             "raw_adv_hex" => {
                 let ltv_end = self.add_ble_ad_ltv_hex(q_open, false);
@@ -3227,6 +3230,10 @@ mod tests {
             );
         }
 
+        let overlong_hex = format!(
+            r#"{{"tool":"ble_gatt_write","bdaddr":"AA:BB:CC:11:22:33","target":"181a","value_hex":"{}"}}"#,
+            "ab".repeat(65)
+        );
         let invalid_ble_jsons = [
             // Protected BLE bond vault & /boot/ble.conf
             r#"{"tool":"read_config_file","file_path":"/var/lib/svc0/ble/bonds.json"}"#,
@@ -3256,6 +3263,8 @@ mod tests {
             r#"{"tool":"ble_gatt_read","bdaddr":"AA:BB:CC:11:22:33","target":"0x0000"}"#,
             r#"{"tool":"ble_gatt_write","bdaddr":"AA:BB:CC:11:22:33","target":"181a","value_hex":""}"#,
             r#"{"tool":"ble_gatt_write","bdaddr":"AA:BB:CC:11:22:33","target":"181a","value_hex":"abc"}"#,
+            // Overlong value_hex (> 64 byte pairs / > 128 hex chars)
+            overlong_hex.as_str(),
             // Cross-field invariants
             r#"{"tool":"ble_configure_advertising","enabled":true}"#,
             r#"{"tool":"ble_configure_advertising","enabled":true,"preset":"custom"}"#,
@@ -3263,7 +3272,7 @@ mod tests {
             r#"{"tool":"ble_configure_gatt_server","enabled":true}"#,
         ];
 
-        for bad in invalid_ble_jsons {
+        for bad in &invalid_ble_jsons {
             let acc1 = sys_dfa
                 .step_bytes(sys_dfa.start_state(), bad.as_bytes())
                 .is_some_and(|s| sys_dfa.is_accept(s));
@@ -3278,5 +3287,15 @@ mod tests {
                 "AgentDecision DFA erroneously accepted invalid BLE JSON: {wrapped}"
             );
         }
+
+        // Max bounded value_hex (64 byte pairs = 128 hex chars) MUST be accepted
+        let max_val_hex = format!(
+            r#"{{"tool":"ble_gatt_write","bdaddr":"AA:BB:CC:11:22:33","target":"181a","value_hex":"{}"}}"#,
+            "ab".repeat(64)
+        );
+        let s_max = sys_dfa
+            .step_bytes(sys_dfa.start_state(), max_val_hex.as_bytes())
+            .expect("128-hex value_hex should step in DFA");
+        assert!(sys_dfa.is_accept(s_max));
     }
 }

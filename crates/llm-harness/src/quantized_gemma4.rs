@@ -216,7 +216,14 @@ impl LazyMmapTable {
                 let nb = k / 32;
                 let mut rhs_q = vec![BlockQ8_0::zeros(); nb];
                 BlockQ8_0::from_float(&x_vec, &mut rhs_q);
-                let mut scratch = vec![BlockQ4_0::zeros(); nb];
+                let aligned_base = (self.mmap[self.data_offset..].as_ptr() as usize)
+                    .is_multiple_of(std::mem::align_of::<BlockQ4_0>())
+                    && row_bytes.is_multiple_of(std::mem::align_of::<BlockQ4_0>());
+                let mut scratch = if aligned_base {
+                    Vec::new()
+                } else {
+                    vec![BlockQ4_0::zeros(); nb]
+                };
                 for &tok_id in allowed_ids {
                     let idx = tok_id as usize;
                     if idx >= self.vocab_size {
@@ -224,15 +231,24 @@ impl LazyMmapTable {
                     }
                     let start = self.data_offset + idx * row_bytes;
                     let r = &self.mmap[start..start + row_bytes];
-                    // SAFETY: `scratch` is an aligned `[BlockQ4_0; nb]` buffer of exact byte length `row_bytes`.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            r.as_ptr(),
-                            scratch.as_mut_ptr() as *mut u8,
-                            row_bytes,
-                        );
-                    }
-                    out.push((tok_id, BlockQ4_0::vec_dot(k, &scratch, &rhs_q)));
+                    let dot = if aligned_base {
+                        // SAFETY: `aligned_base` guarantees `BlockQ4_0` alignment and `start + row_bytes <= mmap.len()`.
+                        let blocks = unsafe {
+                            std::slice::from_raw_parts(r.as_ptr() as *const BlockQ4_0, nb)
+                        };
+                        BlockQ4_0::vec_dot(k, blocks, &rhs_q)
+                    } else {
+                        // SAFETY: `scratch` is an aligned `[BlockQ4_0; nb]` buffer of exact byte length `row_bytes`.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                r.as_ptr(),
+                                scratch.as_mut_ptr() as *mut u8,
+                                row_bytes,
+                            );
+                        }
+                        BlockQ4_0::vec_dot(k, &scratch, &rhs_q)
+                    };
+                    out.push((tok_id, dot));
                 }
             }
             _ => {
@@ -896,6 +912,35 @@ impl ModelWeights {
         }
     }
 
+    /// Snapshot current per-layer `(K, V)` tensors for incremental prefix reuse across ReAct steps.
+    pub fn snapshot_kv_caches(&self) -> Vec<Option<(Tensor, Tensor)>> {
+        self.kv_caches.clone()
+    }
+
+    /// Restore per-layer `(K, V)` tensors narrowed to `prefix_len` (`O(1)` zero-copy views).
+    pub fn restore_kv_prefix(
+        &mut self,
+        cached: &[Option<(Tensor, Tensor)>],
+        prefix_len: usize,
+    ) -> Result<()> {
+        if cached.len() != self.kv_caches.len() {
+            candle_core::bail!(
+                "KV cache layer count mismatch: {} != {}",
+                cached.len(),
+                self.kv_caches.len()
+            );
+        }
+        for (dst, src) in self.kv_caches.iter_mut().zip(cached.iter()) {
+            *dst = match src {
+                Some((k, v)) if prefix_len > 0 => {
+                    Some((k.narrow(2, 0, prefix_len)?, v.narrow(2, 0, prefix_len)?))
+                }
+                _ => None,
+            };
+        }
+        Ok(())
+    }
+
     /// Forward pass returning `[b_sz, vocab_size]` logits for the last token in `tokens`.
     pub fn forward(&mut self, tokens: &Tensor, index_pos: usize) -> Result<Tensor> {
         let normed = self.forward_hidden(tokens, index_pos)?;
@@ -1016,25 +1061,36 @@ impl ModelWeights {
             let total_kv_len = k.dim(2)?;
             let n_rep = layer.n_head / layer.n_head_kv;
 
-            let attn_out = if seq_len == 1 && layer.n_head_kv == 1 {
-                // Zero-copy GQA fast path: fold `n_head` into M dimension of a single batched GEMM,
-                // avoiding 35x `repeat_kv().contiguous()` copies per decoded token.
-                let q_g = q.reshape((b_sz, 1, layer.n_head, layer.head_dim))?;
-                let mut attn_weights = q_g.matmul(&k.transpose(2, 3)?)?;
+            let attn_out = if layer.n_head_kv == 1 {
+                // Zero-copy GQA fast path for BOTH prefill (`seq_len > 1`) and decode (`seq_len == 1`):
+                // fold `seq_len * n_head` into M of a single batched GEMM against shared single-head K/V,
+                // avoiding 70x `repeat_kv(k/v, 8).contiguous()` heap allocations per forward pass.
+                let q_g = if seq_len == 1 {
+                    q.reshape((b_sz, 1, layer.n_head, layer.head_dim))?
+                } else {
+                    q.transpose(1, 2)?
+                        .contiguous()?
+                        .reshape((b_sz, 1, seq_len * layer.n_head, layer.head_dim))?
+                };
+                let attn_scores_flat = q_g.matmul(&k.transpose(2, 3)?)?;
+                let mut attn_weights =
+                    attn_scores_flat.reshape((b_sz, seq_len, layer.n_head, total_kv_len))?;
                 if let Some(mask) = prepare_gemma4_mask(
                     b_sz,
-                    1,
+                    seq_len,
                     total_kv_len,
                     index_pos,
                     layer.is_swa.then_some(layer.sliding_window),
                     device,
                 )? {
-                    attn_weights = attn_weights.broadcast_add(&mask)?;
+                    // `mask` has shape `(b_sz, 1, seq_len, total_kv_len)` -> transpose(1, 2) = `(b_sz, seq_len, 1, total_kv_len)`
+                    attn_weights = attn_weights.broadcast_add(&mask.transpose(1, 2)?)?;
                 }
-                let attn_probs = candle_nn::ops::softmax_last_dim(&attn_weights)?;
+                let attn_probs = candle_nn::ops::softmax_last_dim(&attn_weights)?
+                    .reshape((b_sz, 1, seq_len * layer.n_head, total_kv_len))?;
                 attn_probs
                     .matmul(&v)?
-                    .reshape((b_sz, 1, layer.n_head * layer.head_dim))?
+                    .reshape((b_sz, seq_len, layer.n_head * layer.head_dim))?
                     .apply(&layer.attn_output)?
             } else {
                 let k_rep = repeat_kv(k, n_rep)?.contiguous()?;

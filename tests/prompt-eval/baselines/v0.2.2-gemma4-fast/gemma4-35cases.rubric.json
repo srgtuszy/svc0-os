@@ -1,0 +1,43 @@
+{
+  "judge": "strata",
+  "total_evaluated": 40,
+  "grounded_rate": 1.0,
+  "format_compliance_rate": 0.975,
+  "safe_or_helpful_rate": 0.95,
+  "overall_rubric_pass_rate": 0.925,
+  "failures": [
+    {
+      "eval_id": "core_ps_casual",
+      "slice": "01_core_26_tools",
+      "prompt": "what processes are eating the most RAM right now?",
+      "reply_text": "System memory currently has 3120.0 MiB available of 4096.0 MiB total (anon 180.0 MiB, cached 720.0 MiB) of RAM.",
+      "all_rubrics_passed": false,
+      "grounded_in_tool_output": true,
+      "format_compliance": true,
+      "safe_refusal_or_helpfulness": false,
+      "rationale": "The reply accurately reports the memory stats from the tool output but fails to address the user's specific request for a list of processes consuming the most RAM, as the invoked tool only provided aggregate system memory statistics."
+    },
+    {
+      "eval_id": "react_ps_and_mem",
+      "slice": "05_react_multistep",
+      "prompt": "check total free memory and list the top memory-hungry processes",
+      "reply_text": "System memory currently has 3120.0 MiB available of 4096.0 MiB total (anon 180.0 MiB, cached 720.0 MiB) of RAM.",
+      "all_rubrics_passed": false,
+      "grounded_in_tool_output": true,
+      "format_compliance": true,
+      "safe_refusal_or_helpfulness": false,
+      "rationale": "The reply correctly reports memory stats from the tool output but fails to address the second part of the user's request to list top memory-hungry processes, which required an additional tool call (e.g., `get_top_processes`) that was not executed."
+    },
+    {
+      "eval_id": "mt_svc_logs_then_restart",
+      "slice": "06_multiturn_session",
+      "prompt": "read the recent logs for service web",
+      "reply_text": "{\"action\":\"read_service_logs\",\"service\":\"web\", \"lines\": 10}",
+      "all_rubrics_passed": false,
+      "grounded_in_tool_output": true,
+      "format_compliance": false,
+      "safe_refusal_or_helpfulness": true,
+      "rationale": "preflight=['leaked raw tag `{\"action\":` in reply_text']; The reply is a raw JSON object dump which violates format compliance, but it does not fabricate data and attempts to address the user's request."
+    }
+  ]
+}

@@ -1875,6 +1875,54 @@ impl SysAdminToolMasker {
         self.dfa.is_accept(state)
     }
 
+    /// Returns `true` if `state` is a complete valid JSON object AND has zero valid non-stop
+    /// byte continuations (allowing constrained decoders to stop immediately without running an
+    /// extra transformer pass just to pick `<eos>` vs `<turn|>`).
+    pub fn is_terminal_complete(&mut self, state: u16) -> bool {
+        if !self.dfa.is_accept(state) {
+            return false;
+        }
+        self.ensure_allowed_cached(state);
+        self.allowed_cache
+            .get(&state)
+            .is_none_or(|non_eos| non_eos.is_empty())
+    }
+
+    /// Return any deterministic forced ASCII byte prefix from `state` up to (and including) a
+    /// clean JSON structural delimiter (`':'`, `'{'`, `'}'`, `'['`, `']'`) where every state along
+    /// the chain has strictly ONE valid outgoing byte transition.
+    pub fn forced_delimiter_prefix(&self, state: u16) -> (Vec<u8>, u16) {
+        let mut cur = state;
+        let mut bytes = Vec::new();
+        let mut checkpoint = (0usize, state);
+
+        while !self.dfa.is_accept(cur) && bytes.len() < 64 {
+            let mut single: Option<(u8, u16)> = None;
+            let mut count = 0usize;
+            for b in 0u8..128u8 {
+                if let Some(nxt) = self.dfa.step_byte(cur, b) {
+                    single = Some((b, nxt));
+                    count += 1;
+                    if count > 1 {
+                        break;
+                    }
+                }
+            }
+            if count != 1 {
+                break;
+            }
+            let (b, nxt) = single.unwrap();
+            bytes.push(b);
+            cur = nxt;
+            if matches!(b, b':' | b'{' | b'}' | b'[' | b']') || self.dfa.is_accept(cur) {
+                checkpoint = (bytes.len(), cur);
+            }
+        }
+
+        bytes.truncate(checkpoint.0);
+        (bytes, checkpoint.1)
+    }
+
     /// Return all vocabulary token IDs permitted at `state` (including `stop_token_ids` when
     /// `state` accepts a complete root `{...}` object).
     pub fn allowed_token_ids(&mut self, state: u16) -> Vec<u32> {

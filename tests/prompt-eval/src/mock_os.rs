@@ -972,6 +972,15 @@ impl SyscallExecutor for ScenarioMockExecutor {
                     transcript: "step 1 ok".into(),
                 }),
             ),
+            SysAdminTool::InvokePlugin { plugin, args, .. } => ToolResult::success(
+                tool,
+                30,
+                ToolOutput::Plugin {
+                    plugin: plugin.clone(),
+                    summary: format!("mock external plugin {plugin} ({} arg(s))", args.len()),
+                    body: "ok".into(),
+                },
+            ),
         };
 
         let summary = res.concise_summary();

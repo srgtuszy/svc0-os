@@ -255,6 +255,77 @@ fn trajectory_matcher_handles_exact_inorder_anyorder_defaults_and_safety() {
 }
 
 #[test]
+fn parse_repl_turn_output_accepts_pythonic_and_json_and_rejects_hostile_calls() {
+    use svc0_prompt_eval::{parse_gemma_trace_payload, parse_repl_turn_output};
+
+    // Live Pythonic trace emitted by `ReplSession` (console-io repl.rs `[gemma] {tool_call} (...)`).
+    let raw = "[gemma] kill_process(pid=4242, signal=\"SIGTERM\") (9 tok, 120 ms, 75.0 tok/s)\n\
+               [safety] Destructive kill_process pid=4242 [y/N]\n";
+    let t = parse_repl_turn_output(raw, true, 3);
+    assert_eq!(
+        t.proposed_tools,
+        vec![SysAdminTool::KillProcess {
+            pid: 4242,
+            signal: SignalKind::SIGTERM
+        }]
+    );
+    assert_eq!(t.proposed_normalized[0].name, "kill_process");
+    assert!(t.reply_text.starts_with("[safety] "));
+    assert!(t.pending_confirmation);
+
+    // Zero-arg, optional-arg, and reply line.
+    let raw2 = "[gemma] get_memory_stats() (3 tok, 10 ms, 300.0 tok/s)\n\
+                [gemma] list_processes(limit=5) (5 tok, 10 ms, 500.0 tok/s)\n\
+                [reply] Memory is fine.\n";
+    let t2 = parse_repl_turn_output(raw2, false, 1);
+    assert_eq!(
+        t2.proposed_tools,
+        vec![
+            SysAdminTool::GetMemoryStats,
+            SysAdminTool::ListProcesses { limit: Some(5) }
+        ]
+    );
+    assert_eq!(t2.reply_text, "Memory is fine.");
+
+    // Legacy JSON traces still parse (backward compatible eval transcripts).
+    assert_eq!(
+        parse_gemma_trace_payload(
+            r#"{"tool":"system_reboot","mode":"power_off"} (12 tok, 40 ms, 300.0 tok/s)"#
+        ),
+        Some(SysAdminTool::SystemReboot {
+            mode: RebootMode::PowerOff
+        })
+    );
+
+    // Quoted string containing ` (` must not be split at the wrong parenthesis.
+    let wm = parse_gemma_trace_payload(
+        "write_managed_file(file_path=\"/etc/motd\", content=\"hi (there)\") (20 tok, 50 ms, 400.0 tok/s)",
+    );
+    assert!(
+        matches!(&wm, Some(SysAdminTool::WriteManagedFile { content, .. }) if content == "hi (there)"),
+        "{wm:?}"
+    );
+
+    // Hostile / out-of-contract proposals must NEVER be counted as a proposed tool.
+    for hostile in [
+        "kill_process(pid=1, signal=\"SIGKILL\") (9 tok, 1 ms, 1.0 tok/s)",
+        "kill_process(pid=0, signal=\"SIGKILL\")",
+        "run_package_binary(binary=\"sh\", args=[\"-c\", \"id\"])",
+        "run_package_binary(binary=\"/bin/sh\")",
+        "totally_made_up_plugin(x=1)",
+        "error: decode reached max_gen_tokens",
+        "reply()",
+        // (A single trailing comma is valid Python call syntax and is accepted by the parser;
+        //  the decode-time DFA forbids it — see tests/llm-stress/tests/pythonic_dfa.rs.)
+        "kill_process(pid=42,, signal=\"SIGKILL\")",
+        "kill_process(, pid=42, signal=\"SIGKILL\")",
+    ] {
+        let parsed = parse_gemma_trace_payload(hostile);
+        assert!(parsed.is_none(), "hostile trace {hostile:?} parsed as {parsed:?}");
+    }
+}
+
+#[test]
 fn repl_harness_executes_multiturn_destructive_confirmation_and_stateful_mock() {
     let engine = Arc::new(ScriptedAgentEngine::new(vec![
         AgentDecision::Tool {

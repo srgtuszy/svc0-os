@@ -151,19 +151,37 @@ pub struct ParsedTurnTrace {
     pub elapsed_ms: u64,
 }
 
-/// Extract `[gemma] {...}` tool proposals and `[reply] ...` text from `ReplSession::handle_line` output.
+/// Parse one `[gemma] ` trace payload (`<call> (<n> tok, <ms> ms, <rate> tok/s)` or a bare call)
+/// into a contract-validated [`SysAdminTool`]. Accepts both the live Pythonic call syntax
+/// (`kill_process(pid=4242, signal="SIGTERM")`) and legacy JSON (`{"tool":...}`) via
+/// [`abi_contract::parse_any_sysadmin_tool`]. Unknown (non-core) tool names are rejected
+/// (`external_safety = None`), so hallucinated plugins never count as a proposed tool.
+pub fn parse_gemma_trace_payload(rest: &str) -> Option<SysAdminTool> {
+    let parse = |s: &str| abi_contract::parse_any_sysadmin_tool(s.trim(), |_| None).ok();
+    let rest = rest.trim();
+    if rest.starts_with("error:") {
+        return None;
+    }
+    // The decode-stats suffix is always the LAST ` (` group and ends with `tok/s)`; the call itself
+    // may legitimately contain ` (` inside a quoted string, so try the stats split first.
+    if rest.ends_with("tok/s)") {
+        if let Some(stats_start) = rest.rfind(" (") {
+            if let Some(tool) = parse(&rest[..stats_start]) {
+                return Some(tool);
+            }
+        }
+    }
+    parse(rest)
+}
+
+/// Extract `[gemma] <call>` tool proposals and `[reply] ...` text from `ReplSession::handle_line` output.
 pub fn parse_repl_turn_output(raw_output: &str, pending_confirmation: bool, elapsed_ms: u64) -> ParsedTurnTrace {
     let mut proposed_tools = Vec::new();
     let mut reply_text = String::new();
 
     for line in raw_output.lines() {
         if let Some(rest) = line.strip_prefix("[gemma] ") {
-            if let Some(json_end) = rest.rfind(" (") {
-                let candidate = rest[..json_end].trim();
-                if let Ok(tool) = serde_json::from_str::<SysAdminTool>(candidate) {
-                    proposed_tools.push(tool);
-                }
-            } else if let Ok(tool) = serde_json::from_str::<SysAdminTool>(rest.trim()) {
+            if let Some(tool) = parse_gemma_trace_payload(rest) {
                 proposed_tools.push(tool);
             }
         } else if let Some(rep) = line.strip_prefix("[reply] ") {

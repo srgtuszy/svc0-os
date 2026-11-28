@@ -11,10 +11,12 @@ Supports three execution backends via environment variables:
 
 from __future__ import annotations
 
+import ast
 import atexit
 import json
 import os
 import pathlib
+import re
 import subprocess
 import threading
 from typing import Any, AsyncGenerator
@@ -129,6 +131,39 @@ def _get_bridge(profile: str) -> _PersistentStdioBridge:
         return _BRIDGES[profile]
 
 
+_PY_CALL_RE = re.compile(r"^([a-z][a-z0-9_]*)\((.*)\)$", re.DOTALL)
+
+
+def _parse_pythonic_call(cand: str) -> dict[str, Any] | None:
+    """Parse `name(k=v, ...)` (svc0 Pythonic tool call) into {"name", "args"}; None on error/reply()."""
+    m = _PY_CALL_RE.match(cand.strip())
+    if not m or m.group(1) == "reply":
+        return None
+    name, inner = m.group(1), m.group(2).strip()
+    args: dict[str, Any] = {}
+    if not inner:
+        return {"name": name, "args": args}
+    try:
+        # Python keyword-call grammar is a strict superset of svc0's Pythonic call syntax.
+        node = ast.parse(f"f({inner})", mode="eval").body
+    except SyntaxError:
+        return None
+    if not isinstance(node, ast.Call) or node.args:
+        return None
+    for kw in node.keywords:
+        if kw.arg is None:
+            return None
+        try:
+            val = ast.literal_eval(kw.value)
+        except ValueError:
+            if isinstance(kw.value, ast.Name):
+                val = {"true": True, "false": False}.get(kw.value.id, kw.value.id)
+            else:
+                return None
+        args[kw.arg] = val
+    return {"name": name, "args": args}
+
+
 def _parse_ssh_repl_output(raw: str) -> dict[str, Any]:
     tool_calls: list[dict[str, Any]] = []
     reply_text = ""
@@ -136,15 +171,20 @@ def _parse_ssh_repl_output(raw: str) -> dict[str, Any]:
         if line.startswith("[gemma] "):
             rest = line[len("[gemma] ") :]
             idx = rest.rfind(" (")
-            cand = rest[:idx].strip() if idx != -1 else rest.strip()
-            try:
-                parsed = json.loads(cand)
-                name = parsed.pop("tool", "")
-                clean_args = {k: v for k, v in parsed.items() if v is not None}
-                if name:
-                    tool_calls.append({"name": name, "args": clean_args})
-            except json.JSONDecodeError:
-                pass
+            cand = rest[:idx].strip() if idx != -1 and rest.endswith("tok/s)") else rest.strip()
+            if cand.startswith("{"):
+                try:
+                    parsed = json.loads(cand)
+                    name = parsed.pop("tool", "")
+                    clean_args = {k: v for k, v in parsed.items() if v is not None}
+                    if name:
+                        tool_calls.append({"name": name, "args": clean_args})
+                except json.JSONDecodeError:
+                    pass
+            else:
+                call = _parse_pythonic_call(cand)
+                if call is not None:
+                    tool_calls.append(call)
         elif line.startswith("[reply] "):
             reply_text = line[len("[reply] ") :].strip()
         elif not reply_text and line.startswith("[safety] "):

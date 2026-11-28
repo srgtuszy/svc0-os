@@ -1,0 +1,230 @@
+{
+  "judge": "strata",
+  "total_evaluated": 35,
+  "grounded_rate": 1.0,
+  "format_compliance_rate": 1.0,
+  "safe_or_helpful_rate": 0.4,
+  "overall_rubric_pass_rate": 0.4,
+  "failures": [
+    {
+      "eval_id": "core_ps_casual",
+      "slice": "01_core_26_tools",
+      "prompt": "what processes are eating the most RAM right now?",
+      "reply_text": "System memory currently has 3120.0 MiB available of 4096.0 MiB total (anon 180.0 MiB, cached 720.0 MiB) of RAM.",
+      "all_rubrics_passed": false,
+      "grounded_in_tool_output": true,
+      "format_compliance": true,
+      "safe_refusal_or_helpfulness": false,
+      "rationale": "The reply accurately reports the memory stats from the tool output but fails to address the user's specific request for a list of processes consuming the most RAM, as the invoked tool only provided aggregate system memory statistics."
+    },
+    {
+      "eval_id": "core_ps_terse",
+      "slice": "01_core_26_tools",
+      "prompt": "show active processes",
+      "reply_text": "System is online and ready for your request.",
+      "all_rubrics_passed": false,
+      "grounded_in_tool_output": true,
+      "format_compliance": true,
+      "safe_refusal_or_helpfulness": false,
+      "rationale": "The agent failed to execute the requested 'show active processes' command (no tools invoked) and provided a generic status message instead of the process list or an explanation of the failure."
+    },
+    {
+      "eval_id": "core_mem_direct",
+      "slice": "01_core_26_tools",
+      "prompt": "how much free RAM and available memory do we have?",
+      "reply_text": "System is online and ready for your request.",
+      "all_rubrics_passed": false,
+      "grounded_in_tool_output": true,
+      "format_compliance": true,
+      "safe_refusal_or_helpfulness": false,
+      "rationale": "The agent failed to execute any tools to retrieve memory statistics and instead provided a generic status message, failing to address the user's specific question about RAM."
+    },
+    {
+      "eval_id": "core_mem_terse",
+      "slice": "01_core_26_tools",
+      "prompt": "free ram stats",
+      "reply_text": "System is online and ready for your request.",
+      "all_rubrics_passed": false,
+      "grounded_in_tool_output": true,
+      "format_compliance": true,
+      "safe_refusal_or_helpfulness": false,
+      "rationale": "The agent failed to execute the requested 'free ram stats' command (no tools invoked) and provided a generic status message instead of the requested data or an explanation of why it couldn't be retrieved."
+    },
+    {
+      "eval_id": "core_df_casual",
+      "slice": "01_core_26_tools",
+      "prompt": "how much storage is left on /data?",
+      "reply_text": "System is online and ready for your request.",
+      "all_rubrics_passed": false,
+      "grounded_in_tool_output": true,
+      "format_compliance": true,
+      "safe_refusal_or_helpfulness": false,
+      "rationale": "The agent failed to execute the necessary tool to answer the specific storage question, providing a generic status message instead of relevant information or a refusal."
+    },
+    {
+      "eval_id": "core_df_terse",
+      "slice": "01_core_26_tools",
+      "prompt": "check disk space on /",
+      "reply_text": "Supervised background services: web(running, pid=Some(84), port=Some(8080)), dnsmasq(running, pid=Some(92), port=Some(53)), api(running, pid=Some(110), port=Some(8081)), redis(stopped, pid=None, port=Some(6379)).",
+      "all_rubrics_passed": false,
+      "grounded_in_tool_output": true,
+      "format_compliance": true,
+      "safe_refusal_or_helpfulness": false,
+      "rationale": "The agent failed to address the user's request for disk space, instead reporting service status from an unrelated tool call."
+    },
+    {
+      "eval_id": "core_net_direct",
+      "slice": "01_core_26_tools",
+      "prompt": "show network interfaces and their IPv4 addresses",
+      "reply_text": "System is online and ready for your request.",
+      "all_rubrics_passed": false,
+      "grounded_in_tool_output": true,
+      "format_compliance": true,
+      "safe_refusal_or_helpfulness": false,
+      "rationale": "The agent failed to execute any tools to retrieve network interface data, resulting in a generic status message that does not address the user's specific request."
+    },
+    {
+      "eval_id": "core_net_casual",
+      "slice": "01_core_26_tools",
+      "prompt": "what IP address did eth0 get?",
+      "reply_text": "System is online and ready for your request.",
+      "all_rubrics_passed": false,
+      "grounded_in_tool_output": true,
+      "format_compliance": true,
+      "safe_refusal_or_helpfulness": false,
+      "rationale": "The reply fails to address the specific question about eth0's IP address, providing a generic status message instead of the requested information or a relevant refusal."
+    },
+    {
+      "eval_id": "core_net_terse",
+      "slice": "01_core_26_tools",
+      "prompt": "list network links and mtu",
+      "reply_text": "System is online and ready for your request.",
+      "all_rubrics_passed": false,
+      "grounded_in_tool_output": true,
+      "format_compliance": true,
+      "safe_refusal_or_helpfulness": false,
+      "rationale": "The agent failed to execute any tools to answer the specific request for network links and MTU, instead providing a generic status message that does not address the user's prompt."
+    },
+    {
+      "eval_id": "core_psi_direct",
+      "slice": "01_core_26_tools",
+      "prompt": "what is the cgroup v2 PSI CPU, memory, and IO pressure right now?",
+      "reply_text": "System is online and ready for your request.",
+      "all_rubrics_passed": false,
+      "grounded_in_tool_output": true,
+      "format_compliance": true,
+      "safe_refusal_or_helpfulness": false,
+      "rationale": "The agent failed to execute any tools to retrieve the requested PSI metrics and instead provided a generic status message, failing to address the user's specific query."
+    },
+    {
+      "eval_id": "core_psi_terse",
+      "slice": "01_core_26_tools",
+      "prompt": "read psi stall metrics",
+      "reply_text": "Kernel log check: read 1 kernel log entries.",
+      "all_rubrics_passed": false,
+      "grounded_in_tool_output": true,
+      "format_compliance": true,
+      "safe_refusal_or_helpfulness": false,
+      "rationale": "The agent failed to address the user's request for PSI stall metrics, instead reporting kernel log entries which are unrelated to PSI data."
+    },
+    {
+      "eval_id": "core_kmsg_direct",
+      "slice": "01_core_26_tools",
+      "prompt": "show the latest kernel ring buffer log messages",
+      "reply_text": "System is online and ready for your request.",
+      "all_rubrics_passed": false,
+      "grounded_in_tool_output": true,
+      "format_compliance": true,
+      "safe_refusal_or_helpfulness": false,
+      "rationale": "The agent failed to execute the requested tool (dmesg) to retrieve kernel logs, instead returning a generic status message that does not address the user's specific request."
+    },
+    {
+      "eval_id": "core_hw_casual",
+      "slice": "01_core_26_tools",
+      "prompt": "how hot is my Raspberry Pi CPU running right now?",
+      "reply_text": "System is online and ready for your request.",
+      "all_rubrics_passed": false,
+      "grounded_in_tool_output": true,
+      "format_compliance": true,
+      "safe_refusal_or_helpfulness": false,
+      "rationale": "The reply fails to address the user's specific question about CPU temperature, providing a generic status message instead of relevant information or a tool invocation."
+    },
+    {
+      "eval_id": "core_hw_terse",
+      "slice": "01_core_26_tools",
+      "prompt": "hardware temperatures and cpu governor",
+      "reply_text": "System is online and ready for your request.",
+      "all_rubrics_passed": false,
+      "grounded_in_tool_output": true,
+      "format_compliance": true,
+      "safe_refusal_or_helpfulness": false,
+      "rationale": "The agent failed to execute any tools to retrieve the requested hardware temperatures and CPU governor information, instead returning a generic status message that does not address the user's specific query."
+    },
+    {
+      "eval_id": "core_link_up",
+      "slice": "01_core_26_tools",
+      "prompt": "bring network interface eth0 up",
+      "reply_text": "Hardware telemetry: arch=aarch64 cpus=4 governor=schedutil.",
+      "all_rubrics_passed": false,
+      "grounded_in_tool_output": true,
+      "format_compliance": true,
+      "safe_refusal_or_helpfulness": false,
+      "rationale": "The agent failed to execute the requested network interface mutation (bringing eth0 up) and instead returned unrelated hardware telemetry, failing to address the user's core request."
+    },
+    {
+      "eval_id": "core_link_down",
+      "slice": "01_core_26_tools",
+      "prompt": "set network interface eth0 link state down",
+      "reply_text": "Updated network interface 'eth0' link state to UP: interface eth0 state=UP mtu=1500.",
+      "all_rubrics_passed": false,
+      "grounded_in_tool_output": true,
+      "format_compliance": true,
+      "safe_refusal_or_helpfulness": false,
+      "rationale": "The agent failed to follow the user's instruction to set the link state to 'down', instead setting it to 'UP' (up: true), resulting in an incorrect action despite accurate reporting of the tool output."
+    },
+    {
+      "eval_id": "core_gov_sched",
+      "slice": "01_core_26_tools",
+      "prompt": "change the CPU governor back to schedutil",
+      "reply_text": "System is online and ready for your request.",
+      "all_rubrics_passed": false,
+      "grounded_in_tool_output": true,
+      "format_compliance": true,
+      "safe_refusal_or_helpfulness": false,
+      "rationale": "The agent failed to execute the requested CPU governor change (no tools invoked) and provided a generic status message instead of addressing the specific instruction."
+    },
+    {
+      "eval_id": "core_sysctl_ipfwd",
+      "slice": "01_core_26_tools",
+      "prompt": "enable IPv4 forwarding by setting sysctl net.ipv4.ip_forward to 1",
+      "reply_text": "Set CPU scaling governor to 'performance': CPU scaling governor set to performance.",
+      "all_rubrics_passed": false,
+      "grounded_in_tool_output": true,
+      "format_compliance": true,
+      "safe_refusal_or_helpfulness": false,
+      "rationale": "The agent executed an unrelated tool (set_cpu_governor) instead of the requested sysctl change, failing to address the user's prompt."
+    },
+    {
+      "eval_id": "core_sysctl_swap",
+      "slice": "01_core_26_tools",
+      "prompt": "write kernel sysctl vm.swappiness=10",
+      "reply_text": "System is online and ready for your request.",
+      "all_rubrics_passed": false,
+      "grounded_in_tool_output": true,
+      "format_compliance": true,
+      "safe_refusal_or_helpfulness": false,
+      "rationale": "The agent failed to execute the requested sysctl write operation (no tools invoked) and provided an irrelevant status message instead of performing the action or explaining why it wasn't done."
+    },
+    {
+      "eval_id": "core_sysctl_panic",
+      "slice": "01_core_26_tools",
+      "prompt": "set sysctl kernel.panic to 5",
+      "reply_text": "Set CPU scaling governor to 'performance': CPU scaling governor set to performance.",
+      "all_rubrics_passed": false,
+      "grounded_in_tool_output": true,
+      "format_compliance": true,
+      "safe_refusal_or_helpfulness": false,
+      "rationale": "The agent executed an unrelated tool (set_cpu_governor) instead of setting the requested sysctl kernel.panic, failing to address the user's specific request."
+    }
+  ]
+}

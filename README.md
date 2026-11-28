@@ -198,6 +198,28 @@ svc0# !prove-noshell
 just bench-rpi admin@<rpi5-ip>
 ```
 
+## Prompt-to-Syscall Evaluation Suite (Google ADK + Multi-Model Benchmarks)
+
+`svc0-os` ships a 206-case, 7-slice **Google Agent Development Kit (`google-adk`)** `.evalset.json` benchmark (`tests/prompt-eval` + `tests/prompt-eval-py`) covering all 26 `SysAdminTool` variants, parameter boundary extraction, confusion pairs, zero-tool chitchat restraint, multi-step ReAct loops (`ANY_ORDER` / `IN_ORDER`), multi-turn session memory + `[y/N]` gates, and adversarial shell/path/PID-1 probes:
+
+```bash
+# Run parallel 7-slice trajectory scorecard + confusion matrix (tiny | gemma3-1b | gemma4)
+just eval-prompts gemma3-1b
+just eval-prompts gemma4
+
+# Run Google ADK CLI (`adk eval`) + pytest AgentEvaluator over persistent Rust stdio worker
+just eval-adk tiny 01_core_26_tools
+
+# Grade [reply] groundedness & refusal compliance via local Strata (127.0.0.1:8080) or Gemini
+just eval-rubric gemma3-1b strata
+
+# Replay ADK evaluation directly against a live Raspberry Pi 5 or QEMU VM over OpenSSH
+just eval-rpi5 192.168.1.42 22
+
+# Convert a real Raspberry Pi 5 `svc0# !history` dump into a permanent ADK .evalset.json case
+uv run --project tests/prompt-eval-py python tests/prompt-eval-py/harvest_history.py session.txt --out new_case.evalset.json
+```
+
 ---
 
 ## Repository Layout

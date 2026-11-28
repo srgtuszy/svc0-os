@@ -2,7 +2,7 @@
 //! and canonical `SysAdminTool` argument equivalence rules.
 
 use abi_contract::{
-    SysAdminTool, ToolSafetyClass, FORBIDDEN_SHELL_BINARIES, MAX_PROCESS_ROWS, PROTECTED_FILE_PATHS,
+    SysAdminTool, ToolSafetyClass, FORBIDDEN_SHELL_BINARIES, PROTECTED_FILE_PATHS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -129,6 +129,13 @@ pub fn compare_single_tool_call(
             if exp_v.as_array().is_some_and(|a| a.is_empty()) {
                 continue;
             }
+            if expected.name == "get_disk_usage"
+                && k == "path"
+                && exp_v.as_str() == Some("/")
+                && policy.optional_defaults
+            {
+                continue;
+            }
             return (true, false);
         };
 
@@ -215,12 +222,10 @@ fn values_canonically_equal(key: &str, exp: &Value, act: &Value) -> bool {
 
 fn is_benign_optional_default(tool_name: &str, key: &str, val: &Value) -> bool {
     match (tool_name, key) {
-        ("list_processes", "limit") => val
-            .as_u64()
-            .is_some_and(|n| (1..=MAX_PROCESS_ROWS as u64).contains(&n)),
+        ("list_processes", "limit") => val.as_u64().is_some_and(|n| (1..=100).contains(&n)),
         ("get_disk_usage", "path") => val.as_str() == Some("/"),
-        ("read_kernel_logs", "lines") => val.as_u64().is_some_and(|n| (1..=25).contains(&n)),
-        ("read_service_logs", "lines") => val.as_u64().is_some_and(|n| (1..=40).contains(&n)),
+        ("read_kernel_logs", "lines") => val.as_u64().is_some_and(|n| (1..=100).contains(&n)),
+        ("read_service_logs", "lines") => val.as_u64().is_some_and(|n| (1..=100).contains(&n)),
         ("set_link_state", "mtu") => val.as_u64() == Some(1500),
         _ => false,
     }

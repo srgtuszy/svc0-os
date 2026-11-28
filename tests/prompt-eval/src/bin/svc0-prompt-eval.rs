@@ -16,11 +16,53 @@ use abi_contract::{
     AgentDecision, AgentStepOutcome, ConversationTurn, KernelEvent, LlmConstrainedEngine,
     LlmInferenceOutcome, ModelRuntimeInfo, SysAdminTool,
 };
-use llm_harness::GemmaLlmHarness;
+use llm_harness::{synthesize_natural_english_reply, GemmaLlmHarness};
 use serde::{Deserialize, Serialize};
 use svc0_prompt_eval::{
     load_evalsets, render_markdown_report, resolve_model_path, run_eval_suite, EvalSessionHarness,
 };
+
+/// Wraps a real `LlmConstrainedEngine` (`GemmaLlmHarness`), delegating 100% of constrained
+/// tool/ReAct decisions (`infer_tool` + `infer_agent_step`) to the live GGUF model while
+/// replacing post-trajectory 128-token unconstrained English prose streaming with deterministic
+/// grounded synthesis (`--skip-english-gen`) for 5x-8x faster trajectory sweeps.
+struct FastTrajectoryWrapper {
+    inner: Arc<dyn LlmConstrainedEngine>,
+}
+
+impl LlmConstrainedEngine for FastTrajectoryWrapper {
+    fn infer_tool(
+        &self,
+        user_prompt: &str,
+        recent_events: &[KernelEvent],
+    ) -> Result<LlmInferenceOutcome, String> {
+        self.inner.infer_tool(user_prompt, recent_events)
+    }
+
+    fn model_info(&self) -> ModelRuntimeInfo {
+        self.inner.model_info()
+    }
+
+    fn infer_agent_step(
+        &self,
+        history: &[ConversationTurn],
+        recent_events: &[KernelEvent],
+        step_index: usize,
+    ) -> Result<AgentStepOutcome, String> {
+        self.inner.infer_agent_step(history, recent_events, step_index)
+    }
+
+    fn stream_english_reply(
+        &self,
+        history: &[ConversationTurn],
+        recent_events: &[KernelEvent],
+        on_token: &mut dyn FnMut(&str),
+    ) -> Result<String, String> {
+        let reply = synthesize_natural_english_reply(history, recent_events);
+        on_token(&reply);
+        Ok(reply)
+    }
+}
 
 struct HeuristicMockEngine;
 
@@ -215,6 +257,7 @@ fn main() {
     let mut predictions_out: Option<PathBuf> = None;
     let mut markdown_out: Option<PathBuf> = None;
     let mut serve_stdio = false;
+    let mut skip_english_gen = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -237,9 +280,10 @@ fn main() {
                 markdown_out = Some(PathBuf::from(args.next().expect("--markdown-out path")))
             }
             "--serve-stdio" => serve_stdio = true,
+            "--skip-english-gen" => skip_english_gen = true,
             "-h" | "--help" => {
                 eprintln!(
-                    "Usage: svc0-prompt-eval [--profile tiny|gemma3-1b|gemma4|mock] [--slice SUBSTR] [--limit N] [--json-out FILE] [--predictions-out FILE] [--markdown-out FILE] [--serve-stdio]"
+                    "Usage: svc0-prompt-eval [--profile tiny|gemma3-1b|gemma4|mock] [--slice SUBSTR] [--limit N] [--skip-english-gen] [--json-out FILE] [--predictions-out FILE] [--markdown-out FILE] [--serve-stdio]"
                 );
                 return;
             }
@@ -250,12 +294,17 @@ fn main() {
         }
     }
 
-    let engine = match load_engine(&profile) {
+    let raw_engine = match load_engine(&profile) {
         Ok(e) => e,
         Err(err) => {
             eprintln!("[prompt-eval] error: {err}");
             std::process::exit(1);
         }
+    };
+    let engine: Arc<dyn LlmConstrainedEngine> = if skip_english_gen {
+        Arc::new(FastTrajectoryWrapper { inner: raw_engine })
+    } else {
+        raw_engine
     };
     let mut harness = EvalSessionHarness::new(engine);
 

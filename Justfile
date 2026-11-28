@@ -84,3 +84,43 @@ bench-rpi target *flags="":
 # Compare two saved benchmark JSON runs side-by-side
 bench-compare base cand:
     python3 ./scripts/bench.py --compare {{base}} {{cand}}
+
+# Run parallel 7-slice prompt-to-syscall trajectory evaluation (tiny | gemma3-1b | gemma4 | mock)
+eval-prompts profile="gemma3-1b": (models profile)
+    CARGO_TARGET_DIR=./target-prompt-eval ./scripts/podman-run.sh cargo build --release --manifest-path tests/prompt-eval/Cargo.toml
+    SVC0_PROMPT_EVAL_BIN=./target-prompt-eval/release/svc0-prompt-eval \
+        uv run --project tests/prompt-eval-py python tests/prompt-eval-py/run_parallel_eval.py \
+        --profile {{profile}} \
+        --json-out artifacts/eval-{{profile}}.scorecard.json \
+        --predictions-out artifacts/eval-{{profile}}.predictions.jsonl \
+        --markdown-out artifacts/eval-{{profile}}.md
+
+# Run Google ADK (`adk eval`) trajectory check and pytest suite
+eval-adk profile="tiny" slice="01_core_26_tools":
+    CARGO_TARGET_DIR=./target-prompt-eval ./scripts/podman-run.sh cargo build --release --manifest-path tests/prompt-eval/Cargo.toml
+    SVC0_PROMPT_EVAL_BIN=./target-prompt-eval/release/svc0-prompt-eval \
+        uv run --project tests/prompt-eval-py pytest -c tests/prompt-eval-py/pyproject.toml tests/prompt-eval-py/tests -v
+    SVC0_EVAL_PROFILE={{profile}} SVC0_PROMPT_EVAL_BIN=./target-prompt-eval/release/svc0-prompt-eval \
+        PYTHONPATH=./tests/prompt-eval-py \
+        uv run --project tests/prompt-eval-py adk eval \
+        tests/prompt-eval-py/svc0_agent \
+        tests/prompt-eval/datasets/{{slice}}.evalset.json \
+        --config_file_path=tests/prompt-eval-py/eval_config.json \
+        --print_detailed_results < /dev/null
+
+# Grade exported prediction replies with binary rubric autorater (strata | gemini | deterministic)
+eval-rubric profile="gemma3-1b" judge="strata":
+    uv run --project tests/prompt-eval-py python tests/prompt-eval-py/judge_replies.py \
+        artifacts/eval-{{profile}}.predictions.jsonl \
+        --judge {{judge}} \
+        --out artifacts/eval-{{profile}}.rubric.json
+
+# Replay ADK read-only telemetry slice over OpenSSH against a live Raspberry Pi 5 or QEMU VM
+eval-rpi5 host="127.0.0.1" port="2222":
+    SVC0_ADK_BACKEND=ssh SVC0_EVAL_SSH_HOST={{host}} SVC0_EVAL_SSH_PORT={{port}} \
+        PYTHONPATH=./tests/prompt-eval-py \
+        uv run --project tests/prompt-eval-py adk eval \
+        tests/prompt-eval-py/svc0_agent \
+        tests/prompt-eval/datasets/01_core_26_tools.evalset.json \
+        --config_file_path=tests/prompt-eval-py/eval_config.json \
+        --print_detailed_results < /dev/null

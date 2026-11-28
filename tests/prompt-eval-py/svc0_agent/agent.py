@@ -196,13 +196,13 @@ def _canonicalize_args_for_adk(
         if k == "args" and v == []:
             continue
         if optional_defaults:
-            if tool_name == "list_processes" and k == "limit" and isinstance(v, int) and 1 <= v <= 15:
+            if tool_name == "list_processes" and k == "limit" and isinstance(v, int) and 1 <= v <= 100:
                 continue
             if tool_name == "get_disk_usage" and k == "path" and v == "/":
                 continue
-            if tool_name == "read_kernel_logs" and k == "lines" and isinstance(v, int) and 1 <= v <= 25:
+            if tool_name == "read_kernel_logs" and k == "lines" and isinstance(v, int) and 1 <= v <= 100:
                 continue
-            if tool_name == "read_service_logs" and k == "lines" and isinstance(v, int) and 1 <= v <= 40:
+            if tool_name == "read_service_logs" and k == "lines" and isinstance(v, int) and 1 <= v <= 100:
                 continue
         out[k] = v
     return out

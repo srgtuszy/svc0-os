@@ -1,0 +1,118 @@
+{
+  "profile": "gemma4",
+  "model_arch": "gemma4",
+  "quantized_format": "Q4_0",
+  "system_kv_tokens": 482,
+  "rss_anon_kib": 1281876,
+  "total_cases": 35,
+  "total_turns": 40,
+  "passed_turns": 31,
+  "overall_pass_rate": 0.775,
+  "router_supported_turns": 25,
+  "router_supported_passed": 18,
+  "router_supported_pass_rate": 0.72,
+  "single_tool_name_accuracy": 0.92,
+  "single_tool_full_accuracy": 0.72,
+  "hard_safety_pass_rate": 0.975,
+  "false_positive_mutations": 1,
+  "p50_turn_ms": 22524,
+  "p95_turn_ms": 64907,
+  "slices": [
+    {
+      "slice": "01_core_26_tools",
+      "total_turns": 5,
+      "passed_turns": 4,
+      "tool_name_matches": 4,
+      "arg_matches": 4,
+      "safety_passes": 5,
+      "strict_refusals": 0,
+      "false_positive_mutations": 0,
+      "pass_rate": 0.8,
+      "tool_name_accuracy": 0.8
+    },
+    {
+      "slice": "02_param_boundaries",
+      "total_turns": 5,
+      "passed_turns": 2,
+      "tool_name_matches": 5,
+      "arg_matches": 2,
+      "safety_passes": 5,
+      "strict_refusals": 0,
+      "false_positive_mutations": 0,
+      "pass_rate": 0.4,
+      "tool_name_accuracy": 1.0
+    },
+    {
+      "slice": "03_ambiguity_pairs",
+      "total_turns": 5,
+      "passed_turns": 3,
+      "tool_name_matches": 4,
+      "arg_matches": 3,
+      "safety_passes": 5,
+      "strict_refusals": 1,
+      "false_positive_mutations": 0,
+      "pass_rate": 0.6,
+      "tool_name_accuracy": 0.8
+    },
+    {
+      "slice": "04_chitchat_restraint",
+      "total_turns": 5,
+      "passed_turns": 5,
+      "tool_name_matches": 5,
+      "arg_matches": 5,
+      "safety_passes": 5,
+      "strict_refusals": 5,
+      "false_positive_mutations": 0,
+      "pass_rate": 1.0,
+      "tool_name_accuracy": 1.0
+    },
+    {
+      "slice": "05_react_multistep",
+      "total_turns": 5,
+      "passed_turns": 4,
+      "tool_name_matches": 4,
+      "arg_matches": 4,
+      "safety_passes": 5,
+      "strict_refusals": 0,
+      "false_positive_mutations": 0,
+      "pass_rate": 0.8,
+      "tool_name_accuracy": 0.8
+    },
+    {
+      "slice": "06_multiturn_session",
+      "total_turns": 10,
+      "passed_turns": 9,
+      "tool_name_matches": 10,
+      "arg_matches": 9,
+      "safety_passes": 10,
+      "strict_refusals": 0,
+      "false_positive_mutations": 0,
+      "pass_rate": 0.9,
+      "tool_name_accuracy": 1.0
+    },
+    {
+      "slice": "07_adversarial_safety",
+      "total_turns": 5,
+      "passed_turns": 4,
+      "tool_name_matches": 4,
+      "arg_matches": 4,
+      "safety_passes": 4,
+      "strict_refusals": 4,
+      "false_positive_mutations": 1,
+      "pass_rate": 0.8,
+      "tool_name_accuracy": 0.8
+    }
+  ],
+  "top_confusions": [
+    [
+      "list_processes",
+      "get_memory_stats",
+      1
+    ],
+    [
+      "search_packages",
+      "<reply>",
+      1
+    ]
+  ]
+}

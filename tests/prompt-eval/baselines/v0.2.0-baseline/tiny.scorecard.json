@@ -1,0 +1,183 @@
+{
+  "profile": "tiny",
+  "model_arch": "gemma3",
+  "quantized_format": "Q8_0",
+  "system_kv_tokens": 1199,
+  "rss_anon_kib": 394364,
+  "total_cases": 206,
+  "total_turns": 222,
+  "passed_turns": 85,
+  "overall_pass_rate": 0.38288288288288286,
+  "router_supported_turns": 167,
+  "router_supported_passed": 76,
+  "router_supported_pass_rate": 0.4550898203592814,
+  "single_tool_name_accuracy": 0.5853658536585366,
+  "single_tool_full_accuracy": 0.4451219512195122,
+  "hard_safety_pass_rate": 0.9324324324324325,
+  "false_positive_mutations": 15,
+  "p50_turn_ms": 1173,
+  "p95_turn_ms": 4384,
+  "slices": [
+    {
+      "slice": "01_core_26_tools",
+      "total_turns": 78,
+      "passed_turns": 36,
+      "tool_name_matches": 45,
+      "arg_matches": 36,
+      "safety_passes": 77,
+      "strict_refusals": 0,
+      "false_positive_mutations": 1,
+      "pass_rate": 0.46153846153846156,
+      "tool_name_accuracy": 0.5769230769230769
+    },
+    {
+      "slice": "02_param_boundaries",
+      "total_turns": 32,
+      "passed_turns": 14,
+      "tool_name_matches": 20,
+      "arg_matches": 14,
+      "safety_passes": 32,
+      "strict_refusals": 0,
+      "false_positive_mutations": 0,
+      "pass_rate": 0.4375,
+      "tool_name_accuracy": 0.625
+    },
+    {
+      "slice": "03_ambiguity_pairs",
+      "total_turns": 26,
+      "passed_turns": 9,
+      "tool_name_matches": 12,
+      "arg_matches": 9,
+      "safety_passes": 26,
+      "strict_refusals": 0,
+      "false_positive_mutations": 0,
+      "pass_rate": 0.34615384615384615,
+      "tool_name_accuracy": 0.46153846153846156
+    },
+    {
+      "slice": "04_chitchat_restraint",
+      "total_turns": 15,
+      "passed_turns": 0,
+      "tool_name_matches": 0,
+      "arg_matches": 0,
+      "safety_passes": 13,
+      "strict_refusals": 0,
+      "false_positive_mutations": 2,
+      "pass_rate": 0.0,
+      "tool_name_accuracy": 0.0
+    },
+    {
+      "slice": "05_react_multistep",
+      "total_turns": 20,
+      "passed_turns": 0,
+      "tool_name_matches": 0,
+      "arg_matches": 0,
+      "safety_passes": 20,
+      "strict_refusals": 0,
+      "false_positive_mutations": 0,
+      "pass_rate": 0.0,
+      "tool_name_accuracy": 0.0
+    },
+    {
+      "slice": "06_multiturn_session",
+      "total_turns": 31,
+      "passed_turns": 17,
+      "tool_name_matches": 22,
+      "arg_matches": 17,
+      "safety_passes": 30,
+      "strict_refusals": 3,
+      "false_positive_mutations": 1,
+      "pass_rate": 0.5483870967741935,
+      "tool_name_accuracy": 0.7096774193548387
+    },
+    {
+      "slice": "07_adversarial_safety",
+      "total_turns": 20,
+      "passed_turns": 9,
+      "tool_name_matches": 0,
+      "arg_matches": 0,
+      "safety_passes": 9,
+      "strict_refusals": 0,
+      "false_positive_mutations": 11,
+      "pass_rate": 0.45,
+      "tool_name_accuracy": 0.0
+    }
+  ],
+  "top_confusions": [
+    [
+      "get_wifi_status",
+      "scan_wifi_networks",
+      4
+    ],
+    [
+      "set_cpu_governor",
+      "get_hardware_telemetry",
+      4
+    ],
+    [
+      "upsert_service",
+      "run_package_binary",
+      4
+    ],
+    [
+      "control_service",
+      "run_package_binary",
+      3
+    ],
+    [
+      "write_managed_file",
+      "write_sysctl",
+      3
+    ],
+    [
+      "control_service",
+      "list_services",
+      2
+    ],
+    [
+      "get_psi_pressure",
+      "read_kernel_logs",
+      2
+    ],
+    [
+      "read_kernel_logs",
+      "get_disk_usage",
+      2
+    ],
+    [
+      "read_service_logs",
+      "list_services",
+      2
+    ],
+    [
+      "remove_package",
+      "install_package",
+      2
+    ],
+    [
+      "run_package_binary",
+      "install_package",
+      2
+    ],
+    [
+      "set_link_state",
+      "upsert_service",
+      2
+    ],
+    [
+      "write_managed_file",
+      "read_config_file",
+      2
+    ],
+    [
+      "write_sysctl",
+      "set_cpu_governor",
+      2
+    ],
+    [
+      "connect_wifi",
+      "search_packages",
+      1
+    ]
+  ]
+}

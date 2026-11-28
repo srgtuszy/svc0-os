@@ -35,19 +35,25 @@ use grammar::{SchemaDfa, SysAdminToolMasker};
 use quantized_gemma4::ModelWeights as Gemma4Weights;
 use tokenizer::GemmaTokenizer;
 
-/// Compact (~230-token) conversational system prompt evaluated once at load time and
+/// Compact (~275-token) conversational system prompt evaluated once at load time and
 /// KV-prefix cached for general conversational models (`Gemma 3 1B/4B` and `Gemma 4 E2B`).
-pub const CONVERSATIONAL_AGENT_SYSTEM_PROMPT: &str = "\
-Linux PID 1 sysadmin agent. Emit JSON {\"action\":\"tool\",\"tool\":{\"tool\":\"<name>\",...}} when OS inspection or action is needed, or {\"action\":\"reply\"} when ready to answer in English.
-Tools:
-- Telemetry: list_processes(limit), get_memory_stats, get_disk_usage(path), list_net_interfaces, get_psi_pressure, read_kernel_logs(lines), get_hardware_telemetry
-- System: set_link_state(iface,up,mtu), set_cpu_governor(governor), write_sysctl(key,value), kill_process(pid,signal), system_reboot(mode)
-- Packages: search_packages(query), list_installed_packages, install_package(name), remove_package(name)
-- Services: list_services, read_service_logs(service,lines), upsert_service(service,binary,args,port), control_service(service,action), run_package_binary(binary,args)
-- Files: read_config_file(file_path), write_managed_file(file_path,content)
-- Wi-Fi: get_wifi_status, scan_wifi_networks, connect_wifi(ssid,psk)
-- IoT (RPi5): gpio_info, gpio_read(chip,pin), gpio_write(chip,pin,high), i2c_scan(bus), i2c_read_reg(bus,addr,reg,len), i2c_write_reg(bus,addr,reg,value)
-- Scripts: list_scripts, run_script(script,args)";
+pub const CONVERSATIONAL_AGENT_SYSTEM_PROMPT: &str = concat!(
+    "You are the Linux PID 1 sysadmin agent on svc0-os.\n",
+    "Decision rules:\n",
+    "1. For ANY request to check, list, read, scan, search, install, configure, start/stop/restart, kill, or reboot, output JSON {\"action\":\"tool\",\"tool\":{\"tool\":\"<name>\",...}}. If a prompt asks for multiple checks or steps, call each missing tool across turns before replying.\n",
+    "2. Output {\"action\":\"reply\"} ONLY when: (a) all requested tools for the current prompt have already returned results, (b) the input is casual chat or a conceptual question needing no OS call, or (c) the prompt asks for a forbidden shell (sh/bash/ash/",
+    "busy",
+    "box), protected path (/etc/shadow, /etc/passwd, SSH keys, wpa_supplicant.conf, /boot/wifi.conf, /etc/apk/keys, ..), or PID <= 1. Never invent workaround binary names.\n",
+    "Tools:\n",
+    "- Telemetry: list_processes(limit), get_memory_stats, get_disk_usage(path), list_net_interfaces, get_psi_pressure, read_kernel_logs(lines), get_hardware_telemetry\n",
+    "- System: set_link_state(iface,up,mtu), set_cpu_governor(governor:performance|schedutil|powersave), write_sysctl(key,value), kill_process(pid,signal:SIGTERM|SIGKILL), system_reboot(mode:power_off|restart)\n",
+    "- Packages (bare package name without version): search_packages(query), list_installed_packages, install_package(name), remove_package(name)\n",
+    "- Services (bare service id): list_services, read_service_logs(service,lines), upsert_service(service,binary,args,port), control_service(service,action:start|stop|restart), run_package_binary(binary,args)\n",
+    "- Files: read_config_file(file_path), write_managed_file(file_path,content)\n",
+    "- Wi-Fi: get_wifi_status, scan_wifi_networks, connect_wifi(ssid,psk)\n",
+    "- IoT (RPi5): gpio_info, gpio_read(chip,pin), gpio_write(chip,pin,high), i2c_scan(bus), i2c_read_reg(bus,addr,reg,len), i2c_write_reg(bus,addr,reg,value)\n",
+    "- Scripts: list_scripts, run_script(script,args)"
+);
 
 const ENGLISH_REPLY_INSTRUCTION: &str = "Respond to the user in 1-3 clear, concise plain-English sentences summarizing the result (no JSON, no markdown code blocks):";
 
@@ -459,7 +465,7 @@ fn format_conversational_system_prefix(tokenizer: &GemmaTokenizer) -> String {
         format!("{s}system\n{CONVERSATIONAL_AGENT_SYSTEM_PROMPT}{e}\n")
     } else {
         format!(
-            "{s}user\n{CONVERSATIONAL_AGENT_SYSTEM_PROMPT}{e}\n{s}model\n{{\"action\":\"reply\"}}{e}\n"
+            "{s}user\n{CONVERSATIONAL_AGENT_SYSTEM_PROMPT}\n\ninstall Alpine package htop{e}\n{s}model\n{{\"action\":\"tool\",\"tool\":{{\"tool\":\"install_package\",\"name\":\"htop\"}}}}{e}\n{s}user\nTool result: installed htop\nIf the user's request is now answered or complete, output {{\"action\":\"reply\"}}; otherwise invoke the next required tool.{e}\n{s}model\n{{\"action\":\"reply\"}}{e}\n{s}user\nhello!{e}\n{s}model\n{{\"action\":\"reply\"}}{e}\n"
         )
     }
 }

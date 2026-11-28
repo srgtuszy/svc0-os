@@ -134,6 +134,25 @@ def main():
     vm.expect("!prove-noshell", r"EPERM \(blocked by kernel BPF seccomp\)", what="seccomp execve=EPERM")
     vm.expect("!ping", r"PONG pid=1\b", what="PONG pid=1")
 
+    # Plugin registry (both base and full modes): >= 34 core plugins listed, info renders signature.
+    mark = len(vm.text)
+    _, m = vm.expect("!plugin list", r"(\d+) plugin\(s\) registered \((\d+) enabled\)", 20, "!plugin list header")
+    if int(m.group(1)) < 34:
+        vm.fail(f"!plugin list reports only {m.group(1)} plugins (expected >= 34 core plugins)")
+    # `run_script` is the last core spec row; wait for the full table before checking rows.
+    vm.wait_for(r"\brun_script\s+core/scripts\b", 20, mark, "!plugin list table complete")
+    listed = vm.text[mark:]
+    for core in ("list_processes", "kill_process", "get_memory_stats", "gpio_read", "write_managed_file"):
+        if not re.search(rf"\b{core}\s+core/", listed):
+            vm.fail(f"!plugin list missing core plugin row {core}")
+    vm.expect("!plugin info get_memory_stats",
+              r"\[plugin\] get_memory_stats\(\)[^\r\n]*\r?\n\s+source=core/[^\r\n]*safety=ReadOnly enabled=true",
+              20, "!plugin info get_memory_stats")
+    vm.expect("!plugin info no_such_plugin", r"\[err\] plugin info", 20, "!plugin info unknown")
+    vm.expect("!plugin call kill_process pid=1 signal=SIGKILL", r"\[err\]|\[rejected\]", 20,
+              "!plugin call kill_process pid=1 rejected")
+    vm.expect("!ping", r"PONG pid=1\b", what="PONG after !plugin commands")
+
     force = os.environ.get("SVC0_SMOKE_FULL") == "1"
     full = force or "ssh=" in banner
     if force and "ssh=" not in banner:
@@ -228,17 +247,22 @@ def main():
                 mark = len(vm.text)
                 t1 = time.monotonic()
                 vm.send(prompt)
-                vm.wait_for(r"\[gemma\] (?!error)", tier1_timeout, mark, "Tier-1 [gemma] JSON")
+                vm.wait_for(r"\[gemma\] (?!error)", tier1_timeout, mark, "Tier-1 [gemma] call")
                 seg = vm.text[mark:]
                 if "[gemma] error" in seg:
                     vm.fail("Tier-1 inference error: " + seg[-400:])
-                m = vm.wait_for(r"\[gemma\] (\{.*?\}) \((\d+) tok, (\d+) ms, ([\d.]+) tok/s\)", 30, mark,
-                                "Tier-1 [gemma] stats")
-                json.loads(m.group(1))  # must be valid JSON
+                # Pythonic tool call `<tool>(k=v, ...)` (plugin architecture); legacy JSON still accepted.
+                m = vm.wait_for(r"\[gemma\] ([a-z][a-z0-9_]*\([^\r\n]*\)|\{.*?\}) \((\d+) tok, (\d+) ms, ([\d.]+) tok/s\)",
+                                30, mark, "Tier-1 [gemma] stats")
+                call = m.group(1)
+                if call.startswith("{"):
+                    json.loads(call)  # must be valid JSON
+                elif not re.fullmatch(r"[a-z][a-z0-9_]*\((|[a-z_][a-z0-9_]*=[^\r\n]*)\)", call):
+                    vm.fail(f"Tier-1 [gemma] emitted a malformed Pythonic call: {call!r}")
                 vm.wait_for(r"\[ok\] |\[safety\] |\[rejected\] |\[err\] |\[rollback\] ", 60, mark,
                             "Tier-1 guarded execution result")
                 metrics.setdefault("tier1", []).append({
-                    "prompt": prompt, "json": m.group(1), "tokens": int(m.group(2)),
+                    "prompt": prompt, "call": call, "tokens": int(m.group(2)),
                     "ms": int(m.group(3)), "tok_s": float(m.group(4)),
                     "wall_ms_incl_warmup": int((time.monotonic() - t1) * 1000)})
                 if "[safety]" in vm.text[mark:]:

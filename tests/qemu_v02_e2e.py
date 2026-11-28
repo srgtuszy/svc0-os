@@ -811,12 +811,12 @@ def main() -> None:
             ssh_port1,
             known_hosts,
             [
-                ("what packages are installed?", r"\[gemma\] \{[^\n]+\}[\s\S]*?\[reply\] \S+", tier1_timeout),
-                ("how much memory is free?", r"\[gemma\] \{[^\n]+\}[\s\S]*?\[reply\] \S+", tier1_timeout),
+                ("what packages are installed?", r"\[gemma\] [a-z][a-z0-9_]*\([^\n]*\)[\s\S]*?\[reply\] \S+", tier1_timeout),
+                ("how much memory is free?", r"\[gemma\] [a-z][a-z0-9_]*\([^\n]*\)[\s\S]*?\[reply\] \S+", tier1_timeout),
                 ("!history", r"\[history\] \d+ turn\(s\):[\s\S]*?\[user\] what packages are installed\?[\s\S]*?\[assistant\] \S+", 20.0),
             ],
         )
-        if ssh_transcript.count("[gemma] {") < 2 or ssh_transcript.count("[reply] ") < 2:
+        if len(re.findall(r"\[gemma\] [a-z][a-z0-9_]*\(", ssh_transcript)) < 2 or ssh_transcript.count("[reply] ") < 2:
             vm1.abort(f"expected >=2 [gemma] and [reply] turns in SSH transcript:\n{ssh_transcript}")
 
         # Verify gemma-worker is alive & isolated in !ps, plus Wi-Fi Tier-0 & PSK secret guards

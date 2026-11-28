@@ -25,10 +25,34 @@ def strip_line_comment(line: str) -> str:
     return line if idx < 0 else line[:idx]
 
 
+def is_cfg_test_module_file(path: pathlib.Path) -> bool:
+    """True iff `path` is an out-of-line module declared ONLY as `#[cfg(test)] mod <stem>;`
+    by its parent module file (lib.rs / main.rs / mod.rs in the same dir, or `<dir>.rs`)."""
+    stem = path.stem
+    if stem in ("lib", "main", "mod"):
+        return False
+    parents = [path.parent / n for n in ("lib.rs", "main.rs", "mod.rs")]
+    parents.append(path.parent.with_suffix(".rs"))
+    decl_re = re.compile(rf"^\s*(pub(\([^)]*\))?\s+)?mod\s+{re.escape(stem)}\s*;")
+    found_decl = False
+    for parent in parents:
+        if not parent.is_file() or parent == path:
+            continue
+        plines = parent.read_text(encoding="utf-8", errors="replace").splitlines()
+        for j, pl in enumerate(plines):
+            if decl_re.search(strip_line_comment(pl)):
+                found_decl = True
+                attrs = [strip_line_comment(x).strip() for x in plines[max(0, j - 2): j]]
+                if "#[cfg(test)]" not in attrs:
+                    return False  # declared at least once without #[cfg(test)] -> production code
+    return found_decl
+
+
 def audit_file(path: pathlib.Path, violations: list) -> int:
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     count = 0
-    in_test_mod = False
+    # Whole-file test modules (`#[cfg(test)] mod tests;` -> tests.rs) never reach /init either.
+    in_test_mod = is_cfg_test_module_file(path)
     for i, line in enumerate(lines):
         code = strip_line_comment(line)
         # `#[cfg(test)]` code never reaches the /init binary; shell-path *string data* there

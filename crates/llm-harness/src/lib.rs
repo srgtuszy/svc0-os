@@ -17,8 +17,9 @@ pub mod quantized_gemma4;
 pub mod tokenizer;
 
 use abi_contract::{
-    AgentDecision, AgentStepOutcome, ConversationTurn, KernelEvent, LlmConstrainedEngine,
-    LlmInferenceOutcome, ModelRuntimeInfo, SysAdminTool, ToolOutput, ToolResult, TurnRole,
+    AgentDecision, AgentStepOutcome, ConversationTurn, InferenceBenchReport, InferencePhaseSample,
+    KernelEvent, LlmConstrainedEngine, LlmInferenceOutcome, ModelLoadMetrics, ModelRuntimeInfo,
+    SysAdminTool, ToolOutput, ToolResult, TurnRole,
 };
 use candle_core::quantized::gguf_file;
 use candle_core::{DType, Device, Tensor};
@@ -29,7 +30,7 @@ use std::path::Path;
 use std::sync::{mpsc, Arc, Mutex, Once};
 use std::time::Instant;
 
-use gemma3_backend::{select_masked_argmax, Gemma3Backend};
+use gemma3_backend::{select_masked_argmax, Gemma3Backend, GenerationTimings};
 use grammar::{SchemaDfa, SysAdminToolMasker};
 use quantized_gemma4::ModelWeights as Gemma4Weights;
 use tokenizer::GemmaTokenizer;
@@ -69,6 +70,9 @@ struct WorkerState {
     english_allowed_mask: Vec<bool>,
     is_function_router: bool,
     backend: LoadedBackend,
+    info: ModelRuntimeInfo,
+    load_ms: u64,
+    system_kv_prefill_ms: u64,
 }
 
 enum StreamEvent {
@@ -93,16 +97,36 @@ enum WorkerRequest {
         recent_events: Vec<KernelEvent>,
         stream_tx: mpsc::Sender<StreamEvent>,
     },
+    Benchmark {
+        iterations: usize,
+        reply: mpsc::Sender<Result<InferenceBenchReport, String>>,
+    },
 }
 
 struct InferenceWorker {
-    tx: Mutex<mpsc::Sender<WorkerRequest>>,
+    tx: Option<Mutex<mpsc::Sender<WorkerRequest>>>,
+    join_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for InferenceWorker {
+    fn drop(&mut self) {
+        // Drop the sender channel first so the `gemma-infer` loop exits, then join synchronously
+        // so all `Mmap`, `QMatMul`, and KV-cache allocations are unmapped before `Drop` returns.
+        self.tx = None;
+        if let Some(handle) = self.join_handle.take() {
+            if handle.thread().id() != std::thread::current().id() {
+                let _ = handle.join();
+            }
+        }
+    }
 }
 
 /// Pure-Rust constrained Gemma inference harness implementing [`LlmConstrainedEngine`].
 pub struct GemmaLlmHarness {
     worker: Option<InferenceWorker>,
     info: ModelRuntimeInfo,
+    load_ms: u64,
+    system_kv_prefill_ms: u64,
 }
 
 impl std::fmt::Debug for GemmaLlmHarness {
@@ -145,6 +169,17 @@ impl GemmaLlmHarness {
                 pinned_idle_cpus: Vec::new(),
                 system_kv_tokens: 0,
             },
+            load_ms: 0,
+            system_kv_prefill_ms: 0,
+        }
+    }
+
+    /// Return wall-clock load time and static system-prompt KV prefill time for this harness.
+    pub fn load_metrics(&self) -> ModelLoadMetrics {
+        ModelLoadMetrics {
+            info: self.info.clone(),
+            load_ms: self.load_ms,
+            system_kv_prefill_ms: self.system_kv_prefill_ms,
         }
     }
 
@@ -169,9 +204,9 @@ impl GemmaLlmHarness {
 
         let path_buf = path.to_path_buf();
         let (req_tx, req_rx) = mpsc::channel::<WorkerRequest>();
-        let (init_tx, init_rx) = mpsc::channel::<Result<ModelRuntimeInfo, String>>();
+        let (init_tx, init_rx) = mpsc::channel::<Result<ModelLoadMetrics, String>>();
 
-        std::thread::Builder::new()
+        let join_handle = std::thread::Builder::new()
             .name("gemma-infer".to_string())
             .spawn(move || {
                 // Pin and set SCHED_IDLE BEFORE any Candle/Rayon pools are initialized so
@@ -179,9 +214,9 @@ impl GemmaLlmHarness {
                 let pinned_idle_cpus = pin_current_thread_idle_2cores();
                 let loaded = load_worker_state(&path_buf, pinned_idle_cpus);
                 match loaded {
-                    Ok((mut worker_state, info)) => {
-                        enforce_candle_bp_idle(&info.pinned_idle_cpus);
-                        let _ = init_tx.send(Ok(info));
+                    Ok((mut worker_state, load_metrics)) => {
+                        enforce_candle_bp_idle(&load_metrics.info.pinned_idle_cpus);
+                        let _ = init_tx.send(Ok(load_metrics));
                         while let Ok(req) = req_rx.recv() {
                             match req {
                                 WorkerRequest::Infer {
@@ -223,6 +258,10 @@ impl GemmaLlmHarness {
                                     );
                                     let _ = stream_tx.send(StreamEvent::Done(res));
                                 }
+                                WorkerRequest::Benchmark { iterations, reply } => {
+                                    let res = run_inference_benchmark(&mut worker_state, iterations);
+                                    let _ = reply.send(res);
+                                }
                             }
                         }
                     }
@@ -233,15 +272,18 @@ impl GemmaLlmHarness {
             })
             .map_err(|e| format!("failed to spawn inference worker thread: {e}"))?;
 
-        let info = init_rx
+        let metrics = init_rx
             .recv()
             .map_err(|e| format!("inference worker failed during initialization: {e}"))??;
 
         Ok(Self {
             worker: Some(InferenceWorker {
-                tx: Mutex::new(req_tx),
+                tx: Some(Mutex::new(req_tx)),
+                join_handle: Some(join_handle),
             }),
-            info,
+            info: metrics.info,
+            load_ms: metrics.load_ms,
+            system_kv_prefill_ms: metrics.system_kv_prefill_ms,
         })
     }
 }
@@ -249,7 +291,8 @@ impl GemmaLlmHarness {
 fn load_worker_state(
     path: &Path,
     pinned_idle_cpus: Vec<usize>,
-) -> Result<(WorkerState, ModelRuntimeInfo), String> {
+) -> Result<(WorkerState, ModelLoadMetrics), String> {
+    let t_load = Instant::now();
     let file = File::open(path)
         .map_err(|e| format!("failed to open model `{}`: {e}", path.display()))?;
     // SAFETY: Read-only file mapping (`mmap(2)` without `mlock`) over an immutable GGUF weight disk/file.
@@ -309,7 +352,7 @@ fn load_worker_state(
         )
     };
 
-    let backend = match unprefilled {
+    let (backend, system_kv_prefill_ms) = match unprefilled {
         UnprefilledBackend::Gemma4(mut base_model) => {
             let sys_text = format_conversational_system_prefix(&tokenizer);
             let sys_tokens = tokenizer.encode(&sys_text, tokenizer.add_bos_token());
@@ -317,13 +360,18 @@ fn load_worker_state(
             let sys_tensor = Tensor::new(sys_tokens.as_slice(), &Device::Cpu)
                 .and_then(|t| t.unsqueeze(0))
                 .map_err(|e| format!("gemma4 system tensor error: {e}"))?;
+            let t_kv = Instant::now();
             base_model
                 .forward_prefill_only(&sys_tensor, 0)
                 .map_err(|e| format!("gemma4 system prompt prefill failed: {e}"))?;
-            LoadedBackend::Gemma4 {
-                base_model,
-                system_kv_tokens,
-            }
+            let kv_ms = t_kv.elapsed().as_millis() as u64;
+            (
+                LoadedBackend::Gemma4 {
+                    base_model,
+                    system_kv_tokens,
+                },
+                kv_ms,
+            )
         }
         UnprefilledBackend::Gemma3(mut b) => {
             let sys_text = if is_function_router {
@@ -332,7 +380,8 @@ fn load_worker_state(
                 format_conversational_system_prefix(&tokenizer)
             };
             b.prefill_system_prompt(&tokenizer, &sys_text)?;
-            LoadedBackend::Gemma3(b)
+            let kv_ms = b.system_kv_prefill_ms();
+            (LoadedBackend::Gemma3(b), kv_ms)
         }
     };
 
@@ -343,6 +392,7 @@ fn load_worker_state(
         } => *system_kv_tokens,
     };
 
+    let load_ms = t_load.elapsed().as_millis() as u64;
     let info = ModelRuntimeInfo {
         loaded: true,
         arch,
@@ -350,6 +400,11 @@ fn load_worker_state(
         quantized_format: quant_format,
         pinned_idle_cpus,
         system_kv_tokens,
+    };
+    let metrics = ModelLoadMetrics {
+        info: info.clone(),
+        load_ms,
+        system_kv_prefill_ms,
     };
 
     Ok((
@@ -360,8 +415,11 @@ fn load_worker_state(
             english_allowed_mask,
             is_function_router,
             backend,
+            info,
+            load_ms,
+            system_kv_prefill_ms,
         },
-        info,
+        metrics,
     ))
 }
 
@@ -440,8 +498,11 @@ impl LlmConstrainedEngine for GemmaLlmHarness {
 
         let (reply_tx, reply_rx) = mpsc::channel();
         {
-            let guard = worker
+            let tx_mutex = worker
                 .tx
+                .as_ref()
+                .ok_or_else(|| "inference worker shut down".to_string())?;
+            let guard = tx_mutex
                 .lock()
                 .map_err(|_| "inference worker channel mutex poisoned".to_string())?;
             guard
@@ -477,8 +538,11 @@ impl LlmConstrainedEngine for GemmaLlmHarness {
 
         let (reply_tx, reply_rx) = mpsc::channel();
         {
-            let guard = worker
+            let tx_mutex = worker
                 .tx
+                .as_ref()
+                .ok_or_else(|| "inference worker shut down".to_string())?;
+            let guard = tx_mutex
                 .lock()
                 .map_err(|_| "inference worker channel mutex poisoned".to_string())?;
             guard
@@ -511,8 +575,11 @@ impl LlmConstrainedEngine for GemmaLlmHarness {
 
         let (stream_tx, stream_rx) = mpsc::channel::<StreamEvent>();
         {
-            let guard = worker
+            let tx_mutex = worker
                 .tx
+                .as_ref()
+                .ok_or_else(|| "inference worker shut down".to_string())?;
+            let guard = tx_mutex
                 .lock()
                 .map_err(|_| "inference worker channel mutex poisoned".to_string())?;
             guard
@@ -540,6 +607,36 @@ impl LlmConstrainedEngine for GemmaLlmHarness {
         }
 
         final_res.unwrap_or_else(|| Err("inference worker dropped stream channel".to_string()))
+    }
+
+    fn benchmark_inference(&self, iterations: usize) -> Result<InferenceBenchReport, String> {
+        let Some(worker) = &self.worker else {
+            return Err(format!(
+                "LLM model not loaded at `{}` ({})",
+                self.info.model_path, self.info.quantized_format
+            ));
+        };
+
+        let (reply_tx, reply_rx) = mpsc::channel();
+        {
+            let tx_mutex = worker
+                .tx
+                .as_ref()
+                .ok_or_else(|| "inference worker shut down".to_string())?;
+            let guard = tx_mutex
+                .lock()
+                .map_err(|_| "inference worker channel mutex poisoned".to_string())?;
+            guard
+                .send(WorkerRequest::Benchmark {
+                    iterations: iterations.clamp(1, 10),
+                    reply: reply_tx,
+                })
+                .map_err(|_| "inference worker thread terminated".to_string())?;
+        }
+
+        reply_rx
+            .recv()
+            .map_err(|_| "inference worker dropped benchmark reply channel".to_string())?
     }
 }
 
@@ -1440,23 +1537,47 @@ fn generate_gemma4_constrained_raw_suffix(
     suffix_text: &str,
     max_gen_tokens: usize,
 ) -> Result<(String, usize), String> {
+    let (json, timings) = generate_gemma4_constrained_raw_suffix_timed(
+        base_model,
+        system_kv_tokens,
+        tokenizer,
+        masker,
+        suffix_text,
+        max_gen_tokens,
+    )?;
+    Ok((json, timings.decode_tokens))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_gemma4_constrained_raw_suffix_timed(
+    base_model: &Gemma4Weights,
+    system_kv_tokens: usize,
+    tokenizer: &GemmaTokenizer,
+    masker: &mut SysAdminToolMasker,
+    suffix_text: &str,
+    max_gen_tokens: usize,
+) -> Result<(String, GenerationTimings), String> {
     let mut session = base_model.clone();
     let suffix_tokens = tokenizer.encode(suffix_text, false);
     if suffix_tokens.is_empty() {
         return Err("encoded user turn suffix is empty".to_string());
     }
+    let prefill_tokens = suffix_tokens.len();
 
     let mut dfa_state = masker.start_session();
     let mut allowed_ids = masker.allowed_token_ids(dfa_state);
 
+    let t_prefill = Instant::now();
     let suffix_tensor = Tensor::new(suffix_tokens.as_slice(), &Device::Cpu)
         .and_then(|t| t.unsqueeze(0))
         .map_err(|e| format!("gemma4 suffix tensor error: {e}"))?;
     let mut logit_pairs = session
         .forward_subset(&suffix_tensor, system_kv_tokens, &allowed_ids)
         .map_err(|e| format!("gemma4 suffix prefill failed: {e}"))?;
+    let prefill_us = t_prefill.elapsed().as_micros() as u64;
 
-    let mut pos = system_kv_tokens + suffix_tokens.len();
+    let t_decode = Instant::now();
+    let mut pos = system_kv_tokens + prefill_tokens;
     let mut generated = Vec::with_capacity(max_gen_tokens);
 
     for _step in 0..max_gen_tokens {
@@ -1486,6 +1607,7 @@ fn generate_gemma4_constrained_raw_suffix(
             .map_err(|e| format!("gemma4 decode step failed: {e}"))?;
         pos += 1;
     }
+    let decode_us = t_decode.elapsed().as_micros() as u64;
 
     if !masker.is_complete(dfa_state) {
         let partial = tokenizer.decode(&generated, true);
@@ -1494,7 +1616,13 @@ fn generate_gemma4_constrained_raw_suffix(
         ));
     }
 
-    Ok((tokenizer.decode(&generated, true), generated.len()))
+    let timings = GenerationTimings {
+        prefill_tokens,
+        prefill_us,
+        decode_tokens: generated.len(),
+        decode_us,
+    };
+    Ok((tokenizer.decode(&generated, true), timings))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1506,8 +1634,35 @@ fn stream_gemma4_unconstrained_raw_suffix<F>(
     max_gen_tokens: usize,
     allowed_mask: &[bool],
     stop_ids: &[u32],
-    mut on_token_id: F,
+    on_token_id: F,
 ) -> Result<(), String>
+where
+    F: FnMut(u32),
+{
+    let _ = stream_gemma4_unconstrained_raw_suffix_timed(
+        base_model,
+        system_kv_tokens,
+        tokenizer,
+        suffix_text,
+        max_gen_tokens,
+        allowed_mask,
+        stop_ids,
+        on_token_id,
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_gemma4_unconstrained_raw_suffix_timed<F>(
+    base_model: &Gemma4Weights,
+    system_kv_tokens: usize,
+    tokenizer: &GemmaTokenizer,
+    suffix_text: &str,
+    max_gen_tokens: usize,
+    allowed_mask: &[bool],
+    stop_ids: &[u32],
+    mut on_token_id: F,
+) -> Result<GenerationTimings, String>
 where
     F: FnMut(u32),
 {
@@ -1516,7 +1671,9 @@ where
     if suffix_tokens.is_empty() {
         return Err("encoded reply suffix is empty".to_string());
     }
+    let prefill_tokens = suffix_tokens.len();
 
+    let t_prefill = Instant::now();
     let suffix_tensor = Tensor::new(suffix_tokens.as_slice(), &Device::Cpu)
         .and_then(|t| t.unsqueeze(0))
         .map_err(|e| format!("gemma4 reply suffix tensor error: {e}"))?;
@@ -1524,7 +1681,11 @@ where
         .forward(&suffix_tensor, system_kv_tokens)
         .and_then(|t| t.squeeze(0)?.to_dtype(DType::F32)?.to_vec1::<f32>())
         .map_err(|e| format!("gemma4 reply prefill failed: {e}"))?;
-    let mut pos = system_kv_tokens + suffix_tokens.len();
+    let prefill_us = t_prefill.elapsed().as_micros() as u64;
+
+    let t_decode = Instant::now();
+    let mut pos = system_kv_tokens + prefill_tokens;
+    let mut decode_tokens = 0usize;
 
     for _step in 0..max_gen_tokens {
         let Some(next_tok_u32) = select_masked_argmax(&logits, allowed_mask) else {
@@ -1533,6 +1694,7 @@ where
         if stop_ids.contains(&next_tok_u32) {
             break;
         }
+        decode_tokens += 1;
         on_token_id(next_tok_u32);
 
         let input = Tensor::new(&[next_tok_u32], &Device::Cpu)
@@ -1544,8 +1706,231 @@ where
             .map_err(|e| format!("gemma4 reply decode step failed: {e}"))?;
         pos += 1;
     }
+    let decode_us = t_decode.elapsed().as_micros() as u64;
 
-    Ok(())
+    Ok(GenerationTimings {
+        prefill_tokens,
+        prefill_us,
+        decode_tokens,
+        decode_us,
+    })
+}
+
+fn timings_to_sample(
+    label: &str,
+    mode: &str,
+    timings: GenerationTimings,
+    output_preview: String,
+) -> InferencePhaseSample {
+    let ttft_ms = (timings.prefill_us as f32) / 1000.0;
+    let decode_ms = (timings.decode_us as f32) / 1000.0;
+    let prefill_tok_per_sec = if timings.prefill_us > 0 {
+        (timings.prefill_tokens as f32) * 1_000_000.0 / (timings.prefill_us as f32)
+    } else {
+        0.0
+    };
+    let decode_tok_per_sec = if timings.decode_us > 0 {
+        (timings.decode_tokens as f32) * 1_000_000.0 / (timings.decode_us as f32)
+    } else {
+        0.0
+    };
+    InferencePhaseSample {
+        label: label.to_string(),
+        mode: mode.to_string(),
+        prefill_tokens: timings.prefill_tokens,
+        ttft_ms,
+        prefill_tok_per_sec,
+        decode_tokens: timings.decode_tokens,
+        decode_ms,
+        decode_tok_per_sec,
+        total_ms: ttft_ms + decode_ms,
+        output_preview: clip_chars(output_preview.trim(), 120),
+    }
+}
+
+fn percentile_f32(mut vals: Vec<f32>, pct: usize) -> f32 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let idx = ((vals.len() - 1) * pct) / 100;
+    vals[idx]
+}
+
+fn run_inference_benchmark(
+    state: &mut WorkerState,
+    iterations: usize,
+) -> Result<InferenceBenchReport, String> {
+    const CANONICAL_PROMPTS: [(&str, &str); 3] = [
+        ("mem_stats", "how much memory is free?"),
+        ("top_procs", "list top 5 processes"),
+        ("pkg_search", "search Alpine packages for nginx"),
+    ];
+
+    let passes = iterations.clamp(1, 10);
+    let mut samples = Vec::with_capacity(passes * CANONICAL_PROMPTS.len() + 1);
+    let mut ttfts = Vec::new();
+    let mut decode_rates = Vec::new();
+
+    for pass in 0..passes {
+        for &(tag, prompt) in &CANONICAL_PROMPTS {
+            let label = if passes > 1 {
+                format!("{tag}#{}", pass + 1)
+            } else {
+                tag.to_string()
+            };
+            let (raw_json, timings) = if state.is_function_router {
+                match &state.backend {
+                    LoadedBackend::Gemma3(b) => b.generate_constrained_timed(
+                        &state.tokenizer,
+                        &mut state.masker,
+                        prompt,
+                        DEFAULT_MAX_GEN_TOKENS,
+                    )?,
+                    LoadedBackend::Gemma4 {
+                        base_model,
+                        system_kv_tokens,
+                    } => {
+                        let suffix = state.tokenizer.format_chat_turn(prompt);
+                        generate_gemma4_constrained_raw_suffix_timed(
+                            base_model,
+                            *system_kv_tokens,
+                            &state.tokenizer,
+                            &mut state.masker,
+                            &suffix,
+                            DEFAULT_MAX_GEN_TOKENS,
+                        )?
+                    }
+                }
+            } else {
+                let history = [ConversationTurn {
+                    role: TurnRole::User,
+                    content: prompt.to_string(),
+                }];
+                let suffix = format_conversational_agent_suffix(&state.tokenizer, &history, &[]);
+                let agent_masker = state
+                    .agent_masker
+                    .as_mut()
+                    .ok_or_else(|| "missing agent decision masker".to_string())?;
+                match &state.backend {
+                    LoadedBackend::Gemma3(b) => b.generate_constrained_raw_suffix_timed(
+                        &state.tokenizer,
+                        agent_masker,
+                        &suffix,
+                        MAX_AGENT_STEP_TOKENS,
+                    )?,
+                    LoadedBackend::Gemma4 {
+                        base_model,
+                        system_kv_tokens,
+                    } => generate_gemma4_constrained_raw_suffix_timed(
+                        base_model,
+                        *system_kv_tokens,
+                        &state.tokenizer,
+                        agent_masker,
+                        &suffix,
+                        MAX_AGENT_STEP_TOKENS,
+                    )?,
+                }
+            };
+
+            let sample = timings_to_sample(&label, "constrained_tool", timings, raw_json);
+            ttfts.push(sample.ttft_ms);
+            decode_rates.push(sample.decode_tok_per_sec);
+            samples.push(sample);
+        }
+    }
+
+    // Measure plain-English reply synthesis / streaming on a canonical 3-turn tool observation.
+    let reply_history = [
+        ConversationTurn {
+            role: TurnRole::User,
+            content: "how much memory is free?".to_string(),
+        },
+        ConversationTurn {
+            role: TurnRole::ToolCall,
+            content: r#"{"tool":"get_memory_stats"}"#.to_string(),
+        },
+        ConversationTurn {
+            role: TurnRole::ToolResult,
+            content:
+                "RAM 1420.5 MiB available of 2048.0 MiB total (anon 64.2 MiB, cached 310.0 MiB)"
+                    .to_string(),
+        },
+    ];
+
+    let (english_ttft_ms, english_decode_tok_s) = if state.is_function_router {
+        let t0 = Instant::now();
+        let text = synthesize_natural_english_reply(&reply_history, &[]);
+        let us = t0.elapsed().as_micros() as u64;
+        let ms = (us as f32) / 1000.0;
+        samples.push(InferencePhaseSample {
+            label: "english_reply_router".to_string(),
+            mode: "english_reply_synthesized".to_string(),
+            prefill_tokens: 0,
+            ttft_ms: ms,
+            prefill_tok_per_sec: 0.0,
+            decode_tokens: 0,
+            decode_ms: 0.0,
+            decode_tok_per_sec: 0.0,
+            total_ms: ms,
+            output_preview: clip_chars(&text, 120),
+        });
+        (Some(ms), None)
+    } else {
+        let suffix = format_conversational_reply_suffix(&state.tokenizer, &reply_history, &[]);
+        let stop_ids = state.tokenizer.stop_token_ids();
+        let mut preview_bytes = Vec::new();
+        let timings = match &state.backend {
+            LoadedBackend::Gemma3(b) => b.stream_unconstrained_raw_suffix_timed(
+                &state.tokenizer,
+                &suffix,
+                48,
+                &state.english_allowed_mask,
+                &stop_ids,
+                |tok_id| {
+                    if let Some(bytes) = state.tokenizer.piece_bytes(tok_id as usize) {
+                        preview_bytes.extend_from_slice(bytes);
+                    }
+                },
+            )?,
+            LoadedBackend::Gemma4 {
+                base_model,
+                system_kv_tokens,
+            } => stream_gemma4_unconstrained_raw_suffix_timed(
+                base_model,
+                *system_kv_tokens,
+                &state.tokenizer,
+                &suffix,
+                48,
+                &state.english_allowed_mask,
+                &stop_ids,
+                |tok_id| {
+                    if let Some(bytes) = state.tokenizer.piece_bytes(tok_id as usize) {
+                        preview_bytes.extend_from_slice(bytes);
+                    }
+                },
+            )?,
+        };
+        let preview = String::from_utf8_lossy(&preview_bytes).into_owned();
+        let eng_sample = timings_to_sample("english_reply_stream", "english_reply", timings, preview);
+        let ttft = eng_sample.ttft_ms;
+        let tps = eng_sample.decode_tok_per_sec;
+        samples.push(eng_sample);
+        (Some(ttft), Some(tps))
+    };
+
+    Ok(InferenceBenchReport {
+        model: state.info.clone(),
+        load_ms: Some(state.load_ms),
+        system_kv_prefill_ms: Some(state.system_kv_prefill_ms),
+        load_disk_read_kib: None,
+        constrained_ttft_p50_ms: percentile_f32(ttfts, 50),
+        constrained_decode_p50_tok_s: percentile_f32(decode_rates.clone(), 50),
+        constrained_decode_p95_tok_s: percentile_f32(decode_rates, 95),
+        english_ttft_ms,
+        english_decode_tok_s,
+        samples,
+    })
 }
 
 fn detect_quant_format(ct: &gguf_file::Content) -> String {
@@ -1651,11 +2036,17 @@ fn pin_current_thread_idle_2cores() -> Vec<usize> {
         }
     }
 
-    // SAFETY: `sched_param` is POD (`sched_priority: 0` required for `SCHED_IDLE`, zeroed for musl extra fields); `pid=0` targets current thread.
+    // SAFETY: Direct `SYS_sched_setscheduler` syscall bypasses musl's `-ENOSYS` libc wrapper;
+    // `sched_param` is zeroed (`sched_priority: 0` required for `SCHED_IDLE`), `pid=0` targets current TID.
     unsafe {
         let mut param: libc::sched_param = std::mem::zeroed();
         param.sched_priority = 0;
-        let _ = libc::sched_setscheduler(0, libc::SCHED_IDLE, &param);
+        let _ = libc::syscall(
+            libc::SYS_sched_setscheduler,
+            0 as libc::pid_t,
+            libc::SCHED_IDLE,
+            &param as *const libc::sched_param,
+        );
     }
 
     pinned
@@ -1693,7 +2084,12 @@ fn enforce_candle_bp_idle(pinned_cpus: &[usize]) {
                 let _ = libc::sched_setaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &set);
                 let mut param: libc::sched_param = std::mem::zeroed();
                 param.sched_priority = 0;
-                let _ = libc::sched_setscheduler(tid, libc::SCHED_IDLE, &param);
+                let _ = libc::syscall(
+                    libc::SYS_sched_setscheduler,
+                    tid,
+                    libc::SCHED_IDLE,
+                    &param as *const libc::sched_param,
+                );
             }
         }
     }

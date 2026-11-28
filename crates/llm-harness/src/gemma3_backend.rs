@@ -10,10 +10,20 @@ use candle_core::{DType, Device, IndexOp, Module, Result, Tensor};
 use memmap2::Mmap;
 use std::io::Cursor;
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::grammar::SysAdminToolMasker;
 use crate::quantized_gemma4::LazyMmapTable;
 use crate::tokenizer::GemmaTokenizer;
+
+/// Split prompt-prefill (TTFT) vs autoregressive token-decode timings for a single pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GenerationTimings {
+    pub prefill_tokens: usize,
+    pub prefill_us: u64,
+    pub decode_tokens: usize,
+    pub decode_us: u64,
+}
 
 /// Static system prompt evaluated once at load time and cached in the KV prefix for
 /// `FunctionGemma-270M` (`is_function_router == true`).
@@ -449,6 +459,7 @@ impl LazyGemma3Model {
 pub struct Gemma3Backend {
     base_model: LazyGemma3Model,
     system_kv_tokens: usize,
+    system_kv_prefill_ms: u64,
 }
 
 impl Gemma3Backend {
@@ -464,6 +475,7 @@ impl Gemma3Backend {
         Ok(Self {
             base_model,
             system_kv_tokens: 0,
+            system_kv_prefill_ms: 0,
         })
     }
 
@@ -480,9 +492,12 @@ impl Gemma3Backend {
             .and_then(|t| t.unsqueeze(0))
             .map_err(|e| format!("failed to build system prefix tensor: {e}"))?;
 
+        let t_prefill = Instant::now();
         self.base_model
             .forward_prefill_only(&sys_tensor, 0)
-            .map_err(|e| format!("gemma3 system prompt prefill failed: {e}"))
+            .map_err(|e| format!("gemma3 system prompt prefill failed: {e}"))?;
+        self.system_kv_prefill_ms = t_prefill.elapsed().as_millis() as u64;
+        Ok(())
     }
 
     /// Load lazy `Gemma3` weights over `mmap` and evaluate `STATIC_SYSTEM_PROMPT` once.
@@ -514,6 +529,10 @@ impl Gemma3Backend {
         self.system_kv_tokens
     }
 
+    pub fn system_kv_prefill_ms(&self) -> u64 {
+        self.system_kv_prefill_ms
+    }
+
     /// Run a grammar-constrained decode session starting from the cached `STATIC_SYSTEM_PROMPT`
     /// open user turn (`format_user_suffix`).
     pub fn generate_constrained(
@@ -523,8 +542,25 @@ impl Gemma3Backend {
         dynamic_user_turn: &str,
         max_gen_tokens: usize,
     ) -> std::result::Result<(String, usize), String> {
+        let (json, timings) = self.generate_constrained_timed(
+            tokenizer,
+            masker,
+            dynamic_user_turn,
+            max_gen_tokens,
+        )?;
+        Ok((json, timings.decode_tokens))
+    }
+
+    /// Phase-timed variant of [`Self::generate_constrained`].
+    pub fn generate_constrained_timed(
+        &self,
+        tokenizer: &GemmaTokenizer,
+        masker: &mut SysAdminToolMasker,
+        dynamic_user_turn: &str,
+        max_gen_tokens: usize,
+    ) -> std::result::Result<(String, GenerationTimings), String> {
         let suffix_text = tokenizer.format_user_suffix(dynamic_user_turn);
-        self.generate_constrained_raw_suffix(tokenizer, masker, &suffix_text, max_gen_tokens)
+        self.generate_constrained_raw_suffix_timed(tokenizer, masker, &suffix_text, max_gen_tokens)
     }
 
     /// Run a grammar-constrained decode session over an already turn-formatted suffix string
@@ -536,6 +572,24 @@ impl Gemma3Backend {
         suffix_text: &str,
         max_gen_tokens: usize,
     ) -> std::result::Result<(String, usize), String> {
+        let (json, timings) = self.generate_constrained_raw_suffix_timed(
+            tokenizer,
+            masker,
+            suffix_text,
+            max_gen_tokens,
+        )?;
+        Ok((json, timings.decode_tokens))
+    }
+
+    /// Phase-timed variant of [`Self::generate_constrained_raw_suffix`] separating suffix prefill
+    /// (`prefill_us` / TTFT) from DFA-masked autoregressive token decode (`decode_us`).
+    pub fn generate_constrained_raw_suffix_timed(
+        &self,
+        tokenizer: &GemmaTokenizer,
+        masker: &mut SysAdminToolMasker,
+        suffix_text: &str,
+        max_gen_tokens: usize,
+    ) -> std::result::Result<(String, GenerationTimings), String> {
         // O(1) Arc refcount clone of weights + cached system KV tensors.
         let mut session = self.base_model.clone();
 
@@ -543,20 +597,24 @@ impl Gemma3Backend {
         if suffix_tokens.is_empty() {
             return Err("encoded user turn suffix is empty".to_string());
         }
+        let prefill_tokens = suffix_tokens.len();
 
         let mut dfa_state = masker.start_session();
         let mut allowed_ids = masker.allowed_token_ids(dfa_state);
 
         // Batch prefill dynamic suffix tokens directly on top of the cached system KV prefix,
         // computing lm_head ONLY over the DFA-allowed token subset.
+        let t_prefill = Instant::now();
         let suffix_tensor = Tensor::new(suffix_tokens.as_slice(), &Device::Cpu)
             .and_then(|t| t.unsqueeze(0))
             .map_err(|e| format!("tensor error: {e}"))?;
         let mut logit_pairs = session
             .forward_subset(&suffix_tensor, self.system_kv_tokens, &allowed_ids)
             .map_err(|e| format!("gemma3 suffix prefill failed: {e}"))?;
+        let prefill_us = t_prefill.elapsed().as_micros() as u64;
 
-        let mut pos = self.system_kv_tokens + suffix_tokens.len();
+        let t_decode = Instant::now();
+        let mut pos = self.system_kv_tokens + prefill_tokens;
         let mut generated = Vec::with_capacity(max_gen_tokens);
 
         for _step in 0..max_gen_tokens {
@@ -586,6 +644,7 @@ impl Gemma3Backend {
                 .map_err(|e| format!("gemma3 decode step failed: {e}"))?;
             pos += 1;
         }
+        let decode_us = t_decode.elapsed().as_micros() as u64;
 
         if !masker.is_complete(dfa_state) {
             let partial = tokenizer.decode(&generated, true);
@@ -594,7 +653,13 @@ impl Gemma3Backend {
             ));
         }
 
-        Ok((tokenizer.decode(&generated, true), generated.len()))
+        let timings = GenerationTimings {
+            prefill_tokens,
+            prefill_us,
+            decode_tokens: generated.len(),
+            decode_us,
+        };
+        Ok((tokenizer.decode(&generated, true), timings))
     }
 
     /// Run greedy unconstrained plain-English token generation starting at `self.system_kv_tokens`,
@@ -607,8 +672,32 @@ impl Gemma3Backend {
         max_gen_tokens: usize,
         allowed_mask: &[bool],
         stop_ids: &[u32],
-        mut on_token_id: F,
+        on_token_id: F,
     ) -> std::result::Result<(), String>
+    where
+        F: FnMut(u32),
+    {
+        let _ = self.stream_unconstrained_raw_suffix_timed(
+            tokenizer,
+            suffix_text,
+            max_gen_tokens,
+            allowed_mask,
+            stop_ids,
+            on_token_id,
+        )?;
+        Ok(())
+    }
+
+    /// Phase-timed variant of [`Self::stream_unconstrained_raw_suffix`].
+    pub fn stream_unconstrained_raw_suffix_timed<F>(
+        &self,
+        tokenizer: &GemmaTokenizer,
+        suffix_text: &str,
+        max_gen_tokens: usize,
+        allowed_mask: &[bool],
+        stop_ids: &[u32],
+        mut on_token_id: F,
+    ) -> std::result::Result<GenerationTimings, String>
     where
         F: FnMut(u32),
     {
@@ -617,14 +706,20 @@ impl Gemma3Backend {
         if suffix_tokens.is_empty() {
             return Err("encoded reply suffix is empty".to_string());
         }
+        let prefill_tokens = suffix_tokens.len();
 
+        let t_prefill = Instant::now();
         let suffix_tensor = Tensor::new(suffix_tokens.as_slice(), &Device::Cpu)
             .and_then(|t| t.unsqueeze(0))
             .map_err(|e| format!("tensor error: {e}"))?;
         let mut logits = session
             .forward_dense(&suffix_tensor, self.system_kv_tokens)
             .map_err(|e| format!("gemma3 reply prefill failed: {e}"))?;
-        let mut pos = self.system_kv_tokens + suffix_tokens.len();
+        let prefill_us = t_prefill.elapsed().as_micros() as u64;
+
+        let t_decode = Instant::now();
+        let mut pos = self.system_kv_tokens + prefill_tokens;
+        let mut decode_tokens = 0usize;
 
         for _step in 0..max_gen_tokens {
             let Some(next_tok_u32) = select_masked_argmax(&logits, allowed_mask) else {
@@ -633,6 +728,7 @@ impl Gemma3Backend {
             if stop_ids.contains(&next_tok_u32) {
                 break;
             }
+            decode_tokens += 1;
             on_token_id(next_tok_u32);
 
             let input = Tensor::new(&[next_tok_u32], &Device::Cpu)
@@ -643,8 +739,14 @@ impl Gemma3Backend {
                 .map_err(|e| format!("gemma3 reply decode step failed: {e}"))?;
             pos += 1;
         }
+        let decode_us = t_decode.elapsed().as_micros() as u64;
 
-        Ok(())
+        Ok(GenerationTimings {
+            prefill_tokens,
+            prefill_us,
+            decode_tokens,
+            decode_us,
+        })
     }
 }
 

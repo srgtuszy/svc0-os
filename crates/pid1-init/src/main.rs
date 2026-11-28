@@ -82,7 +82,6 @@ fn main() {
         eprintln!("[reflex] WARN: {err}");
     }
 
-    let script_engine = Arc::new(ScriptEngine::new(ScriptEngineConfig::default()));
     let pkg_for_plugin_verifier = Arc::clone(&pkg_manager);
     let plugin_registry = Arc::new(plugin_registry::PluginRegistry::new(
         plugin_registry::PluginRegistryConfig {
@@ -91,6 +90,11 @@ fn main() {
             })),
             ..plugin_registry::PluginRegistryConfig::default()
         },
+    ));
+    let plugin_host: Arc<dyn abi_contract::PluginHost> = plugin_registry.clone();
+    let script_engine = Arc::new(ScriptEngine::with_plugin_host(
+        ScriptEngineConfig::default(),
+        Arc::clone(&plugin_host),
     ));
     let reflex_trait: Arc<dyn abi_contract::ReflexController> = reflex.clone();
 
@@ -125,12 +129,13 @@ fn main() {
     };
     let ssh_listen_addr = ssh_cfg.as_ref().map(|c| c.bind_addr.to_string());
 
-    let ctx = Arc::new(ConsoleContext::with_script_engine(
+    let ctx = Arc::new(ConsoleContext::with_plugins(
         executor.clone(),
         llm_engine.clone(),
         reflex.clone(),
         sys_ctrl.clone(),
         Arc::clone(&script_engine),
+        plugin_host,
     ));
 
     let rt = tokio::runtime::Builder::new_multi_thread()

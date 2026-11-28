@@ -352,3 +352,6 @@ fn resolve_under_root(root_dir: &Path, path: &Path) -> PathBuf {
         root_dir.join(path.strip_prefix("/").unwrap_or(path))
     }
 }
+
+#[cfg(test)]
+mod tests;

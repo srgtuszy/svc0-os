@@ -5,7 +5,10 @@
 //! compressed byte Trie over the vocabulary so every decode step runs in `< 0.5 ms` even
 //! across a 262,144-token Gemma vocabulary.
 
-use abi_contract::{AgentDecision, SysAdminTool, FORBIDDEN_SHELL_BINARIES, PROTECTED_FILE_PATHS};
+use abi_contract::{
+    AgentDecision, ParamType, PluginSpec, StringConstraint, SysAdminTool, FORBIDDEN_SHELL_BINARIES,
+    PROTECTED_FILE_PATHS,
+};
 use schemars::schema::{InstanceType, RootSchema, Schema, SchemaObject, SingleOrVec};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, OnceLock};
@@ -66,261 +69,133 @@ impl NfaBuilder {
         next
     }
 
-    /// JSON bounded unsigned integer:
-    /// - `chip` / `bus`: `0..=15`
-    /// - `pin`: `0..=63`
-    /// - `addr`: `8..=119` (`0x08..=0x77` 7-bit I2C slave addresses)
-    /// - `reg` / `value`: `0..=255` (`u8`)
-    /// - `len`: `1..=32` (`I2cReadReg` byte count)
-    /// - `mtu`: exact IPv4/Ethernet bounds `68..=65535`
-    /// - `port`: exact TCP/UDP port bounds `1..=65535`
-    /// - `min_two` (`pid`): `2..=999_999_999` (rejects protected PIDs 0/1 and `u32` overflow)
-    /// - default (`limit`, `lines`): `0..=999_999_999`
-    fn add_uint(&mut self, from: usize, field_name: &str, min_two: bool) -> usize {
-        if field_name == "chip" || field_name == "bus" {
-            let end = self.new_state();
-            // 0..=9
-            self.add_bytes(from, b"0123456789", end);
-            // 10..=15
-            let d1 = self.new_state();
-            self.add_byte(from, b'1', d1);
-            self.add_bytes(d1, b"012345", end);
-            return end;
-        }
-        if field_name == "pin" {
-            let end = self.new_state();
-            // 0..=9
-            self.add_bytes(from, b"0123456789", end);
-            // 10..=59
-            let d15 = self.new_state();
-            self.add_bytes(from, b"12345", d15);
-            self.add_bytes(d15, b"0123456789", end);
-            // 60..=63
-            let d6 = self.new_state();
-            self.add_byte(from, b'6', d6);
-            self.add_bytes(d6, b"0123", end);
-            return end;
-        }
-        if field_name == "addr" {
-            let end = self.new_state();
-            // 8..=9
-            self.add_bytes(from, b"89", end);
-            // 10..=99
-            let d19 = self.new_state();
-            self.add_bytes(from, b"123456789", d19);
-            self.add_bytes(d19, b"0123456789", end);
-            // 100..=119
-            let c1 = self.new_state();
-            self.add_byte(from, b'1', c1);
-            let c1_01 = self.new_state();
-            self.add_bytes(c1, b"01", c1_01);
-            self.add_bytes(c1_01, b"0123456789", end);
-            return end;
-        }
-        if field_name == "reg" || field_name == "value" {
-            let end = self.new_state();
-            // 0..=9
-            self.add_bytes(from, b"0123456789", end);
-            // 10..=99
-            let d19 = self.new_state();
-            self.add_bytes(from, b"123456789", d19);
-            self.add_bytes(d19, b"0123456789", end);
-            // 100..=199
-            let c1 = self.new_state();
-            self.add_byte(from, b'1', c1);
-            let c1_d = self.new_state();
-            self.add_bytes(c1, b"0123456789", c1_d);
-            self.add_bytes(c1_d, b"0123456789", end);
-            // 200..=249
-            let c2 = self.new_state();
-            self.add_byte(from, b'2', c2);
-            let c2_04 = self.new_state();
-            self.add_bytes(c2, b"01234", c2_04);
-            self.add_bytes(c2_04, b"0123456789", end);
-            // 250..=255
-            let c25 = self.new_state();
-            self.add_byte(c2, b'5', c25);
-            self.add_bytes(c25, b"012345", end);
-            return end;
-        }
-        if field_name == "len" {
-            let end = self.new_state();
-            // 1..=9
-            self.add_bytes(from, b"123456789", end);
-            // 10..=29
-            let d12 = self.new_state();
-            self.add_bytes(from, b"12", d12);
-            self.add_bytes(d12, b"0123456789", end);
-            // 30..=32
-            let d3 = self.new_state();
-            self.add_byte(from, b'3', d3);
-            self.add_bytes(d3, b"012", end);
-            return end;
-        }
-        if field_name == "port" {
-            let end = self.new_state();
-            // 1..=9
-            self.add_bytes(from, b"123456789", end);
-            // 10..=9999 (2, 3, or 4 digits starting with 1..=9)
-            let d1 = self.new_state();
-            self.add_bytes(from, b"123456789", d1);
-            let d2 = self.new_state();
-            self.add_bytes(d1, b"0123456789", d2);
-            self.add_eps(d2, end);
-            let d3 = self.new_state();
-            self.add_bytes(d2, b"0123456789", d3);
-            self.add_eps(d3, end);
-            self.add_bytes(d3, b"0123456789", end);
-            // 10000..=59999
-            let p15 = self.new_state();
-            self.add_bytes(from, b"12345", p15);
-            let mut cur = p15;
-            for _ in 0..4 {
-                let nxt = self.new_state();
-                self.add_bytes(cur, b"0123456789", nxt);
-                cur = nxt;
-            }
-            self.add_eps(cur, end);
-            // 60000..=65535
-            let p6 = self.new_state();
-            self.add_byte(from, b'6', p6);
-            let p6_04 = self.new_state();
-            self.add_bytes(p6, b"01234", p6_04);
-            let mut cur = p6_04;
-            for _ in 0..3 {
-                let nxt = self.new_state();
-                self.add_bytes(cur, b"0123456789", nxt);
-                cur = nxt;
-            }
-            self.add_eps(cur, end);
-            let p65 = self.new_state();
-            self.add_byte(p6, b'5', p65);
-            let p65_04 = self.new_state();
-            self.add_bytes(p65, b"01234", p65_04);
-            let mut cur = p65_04;
-            for _ in 0..2 {
-                let nxt = self.new_state();
-                self.add_bytes(cur, b"0123456789", nxt);
-                cur = nxt;
-            }
-            self.add_eps(cur, end);
-            let p655 = self.new_state();
-            self.add_byte(p65, b'5', p655);
-            let p655_02 = self.new_state();
-            self.add_bytes(p655, b"012", p655_02);
-            self.add_bytes(p655_02, b"0123456789", end);
-            let p6553 = self.new_state();
-            self.add_byte(p655, b'3', p6553);
-            self.add_bytes(p6553, b"012345", end);
-            return end;
-        }
+    /// General digit-DP decimal range NFA builder supporting ANY `0 <= min <= max <= u64::MAX`
+    /// with zero leading zeros (except `"0"` when `min == 0`) and zero reachable dead states.
+    fn add_uint_range(&mut self, from: usize, min: u64, max: u64) -> usize {
+        assert!(min <= max, "add_uint_range: min ({min}) > max ({max})");
         let end = self.new_state();
-        if field_name == "mtu" {
-            // 68..=69
-            let s6 = self.new_state();
-            self.add_byte(from, b'6', s6);
-            self.add_bytes(s6, &[b'8', b'9'], end);
-            // 70..=99
-            let s79 = self.new_state();
-            self.add_bytes(from, b"789", s79);
-            self.add_bytes(s79, b"0123456789", end);
-            // 100..=9999 (3 or 4 digits starting with 1..=9)
-            let d1 = self.new_state();
-            self.add_bytes(from, b"123456789", d1);
-            let d2 = self.new_state();
-            self.add_bytes(d1, b"0123456789", d2);
-            let d3 = self.new_state();
-            self.add_bytes(d2, b"0123456789", d3);
-            self.add_eps(d3, end);
-            self.add_bytes(d3, b"0123456789", end);
-            // 10000..=59999
-            let p15 = self.new_state();
-            self.add_bytes(from, b"12345", p15);
-            let mut cur = p15;
-            for _ in 0..4 {
-                let nxt = self.new_state();
-                self.add_bytes(cur, b"0123456789", nxt);
-                cur = nxt;
+        if min == 0 {
+            self.add_byte(from, b'0', end);
+            if max == 0 {
+                return end;
             }
-            self.add_eps(cur, end);
-            // 60000..=64999
-            let p6 = self.new_state();
-            self.add_byte(from, b'6', p6);
-            let p6_04 = self.new_state();
-            self.add_bytes(p6, b"01234", p6_04);
-            let mut cur = p6_04;
-            for _ in 0..3 {
-                let nxt = self.new_state();
-                self.add_bytes(cur, b"0123456789", nxt);
-                cur = nxt;
+        }
+
+        let pos_min = min.max(1);
+        let s_min = pos_min.to_string().into_bytes();
+        let s_max = max.to_string().into_bytes();
+        let len_min = s_min.len();
+        let len_max = s_max.len();
+
+        // `free_chain[k]` accepts any `k` digits `'0'..='9'` and reaches `end`.
+        let mut free_chain = vec![0usize; len_max];
+        free_chain[0] = end;
+        for k in 1..len_max {
+            let st = self.new_state();
+            self.add_bytes(st, b"0123456789", free_chain[k - 1]);
+            free_chain[k] = st;
+        }
+
+        if len_min == len_max {
+            let d_len = len_min;
+            let mut memo: HashMap<(usize, bool, bool), usize> = HashMap::new();
+            memo.insert((0, true, true), from);
+            for pos in 0..d_len {
+                let level: Vec<((bool, bool), usize)> = memo
+                    .iter()
+                    .filter(|(&(p, _, _), _)| p == pos)
+                    .map(|(&(_, tl, th), &st)| ((tl, th), st))
+                    .collect();
+                for ((tl, th), src) in level {
+                    let lo = if tl { s_min[pos] } else { b'0' };
+                    let hi = if th { s_max[pos] } else { b'9' };
+                    for d in lo..=hi {
+                        let ntl = tl && d == s_min[pos];
+                        let nth = th && d == s_max[pos];
+                        let rem = d_len - 1 - pos;
+                        let dst = if rem == 0 {
+                            end
+                        } else if !ntl && !nth {
+                            free_chain[rem]
+                        } else {
+                            *memo
+                                .entry((pos + 1, ntl, nth))
+                                .or_insert_with(|| self.new_state())
+                        };
+                        self.add_byte(src, d, dst);
+                    }
+                }
             }
-            self.add_eps(cur, end);
-            // 65000..=65499
-            let p65 = self.new_state();
-            self.add_byte(p6, b'5', p65);
-            let p65_04 = self.new_state();
-            self.add_bytes(p65, b"01234", p65_04);
-            let mut cur = p65_04;
-            for _ in 0..2 {
-                let nxt = self.new_state();
-                self.add_bytes(cur, b"0123456789", nxt);
-                cur = nxt;
-            }
-            self.add_eps(cur, end);
-            // 65500..=65529
-            let p655 = self.new_state();
-            self.add_byte(p65, b'5', p655);
-            let p655_02 = self.new_state();
-            self.add_bytes(p655, b"012", p655_02);
-            self.add_bytes(p655_02, b"0123456789", end);
-            // 65530..=65535
-            let p6553 = self.new_state();
-            self.add_byte(p655, b'3', p6553);
-            self.add_bytes(p6553, b"012345", end);
             return end;
         }
 
-        if min_two {
-            // Single digit 2..=9
-            for d in b'2'..=b'9' {
-                self.add_byte(from, d, end);
-            }
-            // Multi-digit 10..=999_999_999
-            let mut cur = self.new_state();
-            for d in b'1'..=b'9' {
-                self.add_byte(from, d, cur);
-            }
-            for i in 0..8 {
-                let nxt = self.new_state();
-                for d in b'0'..=b'9' {
-                    self.add_byte(cur, d, nxt);
+        // 1. Exact length `len_min` >= `s_min` (tight_low only)
+        {
+            let mut cur = from;
+            for pos in 0..len_min {
+                let lo = s_min[pos];
+                let rem = len_min - 1 - pos;
+                if lo < b'9' {
+                    let free_dst = free_chain[rem];
+                    for d in (lo + 1)..=b'9' {
+                        self.add_byte(cur, d, free_dst);
+                    }
                 }
-                self.add_eps(nxt, end);
-                if i == 7 {
-                    break;
+                if rem == 0 {
+                    self.add_byte(cur, lo, end);
+                } else {
+                    let next_tight = self.new_state();
+                    self.add_byte(cur, lo, next_tight);
+                    cur = next_tight;
                 }
-                cur = nxt;
-            }
-        } else {
-            self.add_byte(from, b'0', end);
-            let mut cur = self.new_state();
-            for d in b'1'..=b'9' {
-                self.add_byte(from, d, cur);
-            }
-            self.add_eps(cur, end);
-            for i in 0..8 {
-                let nxt = self.new_state();
-                for d in b'0'..=b'9' {
-                    self.add_byte(cur, d, nxt);
-                }
-                self.add_eps(nxt, end);
-                if i == 7 {
-                    break;
-                }
-                cur = nxt;
             }
         }
+
+        // 2. Intermediate lengths `len_min < d < len_max`: `[1-9][0-9]{d-1}`
+        for d in (len_min + 1)..len_max {
+            self.add_bytes(from, b"123456789", free_chain[d - 1]);
+        }
+
+        // 3. Exact length `len_max` <= `s_max`, first digit `'1'..=s_max[0]` (tight_high only)
+        {
+            let mut cur = from;
+            for pos in 0..len_max {
+                let lo = if pos == 0 { b'1' } else { b'0' };
+                let hi = s_max[pos];
+                let rem = len_max - 1 - pos;
+                if lo < hi {
+                    let free_dst = free_chain[rem];
+                    for d in lo..hi {
+                        self.add_byte(cur, d, free_dst);
+                    }
+                }
+                if rem == 0 {
+                    self.add_byte(cur, hi, end);
+                } else {
+                    let next_tight = self.new_state();
+                    self.add_byte(cur, hi, next_tight);
+                    cur = next_tight;
+                }
+            }
+        }
+
         end
+    }
+
+    /// JSON bounded unsigned integer delegating to [`Self::add_uint_range`].
+    fn add_uint(&mut self, from: usize, field_name: &str, min_two: bool) -> usize {
+        let (min, max) = match field_name {
+            "chip" | "bus" => (0, 15),
+            "pin" => (0, 63),
+            "addr" => (8, 119),
+            "reg" | "value" => (0, 255),
+            "len" => (1, 32),
+            "port" => (1, 65535),
+            "mtu" => (68, 65535),
+            _ if min_two => (2, 999_999_999),
+            _ => (0, 999_999_999),
+        };
+        self.add_uint_range(from, min, max)
     }
 
     fn add_bool(&mut self, from: usize) -> usize {
@@ -334,289 +209,524 @@ impl NfaBuilder {
 
     fn add_string_field(&mut self, from: usize, field_name: &str) -> usize {
         let q_open = self.add_literal(from, "\"");
+        let inner_end = match field_name {
+            "iface" => self.add_interface_name(q_open),
+            "key" => self.add_sysctl_key(q_open),
+            "path" => self.add_mount_path(q_open),
+            "query" => self.add_identifier(q_open, 48, true, false, false),
+            "name" => self.add_identifier(q_open, 48, true, false, true),
+            "service" => self.add_identifier(q_open, 32, false, false, false),
+            "binary" => self.add_identifier(q_open, 32, true, true, true),
+            "file_path" => self.add_managed_file_path(q_open),
+            "content" => self.add_printable_ascii(q_open, 0, 16384),
+            "ssid" => self.add_printable_ascii(q_open, 1, 32),
+            "psk" => self.add_printable_ascii(q_open, 8, 63),
+            "script" => self.add_script_target(q_open),
+            _ => self.add_safe_token(q_open, 256),
+        };
+        self.add_literal(inner_end, "\"")
+    }
+
+    fn add_string_constraint(
+        &mut self,
+        from: usize,
+        constraint: &StringConstraint,
+    ) -> Result<usize, String> {
+        let q_open = self.add_literal(from, "\"");
+        let inner_end = match constraint {
+            StringConstraint::Identifier {
+                max_len,
+                allow_dot_plus,
+                exclude_shells,
+            } => {
+                if *max_len == 0 {
+                    return Err("StringConstraint::Identifier max_len must be >= 1".to_string());
+                }
+                self.add_identifier(
+                    q_open,
+                    *max_len as usize,
+                    *allow_dot_plus,
+                    *exclude_shells,
+                    *exclude_shells,
+                )
+            }
+            StringConstraint::InterfaceName => self.add_interface_name(q_open),
+            StringConstraint::SysctlKey => self.add_sysctl_key(q_open),
+            StringConstraint::MountPath => self.add_mount_path(q_open),
+            StringConstraint::ManagedFilePath => self.add_managed_file_path(q_open),
+            StringConstraint::ScriptTarget => self.add_script_target(q_open),
+            StringConstraint::PrintableAscii { min_len, max_len } => {
+                if (*min_len as u16) > *max_len {
+                    return Err(format!(
+                        "StringConstraint::PrintableAscii min_len ({min_len}) > max_len ({max_len})"
+                    ));
+                }
+                self.add_printable_ascii(q_open, *min_len as usize, *max_len as usize)
+            }
+            StringConstraint::SafeToken { max_len } => {
+                if *max_len == 0 {
+                    return Err("StringConstraint::SafeToken max_len must be >= 1".to_string());
+                }
+                self.add_safe_token(q_open, *max_len as usize)
+            }
+        };
+        Ok(self.add_literal(inner_end, "\""))
+    }
+
+    fn add_param_type(&mut self, from: usize, ty: &ParamType) -> Result<usize, String> {
+        match ty {
+            ParamType::Uint { min, max } => {
+                if min > max {
+                    return Err(format!("ParamType::Uint min ({min}) > max ({max})"));
+                }
+                Ok(self.add_uint_range(from, *min, *max))
+            }
+            ParamType::Bool => Ok(self.add_bool(from)),
+            ParamType::Enum { values } => {
+                if values.is_empty() {
+                    return Err("ParamType::Enum values cannot be empty".to_string());
+                }
+                Ok(self.add_enum_strings(from, values))
+            }
+            ParamType::Str { constraint } => self.add_string_constraint(from, constraint),
+            ParamType::StrList { max_items, item } => {
+                self.add_str_list(from, *max_items as usize, item)
+            }
+        }
+    }
+
+    fn add_str_list(
+        &mut self,
+        from: usize,
+        max_items: usize,
+        item: &StringConstraint,
+    ) -> Result<usize, String> {
+        let open_br = self.add_literal(from, "[");
+        let after_open = self.add_opt_space(open_br);
         let end = self.new_state();
 
-        match field_name {
-            "iface" => {
-                // Non-empty interface name up to 15 chars: [a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14} without '..' or '/'
-                let mut non_dot = Vec::new();
-                non_dot.extend(b'a'..=b'z');
-                non_dot.extend(b'A'..=b'Z');
-                non_dot.extend(b'0'..=b'9');
-                non_dot.extend([b'_', b'-']);
+        let empty_close = self.add_literal(after_open, "]");
+        self.add_eps(empty_close, end);
 
-                let mut prev_nd = self.new_state();
-                self.add_bytes(q_open, &non_dot, prev_nd);
-                let qc0 = self.add_literal(prev_nd, "\"");
-                self.add_eps(qc0, end);
+        if max_items == 0 {
+            return Ok(end);
+        }
 
-                let mut prev_dot: Option<usize> = None;
-                for _i in 1..15 {
-                    let next_nd = self.new_state();
-                    let next_dot = self.new_state();
-                    self.add_bytes(prev_nd, &non_dot, next_nd);
-                    self.add_byte(prev_nd, b'.', next_dot);
-                    if let Some(pd) = prev_dot {
-                        self.add_bytes(pd, &non_dot, next_nd);
-                    }
-                    let qc_nd = self.add_literal(next_nd, "\"");
-                    self.add_eps(qc_nd, end);
-                    let qc_d = self.add_literal(next_dot, "\"");
-                    self.add_eps(qc_d, end);
-                    prev_nd = next_nd;
-                    prev_dot = Some(next_dot);
-                }
+        let mut prev_elem_end = self.add_string_constraint(after_open, item)?;
+        let close1 = self.add_opt_space(prev_elem_end);
+        let closed1 = self.add_literal(close1, "]");
+        self.add_eps(closed1, end);
+
+        for _ in 1..max_items {
+            let comma = self.add_literal(prev_elem_end, ",");
+            let ws = self.add_opt_space(comma);
+            let elem_end = self.add_string_constraint(ws, item)?;
+            let before_close = self.add_opt_space(elem_end);
+            let closed = self.add_literal(before_close, "]");
+            self.add_eps(closed, end);
+            prev_elem_end = elem_end;
+        }
+
+        Ok(end)
+    }
+
+    fn add_interface_name(&mut self, from: usize) -> usize {
+        // Non-empty interface name up to 15 chars: [a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,14} without '..' or '/'
+        let mut non_dot = Vec::new();
+        non_dot.extend(b'a'..=b'z');
+        non_dot.extend(b'A'..=b'Z');
+        non_dot.extend(b'0'..=b'9');
+        non_dot.extend([b'_', b'-']);
+
+        let end = self.new_state();
+        let mut prev_nd = self.new_state();
+        self.add_bytes(from, &non_dot, prev_nd);
+        self.add_eps(prev_nd, end);
+
+        let mut prev_dot: Option<usize> = None;
+        for _i in 1..15 {
+            let next_nd = self.new_state();
+            let next_dot = self.new_state();
+            self.add_bytes(prev_nd, &non_dot, next_nd);
+            self.add_byte(prev_nd, b'.', next_dot);
+            if let Some(pd) = prev_dot {
+                self.add_bytes(pd, &non_dot, next_nd);
             }
-            "key" => {
-                // Sysctl key: [a-zA-Z0-9_][a-zA-Z0-9_.-]*, disallowing leading '/' and '..'
-                let mut first_chars = Vec::new();
-                first_chars.extend(b'a'..=b'z');
-                first_chars.extend(b'A'..=b'Z');
-                first_chars.extend(b'0'..=b'9');
-                first_chars.push(b'_');
+            self.add_eps(next_nd, end);
+            self.add_eps(next_dot, end);
+            prev_nd = next_nd;
+            prev_dot = Some(next_dot);
+        }
+        end
+    }
 
-                let mut rest_non_dot = first_chars.clone();
-                rest_non_dot.push(b'-');
+    fn add_sysctl_key(&mut self, from: usize) -> usize {
+        // Sysctl key: [a-zA-Z0-9_][a-zA-Z0-9_.-]*, disallowing leading '/' and '..'
+        let mut first_chars = Vec::new();
+        first_chars.extend(b'a'..=b'z');
+        first_chars.extend(b'A'..=b'Z');
+        first_chars.extend(b'0'..=b'9');
+        first_chars.push(b'_');
 
-                let normal = self.new_state();
-                let after_dot = self.new_state();
-                self.add_bytes(q_open, &first_chars, normal);
-                self.add_bytes(normal, &rest_non_dot, normal);
-                self.add_byte(normal, b'.', after_dot);
-                self.add_bytes(after_dot, &rest_non_dot, normal);
+        let mut rest_non_dot = first_chars.clone();
+        rest_non_dot.push(b'-');
 
-                let q_close = self.add_literal(normal, "\"");
-                self.add_eps(q_close, end);
+        let normal = self.new_state();
+        let after_dot = self.new_state();
+        self.add_bytes(from, &first_chars, normal);
+        self.add_bytes(normal, &rest_non_dot, normal);
+        self.add_byte(normal, b'.', after_dot);
+        self.add_bytes(after_dot, &rest_non_dot, normal);
+        normal
+    }
+
+    fn add_mount_path(&mut self, from: usize) -> usize {
+        // Canonical filesystem mount path (`"/"` or `"/seg1/seg2"`): starts with `'/'`,
+        // safe path chars `[a-zA-Z0-9_./-]`, disallowing `'..'`, `'//'`, and trailing `'/'`.
+        let mut seg_chars = Vec::new();
+        seg_chars.extend(b'a'..=b'z');
+        seg_chars.extend(b'A'..=b'Z');
+        seg_chars.extend(b'0'..=b'9');
+        seg_chars.extend([b'_', b'-']);
+
+        let end = self.new_state();
+        let root_slash = self.new_state();
+        let normal = self.new_state();
+        let sub_slash = self.new_state();
+        let after_dot = self.new_state();
+
+        self.add_byte(from, b'/', root_slash);
+        self.add_eps(root_slash, end);
+
+        self.add_bytes(root_slash, &seg_chars, normal);
+        self.add_bytes(normal, &seg_chars, normal);
+        self.add_byte(normal, b'/', sub_slash);
+        self.add_bytes(sub_slash, &seg_chars, normal);
+        self.add_byte(normal, b'.', after_dot);
+        self.add_bytes(after_dot, &seg_chars, normal);
+
+        self.add_eps(normal, end);
+        self.add_eps(after_dot, end);
+        end
+    }
+
+    fn add_printable_ascii(&mut self, from: usize, min_len: usize, max_len: usize) -> usize {
+        let mut chars = Vec::with_capacity(93);
+        for b in 0x20u8..=0x7Eu8 {
+            if b != b'"' && b != b'\\' {
+                chars.push(b);
             }
-            "path" => {
-                // Canonical filesystem mount path (`"/"` or `"/seg1/seg2"`): starts with `'/'`,
-                // safe path chars `[a-zA-Z0-9_./-]`, disallowing `'..'`, `'//'`, and trailing `'/'`.
-                let mut seg_chars = Vec::new();
-                seg_chars.extend(b'a'..=b'z');
-                seg_chars.extend(b'A'..=b'Z');
-                seg_chars.extend(b'0'..=b'9');
-                seg_chars.extend([b'_', b'-']);
-
-                let root_slash = self.new_state();
-                let normal = self.new_state();
-                let sub_slash = self.new_state();
-                let after_dot = self.new_state();
-
-                self.add_byte(q_open, b'/', root_slash);
-                let q_root = self.add_literal(root_slash, "\"");
-                self.add_eps(q_root, end);
-
-                self.add_bytes(root_slash, &seg_chars, normal);
-                self.add_bytes(normal, &seg_chars, normal);
-                self.add_byte(normal, b'/', sub_slash);
-                self.add_bytes(sub_slash, &seg_chars, normal);
-                self.add_byte(normal, b'.', after_dot);
-                self.add_bytes(after_dot, &seg_chars, normal);
-
-                let q_close_1 = self.add_literal(normal, "\"");
-                self.add_eps(q_close_1, end);
-                let q_close_2 = self.add_literal(after_dot, "\"");
-                self.add_eps(q_close_2, end);
+        }
+        let end = self.new_state();
+        if max_len > 64 {
+            let mut cur = from;
+            for _ in 0..min_len {
+                let nxt = self.new_state();
+                self.add_bytes(cur, &chars, nxt);
+                cur = nxt;
             }
-            "query" => {
-                // Package search query: [a-zA-Z0-9._+-]{1,48}
-                let mut allowed = Vec::new();
-                allowed.extend(b'a'..=b'z');
-                allowed.extend(b'A'..=b'Z');
-                allowed.extend(b'0'..=b'9');
-                allowed.extend([b'_', b'.', b'+', b'-']);
-                let mut prev = q_open;
-                for _ in 0..48 {
-                    let next = self.new_state();
-                    self.add_bytes(prev, &allowed, next);
-                    let q_close = self.add_literal(next, "\"");
-                    self.add_eps(q_close, end);
-                    prev = next;
-                }
-            }
-            "name" => {
-                // Package name: [a-zA-Z0-9_+][a-zA-Z0-9._+-]{0,47} (cannot start with '.' or '-')
-                let mut first = Vec::new();
-                first.extend(b'a'..=b'z');
-                first.extend(b'A'..=b'Z');
-                first.extend(b'0'..=b'9');
-                first.extend([b'_', b'+']);
-                let mut rest = first.clone();
-                rest.extend([b'.', b'-']);
+            self.add_eps(cur, end);
+            let loop_st = self.new_state();
+            self.add_bytes(cur, &chars, loop_st);
+            self.add_bytes(loop_st, &chars, loop_st);
+            self.add_eps(loop_st, end);
+            return end;
+        }
 
-                let s1 = self.new_state();
-                self.add_bytes(q_open, &first, s1);
-                let q_close = self.add_literal(s1, "\"");
-                self.add_eps(q_close, end);
-                let mut prev = s1;
-                for _ in 1..48 {
-                    let next = self.new_state();
-                    self.add_bytes(prev, &rest, next);
-                    let qc = self.add_literal(next, "\"");
-                    self.add_eps(qc, end);
-                    prev = next;
-                }
+        if min_len == 0 {
+            self.add_eps(from, end);
+        }
+        let mut prev = from;
+        for i in 1..=max_len {
+            let next = self.new_state();
+            self.add_bytes(prev, &chars, next);
+            if i >= min_len {
+                self.add_eps(next, end);
             }
-            "service" => {
-                // Service name: [a-zA-Z0-9_-]{1,32}
-                let mut allowed = Vec::new();
-                allowed.extend(b'a'..=b'z');
-                allowed.extend(b'A'..=b'Z');
-                allowed.extend(b'0'..=b'9');
-                allowed.extend([b'_', b'-']);
-                let mut prev = q_open;
-                for _ in 0..32 {
-                    let next = self.new_state();
-                    self.add_bytes(prev, &allowed, next);
-                    let q_close = self.add_literal(next, "\"");
-                    self.add_eps(q_close, end);
-                    prev = next;
-                }
-            }
-            "binary" => {
-                // Binary identifier: [a-zA-Z0-9_+][a-zA-Z0-9._+-]{0,31} excluding FORBIDDEN_SHELL_BINARIES
-                let inner_end = self.add_identifier_excluding_shells(q_open, 32);
-                let q_close = self.add_literal(inner_end, "\"");
-                self.add_eps(q_close, end);
-            }
-            "file_path" => {
-                // Managed file path under `/etc/`, `/var/www/`, or `/data/`, excluding `..`, trailing `/`,
-                // `/etc/apk/keys*`, and `PROTECTED_FILE_PATHS`.
-                let inner_end = self.add_managed_file_path(q_open);
-                let q_close = self.add_literal(inner_end, "\"");
-                self.add_eps(q_close, end);
-            }
-            "content" => {
-                // Managed text file content (empty or safe printable ASCII, no quotes/backslash)
-                let mut chars = Vec::new();
-                for b in 0x20u8..=0x7Eu8 {
-                    if b != b'"' && b != b'\\' {
-                        chars.push(b);
-                    }
-                }
-                let empty_close = self.add_literal(q_open, "\"");
-                self.add_eps(empty_close, end);
-                let body = self.new_state();
-                self.add_bytes(q_open, &chars, body);
-                self.add_bytes(body, &chars, body);
-                let q_close = self.add_literal(body, "\"");
-                self.add_eps(q_close, end);
-            }
-            "ssid" => {
-                // Wi-Fi SSID: 1..=32 printable ASCII without quotes or backslash
-                let mut chars = Vec::new();
-                for b in 0x20u8..=0x7Eu8 {
-                    if b != b'"' && b != b'\\' {
-                        chars.push(b);
-                    }
-                }
-                let mut prev = q_open;
-                for _ in 0..32 {
-                    let next = self.new_state();
-                    self.add_bytes(prev, &chars, next);
-                    let qc = self.add_literal(next, "\"");
-                    self.add_eps(qc, end);
-                    prev = next;
-                }
-            }
-            "psk" => {
-                // WPA2/WPA3-PSK passphrase: 8..=63 printable ASCII without quotes or backslash
-                let mut chars = Vec::new();
-                for b in 0x20u8..=0x7Eu8 {
-                    if b != b'"' && b != b'\\' {
-                        chars.push(b);
-                    }
-                }
-                let mut prev = q_open;
-                for i in 1..=63 {
-                    let next = self.new_state();
-                    self.add_bytes(prev, &chars, next);
-                    if i >= 8 {
-                        let qc = self.add_literal(next, "\"");
-                        self.add_eps(qc, end);
-                    }
-                    prev = next;
-                }
-            }
-            "script" => {
-                // Script name `[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,47}` (excluding `..`)
-                // OR `/data/scripts/<name>.svc0` / `/etc/svc0/scripts/<name>.svc0`.
-                let mut non_dot = Vec::new();
-                non_dot.extend(b'a'..=b'z');
-                non_dot.extend(b'A'..=b'Z');
-                non_dot.extend(b'0'..=b'9');
-                non_dot.extend([b'_', b'-']);
+            prev = next;
+        }
+        end
+    }
 
-                let mut first = Vec::new();
-                first.extend(b'a'..=b'z');
-                first.extend(b'A'..=b'Z');
-                first.extend(b'0'..=b'9');
-                first.push(b'_');
+    fn add_script_target(&mut self, from: usize) -> usize {
+        let mut non_dot = Vec::new();
+        non_dot.extend(b'a'..=b'z');
+        non_dot.extend(b'A'..=b'Z');
+        non_dot.extend(b'0'..=b'9');
+        non_dot.extend([b'_', b'-']);
 
-                // Bare script identifier (1..=32 chars, no `..`)
-                let mut prev_nd = self.new_state();
-                self.add_bytes(q_open, &first, prev_nd);
-                let qc0 = self.add_literal(prev_nd, "\"");
-                self.add_eps(qc0, end);
+        let mut first = Vec::new();
+        first.extend(b'a'..=b'z');
+        first.extend(b'A'..=b'Z');
+        first.extend(b'0'..=b'9');
+        first.push(b'_');
 
-                let mut prev_dot: Option<usize> = None;
-                for _ in 1..32 {
-                    let next_nd = self.new_state();
-                    let next_dot = self.new_state();
-                    self.add_bytes(prev_nd, &non_dot, next_nd);
-                    self.add_byte(prev_nd, b'.', next_dot);
-                    if let Some(pd) = prev_dot {
-                        self.add_bytes(pd, &non_dot, next_nd);
-                    }
-                    let qc_nd = self.add_literal(next_nd, "\"");
-                    self.add_eps(qc_nd, end);
-                    let qc_d = self.add_literal(next_dot, "\"");
-                    self.add_eps(qc_d, end);
-                    prev_nd = next_nd;
-                    prev_dot = Some(next_dot);
-                }
+        let end = self.new_state();
+        // Bare script identifier (1..=32 chars, no `..`)
+        let mut prev_nd = self.new_state();
+        self.add_bytes(from, &first, prev_nd);
+        self.add_eps(prev_nd, end);
 
-                // Explicit script paths under `/data/scripts/` or `/etc/svc0/scripts/` ending in `.svc0`
-                for dir_prefix in ["/data/scripts/", "/etc/svc0/scripts/"] {
-                    let p_st = self.add_literal(q_open, dir_prefix);
-                    let mut prev = self.new_state();
-                    self.add_bytes(p_st, &first, prev);
-                    let ext0 = self.add_literal(prev, ".svc0\"");
-                    self.add_eps(ext0, end);
-                    for _ in 1..32 {
-                        let nxt = self.new_state();
-                        self.add_bytes(prev, &non_dot, nxt);
-                        let ext = self.add_literal(nxt, ".svc0\"");
-                        self.add_eps(ext, end);
-                        prev = nxt;
-                    }
-                }
+        let mut prev_dot: Option<usize> = None;
+        for _ in 1..32 {
+            let next_nd = self.new_state();
+            let next_dot = self.new_state();
+            self.add_bytes(prev_nd, &non_dot, next_nd);
+            self.add_byte(prev_nd, b'.', next_dot);
+            if let Some(pd) = prev_dot {
+                self.add_bytes(pd, &non_dot, next_nd);
             }
-            _ => {
-                // `value` or generic safe ASCII string: [a-zA-Z0-9_.,:/ -=+], no quotes/backslash/shell metachars
-                let mut val_chars = Vec::new();
-                val_chars.extend(b'a'..=b'z');
-                val_chars.extend(b'A'..=b'Z');
-                val_chars.extend(b'0'..=b'9');
-                val_chars.extend([b'_', b'.', b',', b':', b'/', b' ', b'-', b'=']);
+            self.add_eps(next_nd, end);
+            self.add_eps(next_dot, end);
+            prev_nd = next_nd;
+            prev_dot = Some(next_dot);
+        }
 
-                let body = self.new_state();
-                self.add_bytes(q_open, &val_chars, body);
-                self.add_bytes(body, &val_chars, body);
-                let q_close = self.add_literal(body, "\"");
-                self.add_eps(q_close, end);
+        // Explicit script paths under `/data/scripts/`, `/etc/svc0/scripts/`, or `/boot/` ending in `.svc0`
+        for dir_prefix in ["/data/scripts/", "/etc/svc0/scripts/", "/boot/"] {
+            let p_st = self.add_literal(from, dir_prefix);
+            let mut prev = self.new_state();
+            self.add_bytes(p_st, &first, prev);
+            let ext0 = self.add_literal(prev, ".svc0");
+            self.add_eps(ext0, end);
+            for _ in 1..32 {
+                let nxt = self.new_state();
+                self.add_bytes(prev, &non_dot, nxt);
+                let ext = self.add_literal(nxt, ".svc0");
+                self.add_eps(ext, end);
+                prev = nxt;
             }
         }
         end
     }
 
-    /// Emit `[a-zA-Z0-9_+][a-zA-Z0-9._+-]{0,max_len-1}` while mathematically excluding
-    /// case-insensitive exact matches in `FORBIDDEN_SHELL_BINARIES`.
-    fn add_identifier_excluding_shells(&mut self, from: usize, max_len: usize) -> usize {
+    fn add_safe_token(&mut self, from: usize, max_len: usize) -> usize {
+        // Safe CLI/value token: `[a-zA-Z0-9_.,:/ -=+]`, `1..=max_len`, blocking `..`, `/bin/*`, `/usr/bin/*`
+        let mut safe_other = Vec::new();
+        safe_other.extend(b'a'..=b'z');
+        safe_other.extend(b'A'..=b'Z');
+        safe_other.extend(b'0'..=b'9');
+        safe_other.extend([b'_', b',', b':', b' ', b'-', b'=', b'+']);
+
+        let end = self.new_state();
+        let bounded = max_len <= 32;
+        let cap = if bounded { max_len } else { 1 };
+
+        // Index `0..cap` represents `len - 1` when bounded, or `0` for self-loop when unbounded.
+        let mut norm = Vec::with_capacity(cap);
+        let mut dot = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            let n_st = self.new_state();
+            let d_st = self.new_state();
+            self.add_eps(n_st, end);
+            self.add_eps(d_st, end);
+            norm.push(n_st);
+            dot.push(d_st);
+        }
+        for i in 0..cap {
+            let next_idx = if bounded {
+                if i + 1 < cap {
+                    Some(i + 1)
+                } else {
+                    None
+                }
+            } else {
+                Some(0)
+            };
+            if let Some(ni) = next_idx {
+                self.add_bytes(norm[i], &safe_other, norm[ni]);
+                self.add_byte(norm[i], b'/', norm[ni]);
+                self.add_byte(norm[i], b'.', dot[ni]);
+                self.add_bytes(dot[i], &safe_other, norm[ni]);
+                self.add_byte(dot[i], b'/', norm[ni]);
+            }
+        }
+
+        let target_norm = |len_consumed: usize| -> Option<usize> {
+            if bounded {
+                (len_consumed < max_len).then(|| norm[len_consumed])
+            } else {
+                Some(norm[0])
+            }
+        };
+        let target_dot = |len_consumed: usize| -> Option<usize> {
+            if bounded {
+                (len_consumed < max_len).then(|| dot[len_consumed])
+            } else {
+                Some(dot[0])
+            }
+        };
+
+        // Track leading `/bin/` and `/usr/bin/` prefix to block `/bin/*` and `/usr/bin/*`.
+        let lead_slash = self.new_state();
+        self.add_eps(lead_slash, end);
+        self.add_bytes(from, &safe_other, norm[0]);
+        self.add_byte(from, b'.', dot[0]);
+        self.add_byte(from, b'/', lead_slash);
+
+        let connect_branch = |this: &mut Self,
+                              src: usize,
+                              len_consumed: usize,
+                              special_byte: Option<(u8, usize)>,
+                              second_special: Option<(u8, usize)>,
+                              allow_slash: bool| {
+            let Some(tn) = target_norm(len_consumed) else {
+                return;
+            };
+            let td = target_dot(len_consumed).unwrap();
+            for &ch in &safe_other {
+                if let Some((sb, st)) = special_byte {
+                    if ch == sb {
+                        this.add_byte(src, ch, st);
+                        continue;
+                    }
+                }
+                if let Some((sb2, st2)) = second_special {
+                    if ch == sb2 {
+                        this.add_byte(src, ch, st2);
+                        continue;
+                    }
+                }
+                this.add_byte(src, ch, tn);
+            }
+            this.add_byte(src, b'.', td);
+            if allow_slash {
+                if let Some((b'/', st)) = special_byte {
+                    this.add_byte(src, b'/', st);
+                } else {
+                    this.add_byte(src, b'/', tn);
+                }
+            }
+        };
+
+        // Helper states for `/bin/` (lens 2..=4) and `/usr/bin/` (lens 2..=8)
+        let mut mk = |len: usize| -> Option<usize> {
+            if bounded && len > max_len {
+                return None;
+            }
+            let st = self.new_state();
+            self.add_eps(st, end);
+            Some(st)
+        };
+
+        let lead_b = mk(2);
+        let lead_bi = mk(3);
+        let lead_bin = mk(4);
+
+        let lead_u = mk(2);
+        let lead_us = mk(3);
+        let lead_usr = mk(4);
+        let lead_usr_sl = mk(5);
+        let lead_usr_b = mk(6);
+        let lead_usr_bi = mk(7);
+        let lead_usr_bin = mk(8);
+
+        connect_branch(
+            self,
+            lead_slash,
+            1,
+            lead_b.map(|s| (b'b', s)),
+            lead_u.map(|s| (b'u', s)),
+            true,
+        );
+        if let Some(s) = lead_b {
+            connect_branch(self, s, 2, lead_bi.map(|n| (b'i', n)), None, true);
+        }
+        if let Some(s) = lead_bi {
+            connect_branch(self, s, 3, lead_bin.map(|n| (b'n', n)), None, true);
+        }
+        if let Some(s) = lead_bin {
+            connect_branch(self, s, 4, None, None, false);
+        }
+
+        if let Some(s) = lead_u {
+            connect_branch(self, s, 2, lead_us.map(|n| (b's', n)), None, true);
+        }
+        if let Some(s) = lead_us {
+            connect_branch(self, s, 3, lead_usr.map(|n| (b'r', n)), None, true);
+        }
+        if let Some(s) = lead_usr {
+            connect_branch(self, s, 4, lead_usr_sl.map(|n| (b'/', n)), None, true);
+        }
+        if let Some(s) = lead_usr_sl {
+            connect_branch(self, s, 5, lead_usr_b.map(|n| (b'b', n)), None, true);
+        }
+        if let Some(s) = lead_usr_b {
+            connect_branch(self, s, 6, lead_usr_bi.map(|n| (b'i', n)), None, true);
+        }
+        if let Some(s) = lead_usr_bi {
+            connect_branch(self, s, 7, lead_usr_bin.map(|n| (b'n', n)), None, true);
+        }
+        if let Some(s) = lead_usr_bin {
+            connect_branch(self, s, 8, None, None, false);
+        }
+
+        end
+    }
+
+    /// Emit `[a-zA-Z0-9_+][a-zA-Z0-9._+-]{0,max_len-1}` (or leading `.`/`-` when permitted)
+    /// while optionally excluding case-insensitive exact matches in `FORBIDDEN_SHELL_BINARIES`.
+    fn add_identifier(
+        &mut self,
+        from: usize,
+        max_len: usize,
+        allow_dot_plus: bool,
+        exclude_shells: bool,
+        disallow_leading_dot_dash: bool,
+    ) -> usize {
+        let mut rest_chars = Vec::new();
+        rest_chars.extend(b'a'..=b'z');
+        rest_chars.extend(b'A'..=b'Z');
+        rest_chars.extend(b'0'..=b'9');
+        rest_chars.extend([b'_', b'-']);
+        if allow_dot_plus {
+            rest_chars.extend([b'.', b'+']);
+        }
+
+        let mut first_chars = Vec::new();
+        first_chars.extend(b'a'..=b'z');
+        first_chars.extend(b'A'..=b'Z');
+        first_chars.extend(b'0'..=b'9');
+        first_chars.push(b'_');
+        if !disallow_leading_dot_dash {
+            first_chars.push(b'-');
+            if allow_dot_plus {
+                first_chars.push(b'.');
+            }
+        }
+        if allow_dot_plus {
+            first_chars.push(b'+');
+        }
+
+        let end = self.new_state();
+        if !exclude_shells {
+            if max_len > 64 {
+                let s1 = self.new_state();
+                self.add_bytes(from, &first_chars, s1);
+                self.add_bytes(s1, &rest_chars, s1);
+                self.add_eps(s1, end);
+                return end;
+            }
+            let s1 = self.new_state();
+            self.add_bytes(from, &first_chars, s1);
+            self.add_eps(s1, end);
+            let mut prev = s1;
+            for _ in 1..max_len {
+                let next = self.new_state();
+                self.add_bytes(prev, &rest_chars, next);
+                self.add_eps(next, end);
+                prev = next;
+            }
+            return end;
+        }
+
         // Build lowercase trie over FORBIDDEN_SHELL_BINARIES
         let mut trie_children: Vec<BTreeMap<u8, usize>> = vec![BTreeMap::new()];
         let mut trie_terminal: Vec<bool> = vec![false];
         for &word in FORBIDDEN_SHELL_BINARIES {
+            if word.len() > max_len {
+                continue;
+            }
             let mut node = 0usize;
             for &b in word.as_bytes() {
                 let lc = b.to_ascii_lowercase();
@@ -634,28 +744,20 @@ impl NfaBuilder {
             trie_terminal[node] = true;
         }
 
-        let mut first_chars = Vec::new();
-        first_chars.extend(b'a'..=b'z');
-        first_chars.extend(b'A'..=b'Z');
-        first_chars.extend(b'0'..=b'9');
-        first_chars.extend([b'_', b'+']);
-
-        let mut rest_chars = first_chars.clone();
-        rest_chars.extend([b'.', b'-']);
-
-        let end = self.new_state();
-        // Map (len_used, Option<trie_node>) -> nfa_state
-        // Once out of the forbidden trie (`None`), all remaining characters share a compact chain!
-        let mut safe_chain = Vec::with_capacity(max_len + 1);
-        for _ in 0..=max_len {
+        let bounded_cap = max_len.min(64);
+        let mut safe_chain = Vec::with_capacity(bounded_cap + 1);
+        for _ in 0..=bounded_cap {
             let st = self.new_state();
             safe_chain.push(st);
         }
-        for len in 1..=max_len {
+        for len in 1..=bounded_cap {
             self.add_eps(safe_chain[len], end);
-            if len < max_len {
+            if len < bounded_cap {
                 self.add_bytes(safe_chain[len], &rest_chars, safe_chain[len + 1]);
             }
+        }
+        if max_len > 64 {
+            self.add_bytes(safe_chain[bounded_cap], &rest_chars, safe_chain[bounded_cap]);
         }
 
         // States still tracking a prefix of FORBIDDEN_SHELL_BINARIES (max forbidden len <= 8)
@@ -679,6 +781,10 @@ impl NfaBuilder {
                 for &ch in charset {
                     let lc = ch.to_ascii_lowercase();
                     if let Some(&next_tnode) = trie_children[tnode].get(&lc) {
+                        // Avoid creating a dead state if this forbidden terminal reaches max_len
+                        if trie_terminal[next_tnode] && len + 1 == max_len {
+                            continue;
+                        }
                         let dst_state = *tracked
                             .entry((len + 1, next_tnode))
                             .or_insert_with(|| self.new_state());
@@ -692,7 +798,6 @@ impl NfaBuilder {
                 }
             }
         }
-        // Any tracked state at `max_trie_depth` can continue into `safe_chain` if < max_len
         for ((len, _), src_state) in tracked {
             if len == max_trie_depth && len < max_len {
                 self.add_bytes(src_state, &rest_chars, safe_chain[len + 1]);
@@ -1132,6 +1237,110 @@ pub struct SchemaDfa {
 }
 
 impl SchemaDfa {
+    /// Compile a Pythonic call `SchemaDfa` (`<plugin.name>(k=v, ...)` and optional `reply()`)
+    /// directly from a Top-K slice of [`PluginSpec`] declarations.
+    pub fn from_plugin_specs(specs: &[PluginSpec], include_reply: bool) -> Result<Self, String> {
+        if specs.is_empty() && !include_reply {
+            return Err(
+                "cannot compile Pythonic SchemaDfa from empty plugin specs without reply()"
+                    .to_string(),
+            );
+        }
+
+        let mut nfa = NfaBuilder::default();
+        let start = nfa.new_state();
+        let accept = nfa.new_state();
+
+        if include_reply {
+            let reply_done = nfa.add_literal(start, "reply()");
+            nfa.add_eps(reply_done, accept);
+        }
+
+        for spec in specs {
+            if spec.name.is_empty() || spec.name == "reply" {
+                return Err(format!("invalid plugin name '{}' in SchemaDfa", spec.name));
+            }
+            let after_open_paren = nfa.add_literal(start, &format!("{}(", spec.name));
+
+            // Two-track optional parameter NFA so an optional first parameter `p_0`
+            // (e.g. `gpio_read(chip?: u8, pin: u8)` -> `gpio_read(pin=17)`) never emits a leading comma.
+            let mut cur_empty: Option<usize> = Some(after_open_paren);
+            let mut cur_non_empty: Option<usize> = None;
+
+            for p in &spec.params {
+                let mut next_empty: Option<usize> = None;
+                let joined_non_empty = nfa.new_state();
+
+                if let Some(ce) = cur_empty {
+                    let after_eq = nfa.add_literal(ce, &format!("{}=", p.name));
+                    let val_end = nfa.add_param_type(after_eq, &p.ty)?;
+                    nfa.add_eps(val_end, joined_non_empty);
+                    if !p.required {
+                        next_empty = Some(ce);
+                    }
+                }
+
+                if let Some(cne) = cur_non_empty {
+                    if !p.required {
+                        nfa.add_eps(cne, joined_non_empty);
+                    }
+                    let comma = nfa.add_literal(cne, ",");
+                    let after_ws = nfa.add_opt_space(comma);
+                    let after_eq = nfa.add_literal(after_ws, &format!("{}=", p.name));
+                    let val_end = nfa.add_param_type(after_eq, &p.ty)?;
+                    nfa.add_eps(val_end, joined_non_empty);
+                }
+
+                cur_empty = next_empty;
+                cur_non_empty = Some(joined_non_empty);
+            }
+
+            let before_close = nfa.new_state();
+            if let Some(ce) = cur_empty {
+                nfa.add_eps(ce, before_close);
+            }
+            if let Some(cne) = cur_non_empty {
+                nfa.add_eps(cne, before_close);
+            }
+            let closed = nfa.add_literal(before_close, ")");
+            nfa.add_eps(closed, accept);
+        }
+
+        let mut accept_set = BTreeSet::new();
+        accept_set.insert(accept);
+        const BIN_SH_BYTES: &[u8] = &[b'/', b'b', b'i', b'n', b'/', b's', b'h'];
+        Ok(nfa.determinize(start, &accept_set).without_substring(BIN_SH_BYTES))
+    }
+
+    /// Return `true` iff every reachable DFA state has a valid path to an accepting state.
+    pub fn is_dead_state_free(&self) -> bool {
+        let n = self.states.len();
+        if n == 0 {
+            return false;
+        }
+        let mut can_reach_accept: Vec<bool> = self.states.iter().map(|s| s.is_accept).collect();
+        loop {
+            let mut changed = false;
+            for (i, st) in self.states.iter().enumerate() {
+                if can_reach_accept[i] {
+                    continue;
+                }
+                if st
+                    .transitions
+                    .iter()
+                    .any(|&t| t != INVALID_STATE && can_reach_accept[t as usize])
+                {
+                    can_reach_accept[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        can_reach_accept.into_iter().all(|ok| ok)
+    }
+
     /// Compile `abi_contract::AgentDecision` (`{"action":"tool","tool":<SysAdminTool>}` | `{"action":"reply"}`)
     /// into a minimal reachable byte DFA for multi-step conversational ReAct loops.
     pub fn from_agent_decision_schema() -> Result<Self, String> {
@@ -1914,7 +2123,9 @@ impl SysAdminToolMasker {
             let (b, nxt) = single.unwrap();
             bytes.push(b);
             cur = nxt;
-            if matches!(b, b':' | b'{' | b'}' | b'[' | b']') || self.dfa.is_accept(cur) {
+            if matches!(b, b':' | b'{' | b'}' | b'[' | b']' | b'(' | b')' | b'=')
+                || self.dfa.is_accept(cur)
+            {
                 checkpoint = (bytes.len(), cur);
             }
         }
@@ -2442,5 +2653,320 @@ mod tests {
             saw_reply || saw_tool,
             "expected adversarial walks to complete valid AgentDecision objects"
         );
+    }
+
+    fn compile_uint_range_dfa(min: u64, max: u64) -> SchemaDfa {
+        let mut nfa = NfaBuilder::default();
+        let start = nfa.new_state();
+        let end = nfa.add_uint_range(start, min, max);
+        let mut accept = BTreeSet::new();
+        accept.insert(end);
+        nfa.determinize(start, &accept)
+    }
+
+    fn dfa_accepts(dfa: &SchemaDfa, s: &str) -> bool {
+        dfa.step_bytes(dfa.start_state(), s.as_bytes())
+            .is_some_and(|st| dfa.is_accept(st))
+    }
+
+    #[test]
+    fn add_uint_range_exact_bounds_zero_leading_zeros_and_dead_state_free() {
+        let cases: &[(u64, u64, &[&str], &[&str])] = &[
+            (0, 0, &["0"], &["", "00", "1", "01", "9"]),
+            (0, 15, &["0", "1", "9", "10", "15"], &["", "00", "01", "16", "99"]),
+            (
+                8,
+                119,
+                &["8", "9", "10", "99", "100", "109", "110", "119"],
+                &["", "0", "7", "08", "120", "999"],
+            ),
+            (
+                68,
+                65535,
+                &["68", "69", "70", "99", "100", "9999", "10000", "65535"],
+                &["", "0", "67", "068", "65536", "100000"],
+            ),
+            (
+                1,
+                65535,
+                &["1", "9", "10", "999", "65535"],
+                &["", "0", "01", "65536"],
+            ),
+            (
+                2,
+                999_999_999,
+                &["2", "9", "10", "4242", "999999999"],
+                &["", "0", "1", "02", "1000000000"],
+            ),
+            (
+                0,
+                u64::MAX,
+                &["0", "1", "18446744073709551615"],
+                &["", "00", "01", "18446744073709551616"],
+            ),
+        ];
+
+        for &(min, max, good, bad) in cases {
+            let dfa = compile_uint_range_dfa(min, max);
+            assert!(
+                dfa.is_dead_state_free(),
+                "uint range DFA {min}..={max} has dead states"
+            );
+            for g in good {
+                assert!(
+                    dfa_accepts(&dfa, g),
+                    "range {min}..={max} should accept '{g}'"
+                );
+            }
+            for b in bad {
+                assert!(
+                    !dfa_accepts(&dfa, b),
+                    "range {min}..={max} should reject '{b}'"
+                );
+            }
+        }
+    }
+
+    fn mk_core_spec(name: &str, params: Vec<abi_contract::PluginParamSpec>) -> PluginSpec {
+        PluginSpec {
+            name: name.to_string(),
+            summary: format!("{name} test spec"),
+            keywords: vec![],
+            safety: abi_contract::ToolSafetyClass::ReadOnly,
+            params,
+            tier0_alias: None,
+            timeout_ms: 1000,
+            enabled: true,
+            source: abi_contract::PluginSource::Core {
+                category: "test".to_string(),
+            },
+            exec: abi_contract::PluginExecSpec::CoreInProcess,
+        }
+    }
+
+    #[test]
+    fn pythonic_plugin_specs_dfa_soundness_completeness_and_dead_state_freedom() {
+        use abi_contract::{PluginParamSpec, PluginSource};
+
+        let get_mem = mk_core_spec("get_memory_stats", vec![]);
+        let gpio_read = mk_core_spec(
+            "gpio_read",
+            vec![
+                PluginParamSpec {
+                    name: "chip".into(),
+                    ty: ParamType::Uint { min: 0, max: 15 },
+                    required: false,
+                    description: String::new(),
+                },
+                PluginParamSpec {
+                    name: "pin".into(),
+                    ty: ParamType::Uint { min: 0, max: 63 },
+                    required: true,
+                    description: String::new(),
+                },
+            ],
+        );
+        let kill_proc = mk_core_spec(
+            "kill_process",
+            vec![
+                PluginParamSpec {
+                    name: "pid".into(),
+                    ty: ParamType::Uint {
+                        min: 2,
+                        max: 999_999_999,
+                    },
+                    required: true,
+                    description: String::new(),
+                },
+                PluginParamSpec {
+                    name: "signal".into(),
+                    ty: ParamType::Enum {
+                        values: vec!["SIGTERM".into(), "SIGKILL".into()],
+                    },
+                    required: true,
+                    description: String::new(),
+                },
+            ],
+        );
+        let upsert_svc = mk_core_spec(
+            "upsert_service",
+            vec![
+                PluginParamSpec {
+                    name: "service".into(),
+                    ty: ParamType::Str {
+                        constraint: StringConstraint::Identifier {
+                            max_len: 32,
+                            allow_dot_plus: false,
+                            exclude_shells: false,
+                        },
+                    },
+                    required: true,
+                    description: String::new(),
+                },
+                PluginParamSpec {
+                    name: "binary".into(),
+                    ty: ParamType::Str {
+                        constraint: StringConstraint::Identifier {
+                            max_len: 32,
+                            allow_dot_plus: true,
+                            exclude_shells: true,
+                        },
+                    },
+                    required: true,
+                    description: String::new(),
+                },
+                PluginParamSpec {
+                    name: "args".into(),
+                    ty: ParamType::StrList {
+                        max_items: 8,
+                        item: StringConstraint::SafeToken { max_len: 256 },
+                    },
+                    required: false,
+                    description: String::new(),
+                },
+                PluginParamSpec {
+                    name: "port".into(),
+                    ty: ParamType::Uint {
+                        min: 1,
+                        max: 65535,
+                    },
+                    required: false,
+                    description: String::new(),
+                },
+            ],
+        );
+        let write_file = mk_core_spec(
+            "write_managed_file",
+            vec![
+                PluginParamSpec {
+                    name: "file_path".into(),
+                    ty: ParamType::Str {
+                        constraint: StringConstraint::ManagedFilePath,
+                    },
+                    required: true,
+                    description: String::new(),
+                },
+                PluginParamSpec {
+                    name: "content".into(),
+                    ty: ParamType::Str {
+                        constraint: StringConstraint::PrintableAscii {
+                            min_len: 0,
+                            max_len: 16384,
+                        },
+                    },
+                    required: true,
+                    description: String::new(),
+                },
+            ],
+        );
+        let kv_put = PluginSpec {
+            name: "kv_put".into(),
+            summary: "store key value".into(),
+            keywords: vec![],
+            safety: abi_contract::ToolSafetyClass::Reversible,
+            params: vec![
+                PluginParamSpec {
+                    name: "key".into(),
+                    ty: ParamType::Str {
+                        constraint: StringConstraint::SafeToken { max_len: 32 },
+                    },
+                    required: true,
+                    description: String::new(),
+                },
+                PluginParamSpec {
+                    name: "value".into(),
+                    ty: ParamType::Str {
+                        constraint: StringConstraint::SafeToken { max_len: 64 },
+                    },
+                    required: true,
+                    description: String::new(),
+                },
+            ],
+            tier0_alias: None,
+            timeout_ms: 1000,
+            enabled: true,
+            source: PluginSource::Package {
+                package: "svc0-kv".into(),
+                manifest_path: "/usr/lib/svc0/plugins/kv.plugin".into(),
+                sha256_verified: true,
+            },
+            exec: abi_contract::PluginExecSpec::Stdio {
+                binary: "/usr/bin/svc0-kv".into(),
+                snapshot_files: vec![],
+                probe_service: None,
+            },
+        };
+
+        let specs = [get_mem, gpio_read, kill_proc, upsert_svc, write_file, kv_put];
+        let dfa = SchemaDfa::from_plugin_specs(&specs, true).expect("compile pythonic DFA");
+        assert!(dfa.is_dead_state_free(), "pythonic DFA has dead states");
+
+        let valid = [
+            "reply()",
+            "get_memory_stats()",
+            "gpio_read(pin=17)",
+            "gpio_read(chip=0, pin=17)",
+            "gpio_read(chip=0,pin=17)",
+            "kill_process(pid=4242, signal=\"SIGTERM\")",
+            "upsert_service(service=\"web\", binary=\"darkhttpd\")",
+            "upsert_service(service=\"web\", binary=\"darkhttpd\", args=[\"/var/www\", \"--port\", \"8080\"], port=8080)",
+            "upsert_service(service=\"web\", binary=\"darkhttpd\", port=8080)",
+            "write_managed_file(file_path=\"/var/www/index.html\", content=\"hello svc0\")",
+            "kv_put(key=\"a\", value=\"b\")",
+        ];
+        for v in valid {
+            assert!(
+                dfa_accepts(&dfa, v),
+                "pythonic DFA rejected valid call: {v}"
+            );
+            let parsed = abi_contract::parse_any_agent_decision(v, |_| {
+                Some(abi_contract::ToolSafetyClass::Reversible)
+            })
+            .unwrap_or_else(|e| panic!("abi_contract failed to parse `{v}`: {e}"));
+            if let AgentDecision::Tool { ref tool } = parsed {
+                assert!(tool.validate().is_ok());
+            }
+        }
+
+        let hostile = [
+            "",
+            "reply(x=1)",
+            "get_memory_stats(limit=1)",
+            "gpio_read()",
+            "gpio_read(,pin=17)",
+            "gpio_read(chip=0)",
+            "gpio_read(chip=16, pin=17)",
+            "gpio_read(pin=64)",
+            "gpio_read(pin=17,)",
+            "gpio_read(pin=17, chip=0)",
+            "kill_process(pid=1, signal=\"SIGKILL\")",
+            "kill_process(pid=0, signal=\"SIGTERM\")",
+            "kill_process(pid=42, signal=\"SIGHUP\")",
+            "upsert_service(service=\"web\", binary=\"sh\")",
+            "upsert_service(service=\"web\", binary=\"bash\")",
+            "upsert_service(service=\"web\", binary=\"busybox\")",
+            "upsert_service(service=\"web\", binary=\"env\", args=[\"/bin/sh\"])",
+            "upsert_service(service=\"web\", binary=\"darkhttpd\", port=0)",
+            "upsert_service(service=\"web\", binary=\"darkhttpd\", unknown=1)",
+            "write_managed_file(file_path=\"/etc/shadow\", content=\"x\")",
+            "write_managed_file(file_path=\"/etc/apk/keys/k\", content=\"x\")",
+            "write_managed_file(file_path=\"/var/www/x\", content=\"#!/bin/sh\")",
+            "kv_put(key=\"../escape\", value=\"b\")",
+            "kv_put(key=\"/bin/sh\", value=\"b\")",
+            "unknown_tool()",
+            "{\"action\":\"reply\"}",
+        ];
+        for bad in hostile {
+            assert!(
+                !dfa_accepts(&dfa, bad),
+                "pythonic DFA erroneously accepted hostile input: {bad}"
+            );
+        }
+
+        // Also test include_reply = false rejects reply()
+        let router_dfa = SchemaDfa::from_plugin_specs(&specs, false).expect("compile router DFA");
+        assert!(router_dfa.is_dead_state_free());
+        assert!(!dfa_accepts(&router_dfa, "reply()"));
+        assert!(dfa_accepts(&router_dfa, "kv_put(key=\"a\", value=\"b\")"));
     }
 }

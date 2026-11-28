@@ -1,0 +1,11 @@
+[package]
+name = "gguf-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+half.workspace = true
+libc.workspace = true
+memmap2.workspace = true
+thiserror.workspace = true

@@ -5,6 +5,7 @@ members = [
     "crates/syscall-tools",
     "crates/pkg-manager",
     "crates/svc-supervisor",
+    "crates/gguf-engine",
     "crates/llm-harness",
     "crates/script-engine",
     "crates/console-io",
@@ -23,6 +24,7 @@ abi-contract = { path = "crates/abi-contract" }
 syscall-tools = { path = "crates/syscall-tools" }
 pkg-manager = { path = "crates/pkg-manager" }
 svc-supervisor = { path = "crates/svc-supervisor" }
+gguf-engine = { path = "crates/gguf-engine" }
 llm-harness = { path = "crates/llm-harness" }
 script-engine = { path = "crates/script-engine" }
 console-io = { path = "crates/console-io" }

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 abi-contract.workspace = true
+plugin-registry.workspace = true
 candle-core.workspace = true
 candle-nn.workspace = true
 candle-transformers.workspace = true

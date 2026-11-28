@@ -9,6 +9,10 @@
 use core::fmt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub mod plugin;
+pub use plugin::*;
 
 /// Hard ceiling on process rows returned to prevent LLM KV-cache prefill bloat.
 pub const MAX_PROCESS_ROWS: usize = 15;
@@ -270,6 +274,14 @@ pub enum SysAdminTool {
         #[serde(default)]
         args: Vec<String>,
     },
+    /// Invoke a verified external Alpine-packaged plugin registered in `PluginRegistry`.
+    #[schemars(skip)]
+    InvokePlugin {
+        plugin: String,
+        #[serde(default)]
+        args: BTreeMap<String, PluginValue>,
+        safety: ToolSafetyClass,
+    },
 }
 
 /// Multi-step conversational agent turn decision constrained by `AgentDecisionMasker`.
@@ -383,6 +395,15 @@ impl SysAdminTool {
             Self::I2cWriteReg { .. } => "i2c_write_reg",
             Self::ListScripts => "list_scripts",
             Self::RunScript { .. } => "run_script",
+            Self::InvokePlugin { .. } => "invoke_plugin",
+        }
+    }
+
+    /// Human- and log-facing tool/plugin name (returns the dynamic plugin name for `InvokePlugin`).
+    pub fn display_name(&self) -> &str {
+        match self {
+            Self::InvokePlugin { plugin, .. } => plugin.as_str(),
+            other => other.name(),
         }
     }
 
@@ -436,6 +457,8 @@ impl SysAdminTool {
             Self::KillProcess { .. }
             | Self::RemovePackage { .. }
             | Self::SystemReboot { .. } => ToolSafetyClass::Destructive,
+
+            Self::InvokePlugin { safety, .. } => *safety,
         }
     }
 
@@ -611,6 +634,9 @@ impl SysAdminTool {
                 Ok(())
             }
             Self::RunScript { script, args } => validate_script_invocation(script, args),
+            Self::InvokePlugin { plugin, args, .. } => {
+                plugin::validate_invoke_plugin_variant(plugin, args)
+            }
             _ => Ok(()),
         }
     }
@@ -761,6 +787,8 @@ pub enum ContractValidationError {
     InvalidI2cSpec(String),
     #[error("invalid script invocation: {0}")]
     InvalidScriptSpec(String),
+    #[error("invalid plugin invocation: {0}")]
+    InvalidPluginCall(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -983,6 +1011,12 @@ pub enum ToolOutput {
     I2cData(I2cRegData),
     Scripts(Vec<ScriptSummary>),
     ScriptRun(ScriptRunReport),
+    PluginList(Vec<PluginSummary>),
+    Plugin {
+        plugin: String,
+        summary: String,
+        body: String,
+    },
     Mutated { summary: String },
 }
 
@@ -1000,7 +1034,7 @@ impl ToolResult {
     pub fn success(tool: &SysAdminTool, latency_us: u64, output: ToolOutput) -> Self {
         Self {
             ok: true,
-            tool_name: tool.name().to_string(),
+            tool_name: tool.display_name().to_string(),
             safety_class: tool.safety_class(),
             latency_us,
             output: Some(output),
@@ -1011,7 +1045,7 @@ impl ToolResult {
     pub fn failure(tool: &SysAdminTool, latency_us: u64, err: impl Into<String>) -> Self {
         Self {
             ok: false,
-            tool_name: tool.name().to_string(),
+            tool_name: tool.display_name().to_string(),
             safety_class: tool.safety_class(),
             latency_us,
             output: None,
@@ -1234,6 +1268,28 @@ impl ToolResult {
                 "script '{}' executed {}/{} step(s) (lockfile={}, rolled_back={})",
                 rep.script, rep.steps_executed, rep.steps_total, rep.used_lockfile, rep.rolled_back
             ),
+            Some(ToolOutput::PluginList(plugins)) => {
+                if plugins.is_empty() {
+                    "no plugins registered".to_string()
+                } else {
+                    let enabled = plugins.iter().filter(|p| p.enabled).count();
+                    format!("{} plugin(s) registered ({enabled} enabled)", plugins.len())
+                }
+            }
+            Some(ToolOutput::Plugin {
+                plugin,
+                summary,
+                body,
+            }) => {
+                if !summary.trim().is_empty() {
+                    summary.trim().chars().take(240).collect()
+                } else if !body.trim().is_empty() {
+                    let clipped: String = body.trim().chars().take(200).collect();
+                    format!("{plugin}: {clipped}")
+                } else {
+                    format!("{plugin} succeeded")
+                }
+            }
             Some(ToolOutput::Mutated { summary }) => summary.clone(),
             None => format!("{} succeeded", self.tool_name),
         }
@@ -1566,6 +1622,42 @@ impl fmt::Display for ToolResult {
                     writeln!(f, "  {line}")?;
                 }
             }
+            Some(ToolOutput::PluginList(plugins)) => {
+                if plugins.is_empty() {
+                    writeln!(f, "  (no plugins registered)")?;
+                } else {
+                    writeln!(
+                        f,
+                        "  {:<24} {:<18} {:<12} {:<7} {:<10}  SUMMARY",
+                        "PLUGIN", "SOURCE", "SAFETY", "ENABLED", "ALIAS"
+                    )?;
+                    for p in plugins {
+                        let alias = p.tier0_alias.as_deref().unwrap_or("-");
+                        writeln!(
+                            f,
+                            "  {:<24} {:<18} {:<12?} {:<7} {:<10}  {}",
+                            p.name,
+                            p.source,
+                            p.safety,
+                            if p.enabled { "yes" } else { "no" },
+                            alias,
+                            p.summary
+                        )?;
+                    }
+                }
+            }
+            Some(ToolOutput::Plugin {
+                summary, body, ..
+            }) => {
+                if !summary.is_empty() {
+                    writeln!(f, "  {summary}")?;
+                }
+                if !body.is_empty() && body.trim() != summary.trim() {
+                    for line in body.lines() {
+                        writeln!(f, "  {line}")?;
+                    }
+                }
+            }
             Some(ToolOutput::Mutated { summary }) => {
                 writeln!(f, "  {summary}")?;
             }
@@ -1694,6 +1786,13 @@ pub enum StateSnapshot {
         reg: u8,
         previous_value: Option<u8>,
     },
+    ExternalPlugin {
+        plugin: String,
+        package: String,
+        state_data: Vec<u8>,
+        backed_up_files: Vec<(String, Option<Vec<u8>>, u32)>,
+        probe_service: Option<String>,
+    },
 }
 
 /// Built-in fork-only fault injectors for live self-healing and resilience verification.
@@ -1797,7 +1896,30 @@ pub trait LlmConstrainedEngine: Send + Sync {
         recent_events: &[KernelEvent],
     ) -> Result<LlmInferenceOutcome, String>;
 
+    /// Constrained single-tool routing restricted to `candidate_plugins` (Top-K subset).
+    fn infer_tool_with_plugins(
+        &self,
+        user_prompt: &str,
+        recent_events: &[KernelEvent],
+        candidate_plugins: &[PluginSpec],
+    ) -> Result<LlmInferenceOutcome, String> {
+        let _ = candidate_plugins;
+        self.infer_tool(user_prompt, recent_events)
+    }
+
     fn model_info(&self) -> ModelRuntimeInfo;
+
+    /// Multi-step conversational decision (`Tool` vs `Reply`) restricted to `candidate_plugins`.
+    fn infer_agent_step_with_plugins(
+        &self,
+        history: &[ConversationTurn],
+        recent_events: &[KernelEvent],
+        step_index: usize,
+        candidate_plugins: &[PluginSpec],
+    ) -> Result<AgentStepOutcome, String> {
+        let _ = candidate_plugins;
+        self.infer_agent_step(history, recent_events, step_index)
+    }
 
     /// Multi-step conversational decision (`Tool` vs `Reply`).
     ///
@@ -2400,5 +2522,50 @@ mod tests {
         let agent_schema = AgentDecision::json_schema();
         let agent_json = serde_json::to_string(&agent_schema).expect("agent schema json");
         assert!(agent_json.contains("reply"));
+    }
+
+    #[test]
+    fn pythonic_call_roundtrip_core_and_external_plugins() {
+        let tools = vec![
+            SysAdminTool::GetMemoryStats,
+            SysAdminTool::KillProcess {
+                pid: 4242,
+                signal: SignalKind::SIGTERM,
+            },
+            SysAdminTool::UpsertService {
+                service: "web".into(),
+                binary: "darkhttpd".into(),
+                args: vec!["/var/www".into(), "--port".into(), "8080".into()],
+                port: Some(8080),
+            },
+            SysAdminTool::SetLinkState {
+                iface: "eth0".into(),
+                up: true,
+                mtu: Some(1500),
+            },
+            SysAdminTool::InvokePlugin {
+                plugin: "kv_put".into(),
+                args: BTreeMap::from([
+                    ("key".into(), PluginValue::Str("region".into())),
+                    ("value".into(), PluginValue::Str("eu-central".into())),
+                ]),
+                safety: ToolSafetyClass::Reversible,
+            },
+        ];
+
+        for t in tools {
+            let py = t.format_pythonic();
+            let parsed = parse_any_sysadmin_tool(&py, |name| {
+                (name == "kv_put").then_some(ToolSafetyClass::Reversible)
+            })
+            .expect("parse pythonic");
+            assert_eq!(parsed, t, "roundtrip mismatch on {py}");
+        }
+
+        assert_eq!(
+            parse_any_agent_decision("reply()", |_| None).unwrap(),
+            AgentDecision::Reply
+        );
+        assert!(parse_any_sysadmin_tool("kill_process(pid=1, signal=\"SIGKILL\")", |_| None).is_err());
     }
 }

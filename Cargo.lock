@@ -351,6 +351,7 @@ dependencies = [
  "critical-section",
  "futures",
  "libc",
+ "plugin-registry",
  "rand 0.10.4",
  "rustix 0.38.44",
  "script-engine",
@@ -1336,6 +1337,7 @@ dependencies = [
  "half",
  "libc",
  "memmap2",
+ "plugin-registry",
  "rustix 0.38.44",
  "schemars",
  "serde",
@@ -1668,6 +1670,7 @@ dependencies = [
  "libc",
  "llm-harness",
  "pkg-manager",
+ "plugin-registry",
  "rustix 0.38.44",
  "script-engine",
  "serde",
@@ -1719,6 +1722,17 @@ dependencies = [
  "tar",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "plugin-registry"
+version = "0.2.0"
+dependencies = [
+ "abi-contract",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2144,6 +2158,7 @@ name = "script-engine"
 version = "0.2.0"
 dependencies = [
  "abi-contract",
+ "plugin-registry",
  "serde",
  "serde_json",
  "sha2 0.10.9",

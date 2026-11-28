@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 abi-contract.workspace = true
+plugin-registry.workspace = true
 console-io.workspace = true
 kernel-reflex.workspace = true
 libc.workspace = true

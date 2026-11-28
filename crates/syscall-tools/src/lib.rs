@@ -140,8 +140,9 @@ impl KernelSyscallExecutor {
             | SysAdminTool::ScanWifiNetworks
             | SysAdminTool::ConnectWifi { .. }
             | SysAdminTool::ListScripts
-            | SysAdminTool::RunScript { .. } => {
-                Err(format!("{} requires v0.2 subsystem wiring", tool.name()))
+            | SysAdminTool::RunScript { .. }
+            | SysAdminTool::InvokePlugin { .. } => {
+                Err(format!("{} requires v0.2 subsystem wiring", tool.display_name()))
             }
         }
     }
@@ -224,6 +225,9 @@ impl SyscallExecutor for KernelSyscallExecutor {
             StateSnapshot::WifiConnection { interface, .. } => {
                 Err(format!("Wi-Fi rollback handler not bound for '{interface}'"))
             }
+            StateSnapshot::ExternalPlugin { plugin, .. } => {
+                Err(format!("external plugin rollback handler not bound for '{plugin}'"))
+            }
         }
     }
 
@@ -241,7 +245,8 @@ impl SyscallExecutor for KernelSyscallExecutor {
             StateSnapshot::I2cRegister { .. } => iot::probe_i2c_reg(&self.root, snapshot),
             StateSnapshot::PackageTransaction { .. }
             | StateSnapshot::ServiceSpec { .. }
-            | StateSnapshot::WifiConnection { .. } => Ok(()),
+            | StateSnapshot::WifiConnection { .. }
+            | StateSnapshot::ExternalPlugin { .. } => Ok(()),
         }
     }
 

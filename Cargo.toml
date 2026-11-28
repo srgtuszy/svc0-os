@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/abi-contract",
+    "crates/plugin-registry",
     "crates/syscall-tools",
     "crates/pkg-manager",
     "crates/svc-supervisor",
@@ -21,6 +22,7 @@ authors = ["svc0-os contributors"]
 
 [workspace.dependencies]
 abi-contract = { path = "crates/abi-contract" }
+plugin-registry = { path = "crates/plugin-registry" }
 syscall-tools = { path = "crates/syscall-tools" }
 pkg-manager = { path = "crates/pkg-manager" }
 svc-supervisor = { path = "crates/svc-supervisor" }

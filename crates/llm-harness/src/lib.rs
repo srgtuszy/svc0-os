@@ -1430,6 +1430,9 @@ fn describe_tool_result_in_english(tool: Option<&SysAdminTool>, raw_result: &str
         Some(SysAdminTool::RunScript { script, .. }) => {
             ensure_period(&format!("Executed .svc0 script '{script}': {single_line}"))
         }
+        Some(SysAdminTool::InvokePlugin { plugin, .. }) => {
+            ensure_period(&format!("Plugin '{plugin}': {single_line}"))
+        }
         None => {
             if let Some(rest) = single_line.strip_prefix("RAM ") {
                 ensure_period(&format!("System memory has {rest}"))

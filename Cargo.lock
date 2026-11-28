@@ -1655,9 +1655,11 @@ dependencies = [
  "kernel-reflex",
  "libc",
  "llm-harness",
+ "pkg-manager",
  "rustix 0.38.44",
  "serde",
  "serde_json",
+ "svc-supervisor",
  "syscall-tools",
  "tokio",
 ]

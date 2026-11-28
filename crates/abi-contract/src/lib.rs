@@ -1018,6 +1018,22 @@ impl fmt::Display for ToolResult {
                     hw.online_cpus,
                     hw.scaling_governor.as_deref().unwrap_or("n/a")
                 )?;
+                if !hw.thermal_millicelsius.is_empty() {
+                    let zones: Vec<String> = hw
+                        .thermal_millicelsius
+                        .iter()
+                        .map(|(lbl, mc)| format!("{lbl}={:.1}C", *mc as f64 / 1000.0))
+                        .collect();
+                    writeln!(f, "  thermals: {}", zones.join(", "))?;
+                }
+                if !hw.rail_millivolts.is_empty() {
+                    let rails: Vec<String> = hw
+                        .rail_millivolts
+                        .iter()
+                        .map(|(lbl, mv)| format!("{lbl}={mv}mV"))
+                        .collect();
+                    writeln!(f, "  rails: {}", rails.join(", "))?;
+                }
             }
             Some(ToolOutput::Packages(pkgs)) => {
                 if pkgs.is_empty() {
@@ -1410,6 +1426,21 @@ pub trait LlmConstrainedEngine: Send + Sync {
         on_token(&reply);
         Ok(reply)
     }
+
+    /// Run a phase-timed inference benchmark across canonical OS prompts (`!bench llm`).
+    fn benchmark_inference(&self, _iterations: usize) -> Result<InferenceBenchReport, String> {
+        Err("inference benchmarking is not supported by this LLM engine".to_string())
+    }
+
+    /// Unload resident GGUF weights and KV buffers inside `gemma-worker` to reclaim RAM.
+    fn unload_model(&self) -> Result<String, String> {
+        Err("model unload is not supported by this LLM engine".to_string())
+    }
+
+    /// Load or reload `/models/model.gguf` inside `gemma-worker` and report load timings.
+    fn reload_model(&self) -> Result<ModelLoadMetrics, String> {
+        Err("model reload is not supported by this LLM engine".to_string())
+    }
 }
 
 pub trait ReflexController: Send + Sync {
@@ -1427,6 +1458,389 @@ pub trait SystemControl: Send + Sync {
     fn trigger_chaos(&self, kind: ChaosKind) -> Result<String, String>;
     fn prove_no_shell(&self) -> NoShellProof;
     fn request_shutdown(&self, mode: RebootMode) -> Result<(), String>;
+
+    /// Execute the pure-Rust system & inference benchmark suite (`!bench`).
+    fn run_benchmark(&self, _opts: BenchOptions) -> Result<BenchmarkSuiteReport, String> {
+        Err("system benchmark is not wired in this context".to_string())
+    }
+
+    /// Inspect live `gemma-worker` process memory breakdown (`!model status`).
+    fn inspect_worker_memory(&self) -> Option<ProcessMemoryDetail> {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// System, Storage, Footprint & Inference Benchmark Contracts (`!bench`)
+// ---------------------------------------------------------------------------
+
+/// Subsystem selector for `!bench`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BenchScope {
+    All,
+    Cpu,
+    Memory,
+    Disk,
+    Llm,
+}
+
+/// Execution parameters for [`SystemControl::run_benchmark`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BenchOptions {
+    pub scope: BenchScope,
+    /// Number of inference repetitions per prompt (default: `3`, `--quick`: `1`).
+    pub iterations: usize,
+    /// Sequential write/read test file size in MiB on `/data` (default: `16`, `--quick`: `4`).
+    pub disk_mib: usize,
+    /// Unload `gemma-worker` first to measure OS-only baseline RSS, then reload `/models/model.gguf`
+    /// to capture exact cold/warm load time and isolated LLM heap/page-cache delta.
+    pub measure_unload_delta: bool,
+}
+
+impl Default for BenchOptions {
+    fn default() -> Self {
+        Self {
+            scope: BenchScope::All,
+            iterations: 3,
+            disk_mib: 16,
+            measure_unload_delta: false,
+        }
+    }
+}
+
+/// Detailed per-process memory, scheduling, and security footprint from `/proc/<pid>/{status,smaps_rollup}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessMemoryDetail {
+    pub pid: u32,
+    pub ppid: u32,
+    pub name: String,
+    pub state: char,
+    pub threads: u32,
+    pub rss_kib: u64,
+    pub rss_anon_kib: u64,
+    pub rss_file_kib: u64,
+    pub pss_kib: u64,
+    pub private_dirty_kib: u64,
+    pub vm_hwm_kib: u64,
+    pub oom_score_adj: i32,
+    pub seccomp_mode: u8,
+    pub cpus_allowed: String,
+    pub sched_policy: String,
+}
+
+/// System-wide and per-subsystem (`PID 1` vs `gemma-worker` vs supervised daemons) memory report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryFootprintReport {
+    pub system: MemoryStats,
+    pub page_tables_kib: u64,
+    pub kernel_stack_kib: u64,
+    pub pid1: Option<ProcessMemoryDetail>,
+    pub gemma_worker: Option<ProcessMemoryDetail>,
+    pub services: Vec<ProcessMemoryDetail>,
+    pub unloaded_system_anon_kib: Option<u64>,
+    pub unloaded_worker_rss_anon_kib: Option<u64>,
+    pub llm_heap_delta_kib: Option<u64>,
+    pub llm_page_cache_kib: Option<u64>,
+    pub post_infer_worker_rss_anon_kib: Option<u64>,
+    pub post_infer_worker_rss_file_kib: Option<u64>,
+}
+
+/// Per-CPU utilization percentages (`/proc/stat` delta) and clock frequency.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoreCpuUsage {
+    pub cpu_id: u32,
+    pub busy_pct: f32,
+    pub user_pct: f32,
+    pub sys_pct: f32,
+    pub iowait_pct: f32,
+    pub irq_pct: f32,
+    pub cur_freq_mhz: Option<u32>,
+}
+
+/// Microsecond latency distribution across repeated probes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatencyPercentilesUs {
+    pub samples: usize,
+    pub min_us: u64,
+    pub p50_us: u64,
+    pub p95_us: u64,
+    pub p99_us: u64,
+    pub max_us: u64,
+}
+
+/// CPU utilization, frequency, thermals, compute reference, and `SCHED_IDLE` contention report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CpuBenchReport {
+    pub arch: String,
+    pub online_cpus: u32,
+    pub scaling_governor: Option<String>,
+    pub thermal_celsius_before: Vec<(String, f32)>,
+    pub thermal_celsius_after: Vec<(String, f32)>,
+    pub idle_total_busy_pct: f32,
+    pub idle_iowait_pct: f32,
+    pub per_core_idle: Vec<CoreCpuUsage>,
+    pub single_core_f32_dot_mflops: f32,
+    pub tier0_idle_latency: LatencyPercentilesUs,
+    pub tier0_under_llm_load_latency: Option<LatencyPercentilesUs>,
+    pub non_llm_cores_busy_under_load_pct: Option<f32>,
+}
+
+/// Cumulative or delta block I/O counters from `/proc/diskstats`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockDeviceIoStat {
+    pub name: String,
+    pub read_kib: u64,
+    pub write_kib: u64,
+    pub io_ticks_ms: u64,
+}
+
+/// Filesystem capacity, block device counters, and storage R/W + `fsync` throughput report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiskBenchReport {
+    pub mounts: Vec<DiskStats>,
+    pub block_devices: Vec<BlockDeviceIoStat>,
+    pub data_bench_path: Option<String>,
+    pub data_bench_mib: usize,
+    pub seq_write_mib_s: Option<f32>,
+    pub seq_read_mib_s: Option<f32>,
+    pub fsync_4k_latency: Option<LatencyPercentilesUs>,
+    pub model_seq_read_mib_s: Option<f32>,
+    pub skipped_reason: Option<String>,
+}
+
+/// Timing breakdown of a single model load / reload operation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelLoadMetrics {
+    pub info: ModelRuntimeInfo,
+    pub load_ms: u64,
+    pub system_kv_prefill_ms: u64,
+}
+
+/// Phase-split prefill (TTFT) vs autoregressive decode metrics for one inference pass.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InferencePhaseSample {
+    pub label: String,
+    pub mode: String,
+    pub prefill_tokens: usize,
+    pub ttft_ms: f32,
+    pub prefill_tok_per_sec: f32,
+    pub decode_tokens: usize,
+    pub decode_ms: f32,
+    pub decode_tok_per_sec: f32,
+    pub total_ms: f32,
+    pub output_preview: String,
+}
+
+/// Aggregate LLM load and phase-split prefill/decode speed report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InferenceBenchReport {
+    pub model: ModelRuntimeInfo,
+    pub load_ms: Option<u64>,
+    pub system_kv_prefill_ms: Option<u64>,
+    pub load_disk_read_kib: Option<u64>,
+    pub constrained_ttft_p50_ms: f32,
+    pub constrained_decode_p50_tok_s: f32,
+    pub constrained_decode_p95_tok_s: f32,
+    pub english_ttft_ms: Option<f32>,
+    pub english_decode_tok_s: Option<f32>,
+    pub samples: Vec<InferencePhaseSample>,
+}
+
+/// Unified system + storage + footprint + LLM inference benchmark report (`!bench`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchmarkSuiteReport {
+    pub schema_version: u32,
+    pub uptime_ms: u64,
+    pub psi: Option<PsiReport>,
+    pub cpu: Option<CpuBenchReport>,
+    pub memory: Option<MemoryFootprintReport>,
+    pub disk: Option<DiskBenchReport>,
+    pub llm: Option<InferenceBenchReport>,
+    pub total_bench_ms: u64,
+}
+
+impl fmt::Display for BenchmarkSuiteReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "=== svc0-os Benchmark Scorecard (uptime={}ms, elapsed={}ms) ===",
+            self.uptime_ms, self.total_bench_ms
+        )?;
+
+        if let Some(cpu) = &self.cpu {
+            write!(
+                f,
+                "[CPU] arch={} cpus={} gov={} idle_busy={:.1}% (iowait={:.1}%) f32_dot={:.0} MFLOP/s",
+                cpu.arch,
+                cpu.online_cpus,
+                cpu.scaling_governor.as_deref().unwrap_or("n/a"),
+                cpu.idle_total_busy_pct,
+                cpu.idle_iowait_pct,
+                cpu.single_core_f32_dot_mflops,
+            )?;
+            if let Some(freq) = cpu.per_core_idle.first().and_then(|c| c.cur_freq_mhz) {
+                write!(f, " freq={freq}MHz")?;
+            }
+            if let Some((_, t_after)) = cpu.thermal_celsius_after.first() {
+                let t_before = cpu
+                    .thermal_celsius_before
+                    .first()
+                    .map(|(_, b)| *b)
+                    .unwrap_or(*t_after);
+                write!(f, " temp={t_before:.1}C->{t_after:.1}C")?;
+            }
+            writeln!(f)?;
+            writeln!(
+                f,
+                "  Tier-0 syscall (/proc/meminfo): idle p50={}us p95={}us p99={}us (n={})",
+                cpu.tier0_idle_latency.p50_us,
+                cpu.tier0_idle_latency.p95_us,
+                cpu.tier0_idle_latency.p99_us,
+                cpu.tier0_idle_latency.samples
+            )?;
+            if let Some(cont) = &cpu.tier0_under_llm_load_latency {
+                let non_llm = cpu
+                    .non_llm_cores_busy_under_load_pct
+                    .map(|v| format!(" | non-LLM cores busy={v:.1}%"))
+                    .unwrap_or_default();
+                writeln!(
+                    f,
+                    "  SCHED_IDLE contention:         load p50={}us p95={}us p99={}us{non_llm}",
+                    cont.p50_us, cont.p95_us, cont.p99_us
+                )?;
+            }
+        }
+
+        if let Some(mem) = &self.memory {
+            writeln!(
+                f,
+                "[MEM] Total={:.1} MiB | Avail={:.1} MiB | Anon={:.1} MiB | PageCache={:.1} MiB | Slab={:.1} MiB | PgTbl={} KiB",
+                mem.system.total_kib as f64 / 1024.0,
+                mem.system.available_kib as f64 / 1024.0,
+                mem.system.anon_pages_kib as f64 / 1024.0,
+                mem.system.cached_kib as f64 / 1024.0,
+                mem.system.slab_kib as f64 / 1024.0,
+                mem.page_tables_kib,
+            )?;
+            if let Some(p1) = &mem.pid1 {
+                writeln!(
+                    f,
+                    "  PID 1 (/init):        RssAnon={:>7.2} MiB | RssFile={:>6.2} MiB | Pss={:>7.2} MiB | thr={} cpus={}",
+                    p1.rss_anon_kib as f64 / 1024.0,
+                    p1.rss_file_kib as f64 / 1024.0,
+                    p1.pss_kib as f64 / 1024.0,
+                    p1.threads,
+                    p1.cpus_allowed,
+                )?;
+            }
+            if let Some(gw) = &mem.gemma_worker {
+                writeln!(
+                    f,
+                    "  gemma-worker (pid={}): RssAnon={:>7.2} MiB | RssFile={:>6.2} MiB | Pss={:>7.2} MiB | HWM={:.1} MiB | sched={} cpus={} seccomp={}",
+                    gw.pid,
+                    gw.rss_anon_kib as f64 / 1024.0,
+                    gw.rss_file_kib as f64 / 1024.0,
+                    gw.pss_kib as f64 / 1024.0,
+                    gw.vm_hwm_kib as f64 / 1024.0,
+                    gw.sched_policy,
+                    gw.cpus_allowed,
+                    gw.seccomp_mode,
+                )?;
+            }
+            if let Some(delta_kib) = mem.llm_heap_delta_kib {
+                let unloaded_sys = mem
+                    .unloaded_system_anon_kib
+                    .map(|k| format!("{:.2} MiB", k as f64 / 1024.0))
+                    .unwrap_or_else(|| "n/a".into());
+                let post_anon = mem
+                    .post_infer_worker_rss_anon_kib
+                    .map(|k| format!("{:.2} MiB", k as f64 / 1024.0))
+                    .unwrap_or_else(|| "n/a".into());
+                let post_file = mem
+                    .post_infer_worker_rss_file_kib
+                    .map(|k| format!("{:.2} MiB", k as f64 / 1024.0))
+                    .unwrap_or_else(|| "n/a".into());
+                writeln!(
+                    f,
+                    "  LLM Footprint Delta:  OS-Unloaded Anon={unloaded_sys} | +LLM Heap={:.2} MiB | Post-Infer Heap={post_anon} (mmap File={post_file})",
+                    delta_kib as f64 / 1024.0,
+                )?;
+            }
+        }
+
+        if let Some(disk) = &self.disk {
+            let sw = disk
+                .seq_write_mib_s
+                .map(|v| format!("{v:.1} MiB/s"))
+                .unwrap_or_else(|| "n/a".into());
+            let sr = disk
+                .seq_read_mib_s
+                .map(|v| format!("{v:.1} MiB/s"))
+                .unwrap_or_else(|| "n/a".into());
+            let mr = disk
+                .model_seq_read_mib_s
+                .map(|v| format!("{v:.1} MiB/s"))
+                .unwrap_or_else(|| "n/a".into());
+            let fsync_s = disk
+                .fsync_4k_latency
+                .as_ref()
+                .map(|l| format!("p50={:.2}ms p95={:.2}ms", l.p50_us as f64 / 1000.0, l.p95_us as f64 / 1000.0))
+                .unwrap_or_else(|| "n/a".into());
+            writeln!(
+                f,
+                "[DSK] /data ({} MiB): seq_write={sw} | seq_read={sr} | 4K_fsync=({fsync_s}) | /models read={mr}",
+                disk.data_bench_mib
+            )?;
+            if let Some(reason) = &disk.skipped_reason {
+                writeln!(f, "  note: {reason}")?;
+            }
+        }
+
+        if let Some(llm) = &self.llm {
+            let load_s = llm
+                .load_ms
+                .map(|ms| {
+                    let kv = llm
+                        .system_kv_prefill_ms
+                        .map(|k| format!(" (sys_kv={k}ms)"))
+                        .unwrap_or_default();
+                    format!("{ms}ms{kv}")
+                })
+                .unwrap_or_else(|| "cached".into());
+            let eng_s = match (llm.english_ttft_ms, llm.english_decode_tok_s) {
+                (Some(ttft), Some(tps)) => format!("ttft={ttft:.1}ms decode={tps:.1} tok/s"),
+                _ => "n/a".into(),
+            };
+            writeln!(
+                f,
+                "[LLM] arch={} fmt={} sys_kv={} tok | load={load_s}",
+                llm.model.arch, llm.model.quantized_format, llm.model.system_kv_tokens
+            )?;
+            writeln!(
+                f,
+                "  Constrained Tool DFA: TTFT p50={:.1} ms | Decode p50={:.1} tok/s (p95={:.1} tok/s)",
+                llm.constrained_ttft_p50_ms,
+                llm.constrained_decode_p50_tok_s,
+                llm.constrained_decode_p95_tok_s,
+            )?;
+            writeln!(f, "  English Reply Stream: {eng_s}")?;
+        }
+
+        if let Some(psi) = &self.psi {
+            writeln!(
+                f,
+                "[PSI] avg10 cpu={:.2}% mem={:.2}% (full={:.2}%) io={:.2}% (full={:.2}%)",
+                psi.cpu.some_avg10,
+                psi.memory.some_avg10,
+                psi.memory.full_avg10,
+                psi.io.some_avg10,
+                psi.io.full_avg10,
+            )?;
+        }
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]

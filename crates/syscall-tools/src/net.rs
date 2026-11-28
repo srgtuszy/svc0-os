@@ -1,4 +1,5 @@
-//! Network interface enumeration, `ioctl` link control, `rtnetlink` setup, and rollback probes.
+//! Network interface enumeration, `ioctl` link control, `rtnetlink` setup, DHCPv4 bootstrap,
+//! `/etc` resolver/identity initialization, and rollback probes.
 
 use std::collections::HashMap;
 use std::ffi::CStr;
@@ -6,13 +7,68 @@ use std::fs;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use abi_contract::NetInterfaceInfo;
 use futures::TryStreamExt;
 use rtnetlink::packet_route::address::AddressAttribute;
 use rtnetlink::packet_route::link::{LinkAttribute, LinkFlags, LinkMessage};
 use rtnetlink::{new_connection, AddressMessageBuilder, RouteMessageBuilder};
+
+use crate::dhcp::{self, DhcpLease};
+
+/// Strict boot-time DHCPv4 wait ceiling so `x86_64` KVM cold boot stays well under 400 ms.
+const BOOT_DHCP_TIMEOUT: Duration = Duration::from_millis(75);
+/// Per-attempt DHCPv4 timeout once physical carrier comes online in the background watcher.
+const BG_DHCP_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Carrier poll cadence for Raspberry Pi 5 / physical Gigabit PHY link negotiation.
+const BG_DHCP_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Maximum background carrier poll iterations (~60 s) so air-gapped VMs don't spin forever.
+const BG_DHCP_MAX_POLLS: usize = 240;
+
+const QEMU_FALLBACK_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
+const QEMU_FALLBACK_GW: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
+const QEMU_FALLBACK_DNS: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 3);
+const PUBLIC_FALLBACK_DNS: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
+
+static REAL_DHCP_ACQUIRED: AtomicBool = AtomicBool::new(false);
+static DHCP_WATCHER_SPAWNED: AtomicBool = AtomicBool::new(false);
+
+fn learned_gateways() -> &'static Mutex<HashMap<String, Ipv4Addr>> {
+    static MAP: OnceLock<Mutex<HashMap<String, Ipv4Addr>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn learned_dns_servers() -> &'static Mutex<Vec<Ipv4Addr>> {
+    static DNS: OnceLock<Mutex<Vec<Ipv4Addr>>> = OnceLock::new();
+    DNS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn record_learned_gateway(iface: &str, gw: Ipv4Addr) {
+    if let Ok(mut guard) = learned_gateways().lock() {
+        guard.insert(iface.to_string(), gw);
+    }
+}
+
+fn get_learned_gateway(iface: &str) -> Option<Ipv4Addr> {
+    learned_gateways()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(iface).copied())
+}
+
+fn record_learned_dns(servers: &[Ipv4Addr]) {
+    if servers.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = learned_dns_servers().lock() {
+        *guard = servers.to_vec();
+    }
+}
 
 /// Run an async `rtnetlink` future safely whether called inside or outside a Tokio runtime.
 fn run_rtnetlink<F, T>(fut: F) -> Result<T, String>
@@ -122,6 +178,32 @@ fn read_sysfs_u64(path: &Path) -> Option<u64> {
     }
 }
 
+/// Choose the primary non-loopback Ethernet interface (`eth0`, `end0`, or first `en*`).
+pub fn select_primary_ethernet_name<S: AsRef<str>>(names: &[S]) -> Option<String> {
+    for preferred in ["eth0", "end0"] {
+        if names.iter().any(|n| n.as_ref() == preferred) {
+            return Some(preferred.to_string());
+        }
+    }
+    let mut en_candidates: Vec<&str> = names
+        .iter()
+        .map(|n| n.as_ref())
+        .filter(|n| *n != "lo" && n.starts_with("en"))
+        .collect();
+    en_candidates.sort_unstable();
+    en_candidates.first().map(|s| (*s).to_string())
+}
+
+/// Auto-detect primary non-loopback Ethernet interface from `/sys/class/net`.
+pub fn detect_primary_ethernet() -> Option<String> {
+    let entries = fs::read_dir("/sys/class/net").ok()?;
+    let names: Vec<String> = entries
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    select_primary_ethernet_name(&names)
+}
+
 pub fn list_net_interfaces() -> Result<Vec<NetInterfaceInfo>, String> {
     let ipv4_map = collect_ipv4_addrs();
     let proc_dev = fs::read_to_string("/proc/net/dev")
@@ -216,7 +298,10 @@ fn apply_link_state(iface: &str, up: bool, mtu: Option<u32>) -> Result<(), Strin
 
     if let Some(new_mtu) = mtu {
         if new_mtu < 68 || new_mtu > i32::MAX as u32 {
-            return Err(format!("MTU {new_mtu} out of valid kernel bounds (68..={})", i32::MAX));
+            return Err(format!(
+                "MTU {new_mtu} out of valid kernel bounds (68..={})",
+                i32::MAX
+            ));
         }
         let mut ifr = make_ifreq(iface)?;
         ifr.ifr_ifru.ifru_mtu = new_mtu as libc::c_int;
@@ -308,10 +393,19 @@ pub fn restore_net_interface(
     };
     apply_link_state(iface, was_up, mtu_to_apply)?;
 
-    let restore_qemu_default_route =
-        was_up && iface == "eth0" && ipv4_addrs.iter().any(|a| a.starts_with("10.0.2.15/"));
+    let default_gw_to_restore = if was_up && !ipv4_addrs.is_empty() {
+        if let Some(gw) = get_learned_gateway(iface) {
+            Some(gw)
+        } else if iface == "eth0" && ipv4_addrs.iter().any(|a| a.starts_with("10.0.2.15/")) {
+            Some(QEMU_FALLBACK_GW)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
-    if !ipv4_addrs.is_empty() || restore_qemu_default_route {
+    if !ipv4_addrs.is_empty() || default_gw_to_restore.is_some() {
         let iface_owned = iface.to_string();
         let addrs_owned = ipv4_addrs.to_vec();
         run_rtnetlink(async move {
@@ -341,13 +435,12 @@ pub fn restore_net_interface(
                     .build();
                 let mut req = handle.address().add(idx, IpAddr::V4(ip), prefix).replace();
                 *req.message_mut() = msg;
-                req.execute()
-                    .await
-                    .map_err(|e| format!("rtnetlink restore addr {cidr} on {iface_owned} failed: {e}"))?;
+                req.execute().await.map_err(|e| {
+                    format!("rtnetlink restore addr {cidr} on {iface_owned} failed: {e}")
+                })?;
             }
 
-            if restore_qemu_default_route {
-                let gw = Ipv4Addr::new(10, 0, 2, 2);
+            if let Some(gw) = default_gw_to_restore {
                 let route_msg = RouteMessageBuilder::<Ipv4Addr>::new()
                     .destination_prefix(Ipv4Addr::UNSPECIFIED, 0)
                     .gateway(gw)
@@ -397,12 +490,29 @@ async fn ensure_ipv4_address(
         .index(index)
         .address(ip, prefix)
         .build();
-    let mut req = handle.address().add(index, IpAddr::V4(ip), prefix);
+    let mut req = handle.address().add(index, IpAddr::V4(ip), prefix).replace();
     *req.message_mut() = msg;
     match req.execute().await {
         Ok(()) => Ok(()),
         Err(e) if is_netlink_eexist(&e) => Ok(()),
         Err(e) => Err(format!("rtnetlink addr add {ip}/{prefix} failed: {e}")),
+    }
+}
+
+async fn ensure_default_route(
+    handle: &rtnetlink::Handle,
+    index: u32,
+    gw: Ipv4Addr,
+) -> Result<(), String> {
+    let route_msg = RouteMessageBuilder::<Ipv4Addr>::new()
+        .destination_prefix(Ipv4Addr::UNSPECIFIED, 0)
+        .gateway(gw)
+        .output_interface(index)
+        .build();
+    match handle.route().add(route_msg).replace().execute().await {
+        Ok(()) => Ok(()),
+        Err(e) if is_netlink_eexist(&e) => Ok(()),
+        Err(e) => Err(format!("rtnetlink default route via {gw} failed: {e}")),
     }
 }
 
@@ -439,17 +549,192 @@ async fn link_has_ipv4(handle: &rtnetlink::Handle, index: u32) -> Result<bool, S
     Ok(false)
 }
 
-/// Bring up loopback (`127.0.0.1/8`) and configure QEMU user-net defaults on `eth0` (`10.0.2.15/24`,
-/// gateway `10.0.2.2`) purely via `rtnetlink` when `eth0` exists without an IPv4 address.
+fn write_file_mode_0644(path: &Path, content: &str) -> std::io::Result<()> {
+    fs::write(path, content.as_bytes())?;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
+    Ok(())
+}
+
+fn write_if_missing_or_empty(path: &Path, content: &str) -> std::io::Result<()> {
+    let needs_init = match fs::metadata(path) {
+        Ok(m) => m.len() == 0,
+        Err(_) => true,
+    };
+    if needs_init {
+        write_file_mode_0644(path, content)?;
+    }
+    Ok(())
+}
+
+/// Testable helper initializing `/etc/{resolv.conf,hosts,passwd,group}` relative to `root`.
+pub fn ensure_etc_network_files_at(root: &Path, dns_servers: &[Ipv4Addr]) -> Result<(), String> {
+    let etc_dir = root.join("etc");
+    fs::create_dir_all(&etc_dir)
+        .map_err(|e| format!("failed to create {}: {e}", etc_dir.display()))?;
+
+    let mut nameservers: Vec<Ipv4Addr> = Vec::new();
+    for &ip in dns_servers {
+        if !ip.is_unspecified() && !nameservers.contains(&ip) {
+            nameservers.push(ip);
+        }
+    }
+    if !nameservers.contains(&PUBLIC_FALLBACK_DNS) {
+        nameservers.push(PUBLIC_FALLBACK_DNS);
+    }
+
+    let mut resolv = String::new();
+    for ip in &nameservers {
+        resolv.push_str(&format!("nameserver {ip}\n"));
+    }
+    write_file_mode_0644(&etc_dir.join("resolv.conf"), &resolv)
+        .map_err(|e| format!("failed writing resolv.conf: {e}"))?;
+
+    let hosts = "127.0.0.1 localhost svc0\n::1 localhost ip6-localhost ip6-loopback\n";
+    write_if_missing_or_empty(&etc_dir.join("hosts"), hosts)
+        .map_err(|e| format!("failed writing hosts: {e}"))?;
+
+    let passwd = concat!(
+        "root:x:0:0:root:/root:/sbin/nologin\n",
+        "nobody:x:65534:65534:nobody:/nonexistent:/sbin/nologin\n"
+    );
+    write_if_missing_or_empty(&etc_dir.join("passwd"), passwd)
+        .map_err(|e| format!("failed writing passwd: {e}"))?;
+
+    let group = "root:x:0:\nnobody:x:65534:\n";
+    write_if_missing_or_empty(&etc_dir.join("group"), group)
+        .map_err(|e| format!("failed writing group: {e}"))?;
+
+    Ok(())
+}
+
+/// Best-effort initialization of `/etc/resolv.conf`, `/etc/hosts`, `/etc/passwd`, and `/etc/group`.
+/// Never fails if `/` or `/etc` is mounted read-only.
+pub fn ensure_etc_network_files(dns_servers: &[Ipv4Addr]) {
+    let effective_dns: Vec<Ipv4Addr> = if !dns_servers.is_empty() {
+        record_learned_dns(dns_servers);
+        dns_servers.to_vec()
+    } else {
+        learned_dns_servers()
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    };
+    let _ = ensure_etc_network_files_at(Path::new("/"), &effective_dns);
+}
+
+fn apply_background_dhcp_lease(iface: &str, lease: &DhcpLease) -> Result<(), String> {
+    let iface_owned = iface.to_string();
+    let lease_cloned = lease.clone();
+    run_rtnetlink(async move {
+        let (conn, handle, _) =
+            new_connection().map_err(|e| format!("rtnetlink init failed: {e}"))?;
+        tokio::spawn(conn);
+
+        let mut links = handle
+            .link()
+            .get()
+            .match_name(iface_owned.clone())
+            .execute();
+        let Some(link) = links
+            .try_next()
+            .await
+            .map_err(|e| format!("rtnetlink link get({iface_owned}) failed: {e}"))?
+        else {
+            return Err(format!("interface '{iface_owned}' disappeared"));
+        };
+        let idx = link.header.index;
+
+        ensure_ipv4_address(&handle, idx, lease_cloned.ip, lease_cloned.prefix_len).await?;
+
+        // Remove provisional QEMU 10.0.2.15/24 if a distinct real lease arrived on eth0.
+        if iface_owned == "eth0" && lease_cloned.ip != QEMU_FALLBACK_IP {
+            let mut addrs = handle.address().get().set_link_index_filter(idx).execute();
+            while let Ok(Some(msg)) = addrs.try_next().await {
+                let is_provisional = msg.attributes.iter().any(|attr| {
+                    matches!(attr, AddressAttribute::Address(IpAddr::V4(ip)) if *ip == QEMU_FALLBACK_IP)
+                });
+                if is_provisional {
+                    let _ = handle.address().del(msg).execute().await;
+                }
+            }
+        }
+
+        if let Some(gw) = lease_cloned.gateway {
+            record_learned_gateway(&iface_owned, gw);
+            ensure_default_route(&handle, idx, gw).await?;
+        }
+        Ok(())
+    })?;
+
+    ensure_etc_network_files(&lease.dns_servers);
+    Ok(())
+}
+
+fn iface_carrier_is_up(iface: &str) -> bool {
+    fs::read_to_string(format!("/sys/class/net/{iface}/carrier"))
+        .ok()
+        .is_some_and(|s| s.trim() == "1")
+}
+
+/// Spawn a lightweight background thread watching physical link `carrier` on `eth0`/`end0`/`en*`
+/// when no real DHCPv4 lease was acquired during the 75 ms boot budget (e.g., Raspberry Pi 5 PHY negotiation).
+pub fn spawn_background_dhcp_watcher() {
+    if REAL_DHCP_ACQUIRED.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(iface) = detect_primary_ethernet() else {
+        return;
+    };
+    if DHCP_WATCHER_SPAWNED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    let spawn_res = std::thread::Builder::new()
+        .name("svc0-dhcp-watch".to_string())
+        .spawn(move || {
+            for _ in 0..BG_DHCP_MAX_POLLS {
+                if REAL_DHCP_ACQUIRED.load(Ordering::Acquire) {
+                    break;
+                }
+                if iface_carrier_is_up(&iface) {
+                    if let Ok(lease) = dhcp::request_dhcp_lease(&iface, BG_DHCP_ATTEMPT_TIMEOUT) {
+                        if apply_background_dhcp_lease(&iface, &lease).is_ok() {
+                            REAL_DHCP_ACQUIRED.store(true, Ordering::Release);
+                            eprintln!(
+                                "[net] background DHCPv4 lease acquired on {iface}: {}/{} gw={:?}",
+                                lease.ip, lease.prefix_len, lease.gateway
+                            );
+                            break;
+                        }
+                    }
+                }
+                std::thread::sleep(BG_DHCP_POLL_INTERVAL);
+            }
+            DHCP_WATCHER_SPAWNED.store(false, Ordering::Release);
+        });
+
+    if spawn_res.is_err() {
+        DHCP_WATCHER_SPAWNED.store(false, Ordering::Release);
+    }
+}
+
+/// Bring up loopback (`127.0.0.1/8`), auto-detect the primary Ethernet interface (`eth0`, `end0`,
+/// or `en*`), attempt a fast `< 75 ms` UDP DHCPv4 handshake, apply provisional QEMU fallback on
+/// `eth0` if needed, initialize `/etc` network files, and arm the background carrier watcher.
 pub fn bring_up_default_networking() -> Result<String, String> {
-    run_rtnetlink(async {
+    let mut dns_for_etc: Vec<Ipv4Addr> = Vec::new();
+
+    let (summary, should_watch_carrier) = run_rtnetlink(async {
         let (conn, handle, _) =
             new_connection().map_err(|e| format!("rtnetlink init failed: {e}"))?;
         tokio::spawn(conn);
 
         let mut links = handle.link().get().execute();
         let mut lo_idx: Option<u32> = None;
-        let mut eth0_idx: Option<u32> = None;
+        let mut candidates: Vec<(String, u32)> = Vec::new();
 
         while let Some(link) = links
             .try_next()
@@ -457,17 +742,28 @@ pub fn bring_up_default_networking() -> Result<String, String> {
             .map_err(|e| format!("rtnetlink link dump failed: {e}"))?
         {
             let name = link.attributes.iter().find_map(|attr| match attr {
-                LinkAttribute::IfName(n) => Some(n.as_str()),
+                LinkAttribute::IfName(n) => Some(n.clone()),
                 _ => None,
             });
-            match name {
-                Some("lo") => lo_idx = Some(link.header.index),
-                Some("eth0") => eth0_idx = Some(link.header.index),
-                _ => {}
+            if let Some(n) = name {
+                if n == "lo" {
+                    lo_idx = Some(link.header.index);
+                } else {
+                    candidates.push((n, link.header.index));
+                }
             }
         }
 
+        let candidate_names: Vec<&str> = candidates.iter().map(|(n, _)| n.as_str()).collect();
+        let primary_eth = select_primary_ethernet_name(&candidate_names).and_then(|chosen| {
+            candidates
+                .into_iter()
+                .find(|(n, _)| *n == chosen)
+        });
+
         let mut summary = Vec::new();
+        let mut need_bg_watcher = false;
+        let mut dns_servers: Vec<Ipv4Addr> = Vec::new();
 
         if let Some(lo) = lo_idx {
             ensure_link_up(&handle, lo).await?;
@@ -477,40 +773,82 @@ pub fn bring_up_default_networking() -> Result<String, String> {
             summary.push("lo=absent".to_string());
         }
 
-        if let Some(eth0) = eth0_idx {
-            ensure_link_up(&handle, eth0).await?;
-            if !link_has_ipv4(&handle, eth0).await? {
-                let ip = Ipv4Addr::new(10, 0, 2, 15);
-                let gw = Ipv4Addr::new(10, 0, 2, 2);
-                ensure_ipv4_address(&handle, eth0, ip, 24).await?;
-
-                let route_msg = RouteMessageBuilder::<Ipv4Addr>::new()
-                    .destination_prefix(Ipv4Addr::UNSPECIFIED, 0)
-                    .gateway(gw)
-                    .output_interface(eth0)
-                    .build();
-                match handle.route().add(route_msg).execute().await {
-                    Ok(()) => {}
-                    Err(e) if is_netlink_eexist(&e) => {}
-                    Err(e) => {
-                        return Err(format!("rtnetlink default route via {gw} failed: {e}"));
+        if let Some((iface_name, iface_idx)) = primary_eth {
+            ensure_link_up(&handle, iface_idx).await?;
+            if !link_has_ipv4(&handle, iface_idx).await? {
+                match dhcp::request_dhcp_lease(&iface_name, BOOT_DHCP_TIMEOUT) {
+                    Ok(lease) => {
+                        ensure_ipv4_address(&handle, iface_idx, lease.ip, lease.prefix_len).await?;
+                        if let Some(gw) = lease.gateway {
+                            record_learned_gateway(&iface_name, gw);
+                            ensure_default_route(&handle, iface_idx, gw).await?;
+                        }
+                        dns_servers = lease.dns_servers;
+                        REAL_DHCP_ACQUIRED.store(true, Ordering::Release);
+                        let gw_str = lease
+                            .gateway
+                            .map(|g| format!(" gw={g}"))
+                            .unwrap_or_default();
+                        summary.push(format!(
+                            "{iface_name}={}/{}{gw_str} UP (dhcp)",
+                            lease.ip, lease.prefix_len
+                        ));
+                    }
+                    Err(_) => {
+                        REAL_DHCP_ACQUIRED.store(false, Ordering::Release);
+                        need_bg_watcher = true;
+                        if iface_name == "eth0" {
+                            ensure_ipv4_address(&handle, iface_idx, QEMU_FALLBACK_IP, 24).await?;
+                            ensure_default_route(&handle, iface_idx, QEMU_FALLBACK_GW).await?;
+                            dns_servers = vec![QEMU_FALLBACK_DNS];
+                            summary.push(
+                                "eth0=10.0.2.15/24 gw=10.0.2.2 UP (provisional)".to_string(),
+                            );
+                        } else {
+                            summary.push(format!("{iface_name}=UP (awaiting carrier/DHCP)"));
+                        }
                     }
                 }
-                summary.push("eth0=10.0.2.15/24 gw=10.0.2.2 UP".to_string());
             } else {
-                summary.push("eth0=UP (existing IPv4 retained)".to_string());
+                REAL_DHCP_ACQUIRED.store(true, Ordering::Release);
+                summary.push(format!("{iface_name}=UP (existing IPv4 retained)"));
             }
         } else {
             summary.push("eth0=absent".to_string());
         }
 
-        Ok(summary.join("; "))
+        Ok((summary.join("; "), need_bg_watcher, dns_servers))
     })
+    .map(|(s, watch, dns)| {
+        dns_for_etc = dns;
+        (s, watch)
+    })?;
+
+    ensure_etc_network_files(&dns_for_etc);
+    if should_watch_carrier {
+        spawn_background_dhcp_watcher();
+    }
+
+    Ok(summary)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn make_temp_root(tag: &str) -> std::path::PathBuf {
+        let id = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "svc0-net-test-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp root");
+        dir
+    }
 
     #[test]
     fn parses_proc_net_dev_counters() {
@@ -533,6 +871,55 @@ Inter-|   Receive                                                |  Transmit
         );
         assert!(parse_ipv4_cidr("10.0.2.15/33").is_err());
         assert!(parse_ipv4_cidr("10.0.2.15").is_err());
+    }
+
+    #[test]
+    fn selects_primary_ethernet_in_priority_order() {
+        assert_eq!(
+            select_primary_ethernet_name(&["lo", "enp3s0", "end0", "eth0"]),
+            Some("eth0".to_string())
+        );
+        assert_eq!(
+            select_primary_ethernet_name(&["lo", "enp3s0", "end0"]),
+            Some("end0".to_string())
+        );
+        assert_eq!(
+            select_primary_ethernet_name(&["lo", "wlan0", "enp2s0", "eno1"]),
+            Some("eno1".to_string())
+        );
+        assert_eq!(select_primary_ethernet_name(&["lo", "wlan0"]), None);
+    }
+
+    #[test]
+    fn ensures_etc_network_files_with_nologin_and_dns_fallback() {
+        let root = make_temp_root("etc-bootstrap");
+        ensure_etc_network_files_at(&root, &[Ipv4Addr::new(10, 0, 2, 3)]).expect("bootstrap /etc");
+
+        let resolv = fs::read_to_string(root.join("etc/resolv.conf")).expect("resolv.conf");
+        assert_eq!(resolv, "nameserver 10.0.2.3\nnameserver 1.1.1.1\n");
+
+        let hosts = fs::read_to_string(root.join("etc/hosts")).expect("hosts");
+        assert!(hosts.contains("127.0.0.1 localhost svc0"));
+
+        let passwd = fs::read_to_string(root.join("etc/passwd")).expect("passwd");
+        assert!(passwd.contains("root:x:0:0:root:/root:/sbin/nologin"));
+        assert!(passwd.contains("nobody:x:65534:65534:nobody:/nonexistent:/sbin/nologin"));
+        assert!(!passwd.contains("/bin/sh"));
+
+        let group = fs::read_to_string(root.join("etc/group")).expect("group");
+        assert!(group.contains("root:x:0:"));
+        assert!(group.contains("nobody:x:65534:"));
+
+        // Read-only directory must fail cleanly in `_at` and never panic in public helper.
+        let ro_root = make_temp_root("etc-readonly");
+        fs::set_permissions(&ro_root, fs::Permissions::from_mode(0o555)).expect("chmod 0555");
+        if !rustix::process::geteuid().is_root() {
+            assert!(ensure_etc_network_files_at(&ro_root, &[]).is_err());
+        }
+        ensure_etc_network_files(&[Ipv4Addr::new(10, 0, 2, 3)]);
+        let _ = fs::set_permissions(&ro_root, fs::Permissions::from_mode(0o755));
+        let _ = fs::remove_dir_all(&ro_root);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

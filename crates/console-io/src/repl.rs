@@ -1995,22 +1995,16 @@ mod tests {
         fn retrieve_top_k(
             &self,
             query: &str,
-            _history: &[ConversationTurn],
-            _recent_events: &[KernelEvent],
+            history: &[ConversationTurn],
+            recent_events: &[KernelEvent],
             k: usize,
         ) -> Vec<PluginSpec> {
             self.retrieved_queries
                 .lock()
                 .unwrap()
                 .push(query.to_string());
-            self.specs
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|s| s.enabled)
-                .take(k)
-                .cloned()
-                .collect()
+            let guard = self.specs.lock().unwrap();
+            plugin_registry::TopKPluginRetriever::retrieve(&guard, query, history, recent_events, k)
         }
 
         fn resolve_call(&self, call: &abi_contract::PluginCall) -> Result<SysAdminTool, String> {
@@ -2325,8 +2319,8 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|c| c.contains(&"fw_flush".to_string())),
-            "Top-K candidates must be forwarded to infer_agent_step_with_plugins"
+                .any(|c| c.contains(&"kill_process".to_string())),
+            "Top-K candidates for Turn 1 must include kill_process"
         );
         assert!(
             repl.history().iter().any(|t| {
@@ -2339,6 +2333,14 @@ mod tests {
         // Turn 2 (interactive): Destructive InvokePlugin asks [y/N] and displays plugin name!
         repl.set_auto_approve(false);
         let t2 = repl.handle_line("flush the firewall table");
+        assert!(
+            llm.seen_candidates
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.contains(&"fw_flush".to_string())),
+            "Top-K candidates for Turn 2 must include fw_flush"
+        );
         assert!(
             t2.output
                 .contains("[gemma] fw_flush(table=\"filter\") (9 tok, 120 ms, 75.0 tok/s)\n"),

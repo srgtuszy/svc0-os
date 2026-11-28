@@ -1,10 +1,10 @@
 //! Tier-0 fast-path `!` command parser (`< 0.1 ms`, zero LLM involvement).
 
 use abi_contract::{
-    BenchOptions, BenchScope, ChaosKind, CpuGovernor, RebootMode, ServiceAction, SignalKind,
-    SysAdminTool, MAX_PROCESS_ROWS,
+    BenchOptions, BenchScope, ChaosKind, CpuGovernor, PluginCall, PluginFilter, RebootMode,
+    ServiceAction, SignalKind, SysAdminTool, MAX_PROCESS_ROWS,
 };
-use script_engine::{parse_gpio_cli, parse_i2c_cli};
+use script_engine::{parse_gpio_cli, parse_i2c_cli, parse_plugin_call_tokens};
 
 /// Action requested by `!auto [on|off]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +59,17 @@ pub enum ScriptCliCommand {
     },
 }
 
+/// Subcommands for `!plugin` managing core and Alpine-packaged tool plugins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginCliCommand {
+    List { filter: PluginFilter },
+    Info { name: String },
+    Enable { name: String },
+    Disable { name: String },
+    Reload,
+    Call { call: PluginCall },
+}
+
 /// Parsed Tier-0 command dispatched directly in-process without LLM inference.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Tier0Command {
@@ -66,6 +77,8 @@ pub enum Tier0Command {
     Ping,
     Tool(SysAdminTool),
     Script(ScriptCliCommand),
+    Plugin(PluginCliCommand),
+    DynamicAlias { alias: String, rest: String },
     ProveNoShell,
     Chaos(ChaosKind),
     Auto(AutoModeAction),
@@ -137,6 +150,7 @@ pub fn parse_tier0_command(line: &str) -> Option<Result<Tier0Command, String>> {
         "!gpio" => parse_gpio_cli(rest).map(Tier0Command::Tool),
         "!i2c" => parse_i2c_cli(rest).map(Tier0Command::Tool),
         "!script" => parse_script_cli(rest).map(Tier0Command::Script),
+        "!plugin" => parse_plugin_cli(rest).map(Tier0Command::Plugin),
         "!prove-noshell" => expect_no_args(cmd, rest, Tier0Command::ProveNoShell),
         "!chaos" => parse_chaos(rest).map(Tier0Command::Chaos),
         "!auto" => parse_auto(rest).map(Tier0Command::Auto),
@@ -148,7 +162,16 @@ pub fn parse_tier0_command(line: &str) -> Option<Result<Tier0Command, String>> {
         "!clear" => expect_no_args(cmd, rest, Tier0Command::Clear),
         "!reboot" => expect_no_args(cmd, rest, Tier0Command::Shutdown(RebootMode::Restart)),
         "!poweroff" => expect_no_args(cmd, rest, Tier0Command::Shutdown(RebootMode::PowerOff)),
-        other => Err(format!("unknown Tier-0 command '{other}' (try !help)")),
+        other => {
+            if is_valid_dynamic_alias(other) {
+                Ok(Tier0Command::DynamicAlias {
+                    alias: other.to_string(),
+                    rest: rest.to_string(),
+                })
+            } else {
+                Err(format!("unknown Tier-0 command '{other}' (try !help)"))
+            }
+        }
     };
 
     Some(res)
@@ -188,6 +211,8 @@ pub fn help_text() -> &'static str {
         "                                      Raspberry Pi 5 I2C sensor scan & register I/O\n",
         "  !script <list|show|check|run|compile|save-history|enable|disable|logs> ...\n",
         "                                      Run, compile, or schedule .svc0 IoT scripts\n",
+        "  !plugin <list [--core|--pkg]|info <n>|enable <n>|disable <n>|reload|call <n> [k=v ...]>\n",
+        "                                      Inspect, toggle, reload, or invoke tool plugins\n",
         "  !history | !clear                   Inspect or clear session conversation turns\n",
         "  !prove-noshell                      Prove seccomp execve(sh) -> EPERM\n",
         "  !chaos <memhog [mb]|netdrop|stop>   Inject/stop synthetic kernel faults\n",
@@ -856,6 +881,87 @@ fn parse_bench(rest: &str) -> Result<Tier0Command, String> {
 
     Ok(Tier0Command::Bench { opts, json })
 }
+
+fn is_valid_dynamic_alias(cmd: &str) -> bool {
+    let Some(suffix) = cmd.strip_prefix('!') else {
+        return false;
+    };
+    !suffix.is_empty()
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+fn parse_plugin_cli(rest: &str) -> Result<PluginCliCommand, String> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return Ok(PluginCliCommand::List {
+            filter: PluginFilter::All,
+        });
+    }
+    let (sub, tail) = match trimmed.split_once(char::is_whitespace) {
+        Some((s, t)) => (s, t.trim()),
+        None => (trimmed, ""),
+    };
+    match sub.to_ascii_lowercase().as_str() {
+        "list" => match tail {
+            "" => Ok(PluginCliCommand::List {
+                filter: PluginFilter::All,
+            }),
+            "--core" => Ok(PluginCliCommand::List {
+                filter: PluginFilter::Core,
+            }),
+            "--pkg" | "--package" => Ok(PluginCliCommand::List {
+                filter: PluginFilter::Package,
+            }),
+            _ => Err("usage: !plugin list [--core|--pkg]".to_string()),
+        },
+        "info" => {
+            let parts: Vec<&str> = tail.split_whitespace().collect();
+            if parts.len() != 1 {
+                return Err("usage: !plugin info <name>".to_string());
+            }
+            Ok(PluginCliCommand::Info {
+                name: parts[0].to_string(),
+            })
+        }
+        "enable" => {
+            let parts: Vec<&str> = tail.split_whitespace().collect();
+            if parts.len() != 1 {
+                return Err("usage: !plugin enable <name>".to_string());
+            }
+            Ok(PluginCliCommand::Enable {
+                name: parts[0].to_string(),
+            })
+        }
+        "disable" => {
+            let parts: Vec<&str> = tail.split_whitespace().collect();
+            if parts.len() != 1 {
+                return Err("usage: !plugin disable <name>".to_string());
+            }
+            Ok(PluginCliCommand::Disable {
+                name: parts[0].to_string(),
+            })
+        }
+        "reload" => {
+            if !tail.is_empty() {
+                return Err("usage: !plugin reload".to_string());
+            }
+            Ok(PluginCliCommand::Reload)
+        }
+        "call" => {
+            let (name, args_rest) = match tail.split_once(char::is_whitespace) {
+                Some((n, r)) => (n, r.trim()),
+                None => (tail, ""),
+            };
+            let call = parse_plugin_call_tokens(name, args_rest)?;
+            Ok(PluginCliCommand::Call { call })
+        }
+        other => Err(format!(
+            "unknown !plugin subcommand '{other}' (expected list, info, enable, disable, reload, or call)"
+        )),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1228,7 +1334,15 @@ mod tests {
 
     #[test]
     fn rejects_malformed_tier0_commands() {
-        assert!(matches!(parse_tier0_command("!unknown"), Some(Err(_))));
+        assert_eq!(
+            parse_tier0_command("!unknown"),
+            Some(Ok(Tier0Command::DynamicAlias {
+                alias: "!unknown".into(),
+                rest: String::new(),
+            }))
+        );
+        assert!(matches!(parse_tier0_command("!"), Some(Err(_))));
+        assert!(matches!(parse_tier0_command("!UNKNOWN"), Some(Err(_))));
         assert!(matches!(parse_tier0_command("!ps 0"), Some(Err(_))));
         assert!(matches!(parse_tier0_command("!ps abc"), Some(Err(_))));
         assert!(matches!(parse_tier0_command("!gov turbo"), Some(Err(_))));
@@ -1263,5 +1377,85 @@ mod tests {
         assert!(matches!(parse_tier0_command("!write /etc/app.conf"), Some(Err(_))));
         assert!(matches!(parse_tier0_command("!history extra"), Some(Err(_))));
         assert!(matches!(parse_tier0_command("!clear extra"), Some(Err(_))));
+        assert!(matches!(parse_tier0_command("!plugin bogus"), Some(Err(_))));
+        assert!(matches!(parse_tier0_command("!plugin list --bogus"), Some(Err(_))));
+        assert!(matches!(parse_tier0_command("!plugin info"), Some(Err(_))));
+        assert!(matches!(parse_tier0_command("!plugin call"), Some(Err(_))));
+    }
+
+    #[test]
+    fn parses_plugin_cli_and_dynamic_tier0_aliases() {
+        use abi_contract::PluginValue;
+
+        assert!(help_text().contains("!plugin"));
+        assert_eq!(
+            parse_tier0_command("!plugin"),
+            Some(Ok(Tier0Command::Plugin(PluginCliCommand::List {
+                filter: PluginFilter::All
+            })))
+        );
+        assert_eq!(
+            parse_tier0_command("!plugin list --core"),
+            Some(Ok(Tier0Command::Plugin(PluginCliCommand::List {
+                filter: PluginFilter::Core
+            })))
+        );
+        assert_eq!(
+            parse_tier0_command("!plugin list --pkg"),
+            Some(Ok(Tier0Command::Plugin(PluginCliCommand::List {
+                filter: PluginFilter::Package
+            })))
+        );
+        assert_eq!(
+            parse_tier0_command("!plugin info get_memory_stats"),
+            Some(Ok(Tier0Command::Plugin(PluginCliCommand::Info {
+                name: "get_memory_stats".into()
+            })))
+        );
+        assert_eq!(
+            parse_tier0_command("!plugin enable ntp_sync"),
+            Some(Ok(Tier0Command::Plugin(PluginCliCommand::Enable {
+                name: "ntp_sync".into()
+            })))
+        );
+        assert_eq!(
+            parse_tier0_command("!plugin disable ntp_sync"),
+            Some(Ok(Tier0Command::Plugin(PluginCliCommand::Disable {
+                name: "ntp_sync".into()
+            })))
+        );
+        assert_eq!(
+            parse_tier0_command("!plugin reload"),
+            Some(Ok(Tier0Command::Plugin(PluginCliCommand::Reload)))
+        );
+
+        let parsed_call = parse_tier0_command(
+            r#"!plugin call ntp_sync msg="hello world" args=["a","b"] burst=true retries=42 iface=eth0"#,
+        );
+        match parsed_call {
+            Some(Ok(Tier0Command::Plugin(PluginCliCommand::Call { call }))) => {
+                assert_eq!(call.name, "ntp_sync");
+                assert_eq!(
+                    call.args.get("msg"),
+                    Some(&PluginValue::Str("hello world".into()))
+                );
+                assert_eq!(
+                    call.args.get("args"),
+                    Some(&PluginValue::StrList(vec!["a".into(), "b".into()]))
+                );
+                assert_eq!(call.args.get("burst"), Some(&PluginValue::Bool(true)));
+                assert_eq!(call.args.get("retries"), Some(&PluginValue::Uint(42)));
+                assert_eq!(call.args.get("iface"), Some(&PluginValue::Str("eth0".into())));
+            }
+            other => panic!("unexpected parse result: {other:?}"),
+        }
+
+        assert_eq!(
+            parse_tier0_command("!ntp pool.ntp.org"),
+            Some(Ok(Tier0Command::DynamicAlias {
+                alias: "!ntp".into(),
+                rest: "pool.ntp.org".into(),
+            }))
+        );
     }
 }

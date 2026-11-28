@@ -7,14 +7,18 @@ use std::time::Instant;
 
 use abi_contract::{
     AgentDecision, ConversationTurn, GuardedExecutionOutcome, KernelEvent, LlmConstrainedEngine,
-    ReflexController, SysAdminTool, SyscallExecutor, SystemControl, ToolOutput, ToolResult,
-    TurnRole,
+    PluginExecSpec, PluginHost, PluginSource, PluginSpec, PluginSummary, ReflexController,
+    SysAdminTool, SyscallExecutor, SystemControl, ToolOutput, ToolResult, ToolSafetyClass,
+    TurnRole, DEFAULT_TOP_K_PLUGINS,
 };
-use script_engine::{RunOptions, ScriptEngine, ScriptEngineConfig, ScriptRunOutcome};
+use plugin_registry::PluginRegistry;
+use script_engine::{
+    parse_plugin_alias_args, RunOptions, ScriptEngine, ScriptEngineConfig, ScriptRunOutcome,
+};
 
 use crate::tier0::{
-    help_text, parse_tier0_command, AutoModeAction, ModelControlAction, ScriptCliCommand,
-    Tier0Command,
+    help_text, parse_tier0_command, AutoModeAction, ModelControlAction, PluginCliCommand,
+    ScriptCliCommand, Tier0Command,
 };
 
 /// Maximum number of [`ConversationTurn`] entries retained per REPL session.
@@ -31,6 +35,7 @@ pub struct ConsoleContext {
     pub reflex: Arc<dyn ReflexController>,
     pub system_control: Arc<dyn SystemControl>,
     pub script_engine: Arc<ScriptEngine>,
+    pub plugin_host: Arc<dyn PluginHost>,
 }
 
 impl ConsoleContext {
@@ -58,12 +63,32 @@ impl ConsoleContext {
         system_control: Arc<dyn SystemControl>,
         script_engine: Arc<ScriptEngine>,
     ) -> Self {
+        Self::with_plugins(
+            syscall_executor,
+            llm_engine,
+            reflex,
+            system_control,
+            script_engine,
+            Arc::new(PluginRegistry::with_core_plugins()),
+        )
+    }
+
+    /// Construct a [`ConsoleContext`] with explicit shared [`ScriptEngine`] and [`PluginHost`].
+    pub fn with_plugins(
+        syscall_executor: Arc<dyn SyscallExecutor>,
+        llm_engine: Arc<dyn LlmConstrainedEngine>,
+        reflex: Arc<dyn ReflexController>,
+        system_control: Arc<dyn SystemControl>,
+        script_engine: Arc<ScriptEngine>,
+        plugin_host: Arc<dyn PluginHost>,
+    ) -> Self {
         Self {
             syscall_executor,
             llm_engine,
             reflex,
             system_control,
             script_engine,
+            plugin_host,
         }
     }
 }
@@ -119,7 +144,7 @@ impl ReplOutcome {
 struct PendingConfirmation {
     tool: SysAdminTool,
     /// Present when the pending confirmation originated from a Tier-1 conversational turn.
-    tier1_tool_json: Option<String>,
+    tier1_tool_call: Option<String>,
 }
 
 /// Stateful per-connection REPL session tracking pending `[y/N]` destructive confirmations,
@@ -199,21 +224,21 @@ impl ReplSession {
             if trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes") {
                 return self.confirm_pending_tool(pending, &mut on_stream);
             }
-            if let Some(tool_json) = pending.tier1_tool_json {
+            if let Some(tool_call) = pending.tier1_tool_call {
                 self.push_turn(ConversationTurn {
                     role: TurnRole::ToolCall,
-                    content: tool_json,
+                    content: tool_call,
                 });
                 self.push_turn(ConversationTurn {
                     role: TurnRole::ToolResult,
-                    content: format!("cancelled by operator: {}", pending.tool.name()),
+                    content: format!("cancelled by operator: {}", pending.tool.display_name()),
                 });
                 self.push_turn(ConversationTurn {
                     role: TurnRole::Assistant,
-                    content: format!("Cancelled pending {}.", pending.tool.name()),
+                    content: format!("Cancelled pending {}.", pending.tool.display_name()),
                 });
             }
-            let msg = format!("[safety] cancelled pending {}\n", pending.tool.name());
+            let msg = format!("[safety] cancelled pending {}\n", pending.tool.display_name());
             on_stream(&msg);
             return ReplOutcome::text(msg);
         }
@@ -239,8 +264,9 @@ impl ReplSession {
             self.ctx.syscall_executor.as_ref(),
             true,
         );
+        self.maybe_sync_plugins_after_pkg(&pending.tool, &outcome);
 
-        let Some(tool_json) = pending.tier1_tool_json else {
+        let Some(tool_call) = pending.tier1_tool_call else {
             let text = self.format_guarded_outcome(outcome, None);
             if !text.is_empty() {
                 on_stream(&text);
@@ -255,7 +281,7 @@ impl ReplSession {
                 emit(&mut out, on_stream, &rendered);
                 self.push_turn(ConversationTurn {
                     role: TurnRole::ToolCall,
-                    content: tool_json,
+                    content: tool_call,
                 });
                 self.push_turn(ConversationTurn {
                     role: TurnRole::ToolResult,
@@ -276,7 +302,7 @@ impl ReplSession {
                 emit(&mut out, on_stream, &rendered);
                 self.push_turn(ConversationTurn {
                     role: TurnRole::ToolCall,
-                    content: tool_json,
+                    content: tool_call,
                 });
                 self.push_turn(ConversationTurn {
                     role: TurnRole::ToolResult,
@@ -286,11 +312,11 @@ impl ReplSession {
                 self.append_streamed_reply(&events, &mut out, on_stream);
             }
             GuardedExecutionOutcome::Rejected(reason) => {
-                let rendered = format!("[rejected] {}: {reason}\n", pending.tool.name());
+                let rendered = format!("[rejected] {}: {reason}\n", pending.tool.display_name());
                 emit(&mut out, on_stream, &rendered);
                 self.push_turn(ConversationTurn {
                     role: TurnRole::ToolCall,
-                    content: tool_json,
+                    content: tool_call,
                 });
                 self.push_turn(ConversationTurn {
                     role: TurnRole::ToolResult,
@@ -300,7 +326,7 @@ impl ReplSession {
             GuardedExecutionOutcome::ConfirmationRequired { tool, prompt } => {
                 self.pending_confirmation = Some(PendingConfirmation {
                     tool,
-                    tier1_tool_json: Some(tool_json),
+                    tier1_tool_call: Some(tool_call),
                 });
                 let rendered = format!("[safety] {prompt}\n");
                 emit(&mut out, on_stream, &rendered);
@@ -332,13 +358,14 @@ impl ReplSession {
                 verbose,
                 auto_cache_lockfile: false,
             };
-            return match self.ctx.script_engine.run_script_streaming(
+            return match self.ctx.script_engine.run_script_streaming_with_plugins(
                 &target,
                 &opts,
                 self.ctx.syscall_executor.as_ref(),
                 self.ctx.llm_engine.as_ref(),
                 self.ctx.reflex.as_ref(),
                 Some(self.ctx.system_control.as_ref()),
+                Some(self.ctx.plugin_host.as_ref()),
                 &mut *on_stream,
             ) {
                 ScriptRunOutcome::Completed(rep) => ReplOutcome::text(rep.transcript),
@@ -363,6 +390,22 @@ impl ReplSession {
         match cmd {
             Tier0Command::Help => ReplOutcome::text(help_text()),
             Tier0Command::Script(sub) => self.handle_script_subcommand(sub, started),
+            Tier0Command::Plugin(sub) => self.handle_plugin_subcommand(sub, started),
+            Tier0Command::DynamicAlias { alias, rest } => {
+                let Some(spec) = self.ctx.plugin_host.resolve_tier0_alias(&alias) else {
+                    return ReplOutcome::text(format!(
+                        "[tier0] unknown Tier-0 command '{alias}' (try !help)\n"
+                    ));
+                };
+                let call = match parse_plugin_alias_args(&spec, &rest) {
+                    Ok(c) => c,
+                    Err(err) => return ReplOutcome::text(format!("[tier0] {err}\n")),
+                };
+                match self.ctx.plugin_host.resolve_call(&call) {
+                    Ok(tool) => self.execute_tier0_tool(tool, started),
+                    Err(err) => ReplOutcome::text(format!("[err] {alias}: {err}\n")),
+                }
+            }
             Tier0Command::Ping => {
                 let pid = std::process::id();
                 let uptime_ms = read_uptime_ms();
@@ -504,17 +547,102 @@ impl ReplSession {
                     Err(err) => ReplOutcome::text(format!("[svc0] shutdown error: {err}\n")),
                 }
             }
-            Tier0Command::Tool(tool) => {
-                let auto = self.auto_approve;
-                let outcome = self.ctx.reflex.execute_guarded(
-                    &tool,
-                    self.ctx.syscall_executor.as_ref(),
-                    auto,
+            Tier0Command::Tool(tool) => self.execute_tier0_tool(tool, started),
+        }
+    }
+
+    fn execute_tier0_tool(&mut self, tool: SysAdminTool, started: Instant) -> ReplOutcome {
+        let auto = self.auto_approve;
+        let outcome = self.ctx.reflex.execute_guarded(
+            &tool,
+            self.ctx.syscall_executor.as_ref(),
+            auto,
+        );
+        self.maybe_sync_plugins_after_pkg(&tool, &outcome);
+        let elapsed_us = started.elapsed().as_micros();
+        let body = self.format_guarded_outcome(outcome, None);
+        ReplOutcome::text(format!("[tier0] {elapsed_us} us\n{body}"))
+    }
+
+    fn maybe_sync_plugins_after_pkg(
+        &self,
+        tool: &SysAdminTool,
+        outcome: &GuardedExecutionOutcome,
+    ) {
+        if matches!(outcome, GuardedExecutionOutcome::Executed(res) if res.ok)
+            && matches!(
+                tool,
+                SysAdminTool::InstallPackage { .. } | SysAdminTool::RemovePackage { .. }
+            )
+        {
+            let _ = self.ctx.plugin_host.reload_external_plugins();
+        }
+    }
+
+    fn handle_plugin_subcommand(
+        &mut self,
+        sub: PluginCliCommand,
+        started: Instant,
+    ) -> ReplOutcome {
+        match sub {
+            PluginCliCommand::List { filter } => {
+                let specs = self.ctx.plugin_host.list_plugins(filter);
+                let summaries: Vec<PluginSummary> =
+                    specs.iter().map(PluginSpec::to_summary).collect();
+                let elapsed = started.elapsed().as_micros() as u64;
+                let list_tool = SysAdminTool::InvokePlugin {
+                    plugin: "plugin_list".to_string(),
+                    args: Default::default(),
+                    safety: ToolSafetyClass::ReadOnly,
+                };
+                let res = ToolResult::success(
+                    &list_tool,
+                    elapsed,
+                    ToolOutput::PluginList(summaries),
                 );
-                let elapsed_us = started.elapsed().as_micros();
-                let body = self.format_guarded_outcome(outcome, None);
-                ReplOutcome::text(format!("[tier0] {elapsed_us} us\n{body}"))
+                ReplOutcome::text(format!("[tier0] {elapsed} us\n{res}"))
             }
+            PluginCliCommand::Info { name } => {
+                let Some(spec) = self.ctx.plugin_host.get_plugin(&name) else {
+                    return ReplOutcome::text(format!(
+                        "[err] plugin info: plugin '{name}' not found\n"
+                    ));
+                };
+                ReplOutcome::text(format_plugin_info(&spec))
+            }
+            PluginCliCommand::Enable { name } => {
+                match self.ctx.plugin_host.set_plugin_enabled(&name, true) {
+                    Ok(spec) => ReplOutcome::text(format!(
+                        "[plugin] plugin '{}' enabled\n",
+                        spec.name
+                    )),
+                    Err(err) => ReplOutcome::text(format!("[err] plugin enable: {err}\n")),
+                }
+            }
+            PluginCliCommand::Disable { name } => {
+                match self.ctx.plugin_host.set_plugin_enabled(&name, false) {
+                    Ok(spec) => ReplOutcome::text(format!(
+                        "[plugin] plugin '{}' disabled\n",
+                        spec.name
+                    )),
+                    Err(err) => ReplOutcome::text(format!("[err] plugin disable: {err}\n")),
+                }
+            }
+            PluginCliCommand::Reload => {
+                match self.ctx.plugin_host.reload_external_plugins() {
+                    Ok(n) => ReplOutcome::text(format!(
+                        "[plugin] reloaded {n} verified external package plugin(s)\n"
+                    )),
+                    Err(err) => ReplOutcome::text(format!("[err] plugin reload: {err}\n")),
+                }
+            }
+            PluginCliCommand::Call { call } => match self.ctx.plugin_host.resolve_call(&call) {
+                Ok(tool) => self.execute_tier0_tool(tool, started),
+                Err(err) => ReplOutcome::text(format!(
+                    "[err] plugin call '{}': {err}\n",
+                    call.name
+                )),
+            },
         }
     }
 
@@ -574,11 +702,12 @@ impl ReplSession {
                 }
             }
             ScriptCliCommand::Compile { target, args } => {
-                match self.ctx.script_engine.compile_script(
+                match self.ctx.script_engine.compile_script_with_plugins(
                     &target,
                     &args,
                     self.ctx.llm_engine.as_ref(),
                     self.ctx.reflex.as_ref(),
+                    Some(self.ctx.plugin_host.as_ref()),
                 ) {
                     Ok(msg) => ReplOutcome::text(format!("{msg}\n")),
                     Err(err) => ReplOutcome::text(format!("[err] script compile: {err}\n")),
@@ -637,13 +766,14 @@ impl ReplSession {
                     verbose,
                     auto_cache_lockfile: false,
                 };
-                match self.ctx.script_engine.run_script_streaming(
+                match self.ctx.script_engine.run_script_streaming_with_plugins(
                     &target,
                     &opts,
                     self.ctx.syscall_executor.as_ref(),
                     self.ctx.llm_engine.as_ref(),
                     self.ctx.reflex.as_ref(),
                     Some(self.ctx.system_control.as_ref()),
+                    Some(self.ctx.plugin_host.as_ref()),
                     |_| {},
                 ) {
                     ScriptRunOutcome::Completed(rep) => ReplOutcome::text(rep.transcript),
@@ -668,11 +798,18 @@ impl ReplSession {
 
         for step in 0..MAX_REACT_STEPS {
             let history_vec: Vec<ConversationTurn> = self.history.iter().cloned().collect();
-            let step_out = match self
-                .ctx
-                .llm_engine
-                .infer_agent_step(&history_vec, &events, step)
-            {
+            let candidates = self.ctx.plugin_host.retrieve_top_k(
+                input,
+                &history_vec,
+                &events,
+                DEFAULT_TOP_K_PLUGINS,
+            );
+            let step_out = match self.ctx.llm_engine.infer_agent_step_with_plugins(
+                &history_vec,
+                &events,
+                step,
+                &candidates,
+            ) {
                 Ok(s) => s,
                 Err(err) => {
                     if step == 0
@@ -692,10 +829,9 @@ impl ReplSession {
             match step_out.decision {
                 AgentDecision::Reply => break,
                 AgentDecision::Tool { tool } => {
-                    let tool_json =
-                        serde_json::to_string(&tool).unwrap_or(step_out.raw_json);
+                    let tool_call = tool.format_pythonic();
                     let header = format!(
-                        "[gemma] {tool_json} ({} tok, {} ms, {:.1} tok/s)\n",
+                        "[gemma] {tool_call} ({} tok, {} ms, {:.1} tok/s)\n",
                         step_out.generated_tokens,
                         step_out.elapsed_ms,
                         step_out.tokens_per_sec
@@ -708,6 +844,7 @@ impl ReplSession {
                         self.ctx.syscall_executor.as_ref(),
                         auto,
                     );
+                    self.maybe_sync_plugins_after_pkg(&tool, &guarded);
 
                     match guarded {
                         GuardedExecutionOutcome::ConfirmationRequired {
@@ -716,18 +853,18 @@ impl ReplSession {
                         } => {
                             self.pending_confirmation = Some(PendingConfirmation {
                                 tool: pending_tool,
-                                tier1_tool_json: Some(tool_json),
+                                tier1_tool_call: Some(tool_call),
                             });
                             let safety = format!("[safety] {prompt}\n");
                             emit(&mut out, on_stream, &safety);
                             return ReplOutcome::text(out);
                         }
                         GuardedExecutionOutcome::Rejected(reason) => {
-                            let rej = format!("[rejected] {}: {reason}\n", tool.name());
+                            let rej = format!("[rejected] {}: {reason}\n", tool.display_name());
                             emit(&mut out, on_stream, &rej);
                             self.push_turn(ConversationTurn {
                                 role: TurnRole::ToolCall,
-                                content: tool_json,
+                                content: tool_call,
                             });
                             self.push_turn(ConversationTurn {
                                 role: TurnRole::ToolResult,
@@ -741,7 +878,7 @@ impl ReplSession {
                             let ok = res.ok;
                             self.push_turn(ConversationTurn {
                                 role: TurnRole::ToolCall,
-                                content: tool_json,
+                                content: tool_call,
                             });
                             self.push_turn(ConversationTurn {
                                 role: TurnRole::ToolResult,
@@ -763,7 +900,7 @@ impl ReplSession {
                             emit(&mut out, on_stream, &rendered);
                             self.push_turn(ConversationTurn {
                                 role: TurnRole::ToolCall,
-                                content: tool_json,
+                                content: tool_call,
                             });
                             self.push_turn(ConversationTurn {
                                 role: TurnRole::ToolResult,
@@ -881,7 +1018,7 @@ impl ReplSession {
     fn format_guarded_outcome(
         &mut self,
         outcome: GuardedExecutionOutcome,
-        tier1_tool_json: Option<String>,
+        tier1_tool_call: Option<String>,
     ) -> String {
         match outcome {
             GuardedExecutionOutcome::Executed(res) => res.to_string(),
@@ -898,7 +1035,7 @@ impl ReplSession {
             GuardedExecutionOutcome::ConfirmationRequired { tool, prompt } => {
                 self.pending_confirmation = Some(PendingConfirmation {
                     tool,
-                    tier1_tool_json,
+                    tier1_tool_call,
                 });
                 format!("[safety] {prompt}\n")
             }
@@ -907,6 +1044,70 @@ impl ReplSession {
             }
         }
     }
+}
+
+fn format_plugin_info(spec: &PluginSpec) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "[plugin] {}", spec.format_compact_signature());
+    let src_detail = match &spec.source {
+        PluginSource::Core { category } => format!("core/{category}"),
+        PluginSource::Package {
+            package,
+            manifest_path,
+            sha256_verified,
+        } => format!(
+            "apk/{package} (manifest={manifest_path}, sha256_verified={sha256_verified})"
+        ),
+    };
+    let alias = spec.tier0_alias.as_deref().unwrap_or("-");
+    let _ = writeln!(
+        out,
+        "  source={src_detail} safety={:?} enabled={} alias={alias} timeout={}ms",
+        spec.safety, spec.enabled, spec.timeout_ms
+    );
+    if !spec.keywords.is_empty() {
+        let _ = writeln!(out, "  keywords={}", spec.keywords.join(", "));
+    }
+    if spec.params.is_empty() {
+        let _ = writeln!(out, "  params=(none)");
+    } else {
+        let _ = writeln!(out, "  params:");
+        for p in &spec.params {
+            let req = if p.required { "required" } else { "optional" };
+            let desc = if p.description.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", p.description)
+            };
+            let _ = writeln!(
+                out,
+                "    - {}: {} ({req}){desc}",
+                p.name,
+                p.ty.compact_label()
+            );
+        }
+    }
+    let exec_desc = match &spec.exec {
+        PluginExecSpec::CoreInProcess => "core_in_process".to_string(),
+        PluginExecSpec::Argv {
+            binary,
+            args_template,
+            snapshot_files,
+            probe_service,
+        } => format!(
+            "argv binary={binary} args={args_template:?} snapshot_files={snapshot_files:?} probe={probe_service:?}"
+        ),
+        PluginExecSpec::Stdio {
+            binary,
+            snapshot_files,
+            probe_service,
+        } => format!(
+            "stdio binary={binary} snapshot_files={snapshot_files:?} probe={probe_service:?}"
+        ),
+        PluginExecSpec::Script { script_path } => format!("script path={script_path}"),
+    };
+    let _ = writeln!(out, "  @exec={exec_desc}");
+    out
 }
 
 fn emit<F: FnMut(&str)>(out: &mut String, on_stream: &mut F, chunk: &str) {
@@ -1715,5 +1916,460 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    struct MockPluginHost {
+        specs: Mutex<Vec<PluginSpec>>,
+        reload_count: std::sync::atomic::AtomicUsize,
+        retrieved_queries: Mutex<Vec<String>>,
+    }
+
+    impl MockPluginHost {
+        fn new(specs: Vec<PluginSpec>) -> Self {
+            Self {
+                specs: Mutex::new(specs),
+                reload_count: std::sync::atomic::AtomicUsize::new(0),
+                retrieved_queries: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl PluginHost for MockPluginHost {
+        fn list_plugins(&self, filter: abi_contract::PluginFilter) -> Vec<PluginSpec> {
+            self.specs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|s| match filter {
+                    abi_contract::PluginFilter::All => true,
+                    abi_contract::PluginFilter::Core => {
+                        matches!(s.source, PluginSource::Core { .. })
+                    }
+                    abi_contract::PluginFilter::Package => {
+                        matches!(s.source, PluginSource::Package { .. })
+                    }
+                })
+                .cloned()
+                .collect()
+        }
+
+        fn get_plugin(&self, name: &str) -> Option<PluginSpec> {
+            self.specs
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|s| s.name == name)
+                .cloned()
+        }
+
+        fn resolve_tier0_alias(&self, bang_cmd: &str) -> Option<PluginSpec> {
+            self.specs
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|s| s.enabled && s.tier0_alias.as_deref() == Some(bang_cmd))
+                .cloned()
+        }
+
+        fn set_plugin_enabled(&self, name: &str, enabled: bool) -> Result<PluginSpec, String> {
+            let mut guard = self.specs.lock().unwrap();
+            let spec = guard
+                .iter_mut()
+                .find(|s| s.name == name)
+                .ok_or_else(|| format!("plugin '{name}' not found"))?;
+            spec.enabled = enabled;
+            Ok(spec.clone())
+        }
+
+        fn reload_external_plugins(&self) -> Result<usize, String> {
+            self.reload_count.fetch_add(1, Ordering::SeqCst);
+            Ok(self
+                .specs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|s| matches!(s.source, PluginSource::Package { .. }))
+                .count())
+        }
+
+        fn retrieve_top_k(
+            &self,
+            query: &str,
+            _history: &[ConversationTurn],
+            _recent_events: &[KernelEvent],
+            k: usize,
+        ) -> Vec<PluginSpec> {
+            self.retrieved_queries
+                .lock()
+                .unwrap()
+                .push(query.to_string());
+            self.specs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|s| s.enabled)
+                .take(k)
+                .cloned()
+                .collect()
+        }
+
+        fn resolve_call(&self, call: &abi_contract::PluginCall) -> Result<SysAdminTool, String> {
+            let guard = self.specs.lock().unwrap();
+            let spec = guard
+                .iter()
+                .find(|s| s.name == call.name)
+                .ok_or_else(|| format!("unknown plugin '{}'", call.name))?;
+            if !spec.enabled {
+                return Err(format!("plugin '{}' is currently disabled", call.name));
+            }
+            spec.validate_call(call)?;
+            let ext_safety =
+                matches!(spec.source, PluginSource::Package { .. }).then_some(spec.safety);
+            SysAdminTool::from_plugin_call(call, ext_safety)
+        }
+    }
+
+    struct TopKCapturingLlm {
+        steps: Mutex<VecDeque<AgentDecision>>,
+        seen_candidates: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl TopKCapturingLlm {
+        fn new(steps: Vec<AgentDecision>) -> Self {
+            Self {
+                steps: Mutex::new(steps.into_iter().collect()),
+                seen_candidates: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl LlmConstrainedEngine for TopKCapturingLlm {
+        fn infer_tool(
+            &self,
+            _user_prompt: &str,
+            _recent_events: &[KernelEvent],
+        ) -> Result<abi_contract::LlmInferenceOutcome, String> {
+            unreachable!("ReAct loop calls infer_agent_step_with_plugins")
+        }
+
+        fn infer_agent_step_with_plugins(
+            &self,
+            _history: &[ConversationTurn],
+            _recent_events: &[KernelEvent],
+            _step_index: usize,
+            candidate_plugins: &[PluginSpec],
+        ) -> Result<AgentStepOutcome, String> {
+            self.seen_candidates
+                .lock()
+                .unwrap()
+                .push(candidate_plugins.iter().map(|p| p.name.clone()).collect());
+            let decision = self
+                .steps
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(AgentDecision::Reply);
+            Ok(AgentStepOutcome {
+                raw_json: decision.format_pythonic(),
+                decision,
+                generated_tokens: 9,
+                elapsed_ms: 120,
+                tokens_per_sec: 75.0,
+            })
+        }
+
+        fn model_info(&self) -> ModelRuntimeInfo {
+            ModelRuntimeInfo {
+                loaded: true,
+                arch: "gemma4".into(),
+                model_path: "/models/gemma4.gguf".into(),
+                quantized_format: "Q4_0".into(),
+                pinned_idle_cpus: vec![0, 1],
+                system_kv_tokens: 120,
+            }
+        }
+    }
+
+    fn make_pkg_plugin(
+        name: &str,
+        alias: Option<&str>,
+        safety: ToolSafetyClass,
+        params: Vec<abi_contract::PluginParamSpec>,
+    ) -> PluginSpec {
+        PluginSpec {
+            name: name.to_string(),
+            summary: format!("Plugin {name}"),
+            keywords: vec![name.to_string()],
+            safety,
+            params,
+            tier0_alias: alias.map(str::to_string),
+            timeout_ms: 2_000,
+            enabled: true,
+            source: PluginSource::Package {
+                package: "edge-tools".into(),
+                manifest_path: format!("/usr/lib/svc0/plugins/{name}.plugin"),
+                sha256_verified: true,
+            },
+            exec: PluginExecSpec::Argv {
+                binary: "edge-ctl".into(),
+                args_template: Vec::new(),
+                snapshot_files: Vec::new(),
+                probe_service: None,
+            },
+        }
+    }
+
+    #[test]
+    fn plugin_cli_dynamic_alias_disabled_rejection_unknown_cmd_and_autosync() {
+        let mut specs = plugin_registry::core_plugin_specs();
+        specs.push(make_pkg_plugin(
+            "ntp_probe",
+            Some("!ntp"),
+            ToolSafetyClass::ReadOnly,
+            vec![abi_contract::PluginParamSpec {
+                name: "server".into(),
+                ty: abi_contract::ParamType::Str {
+                    constraint: abi_contract::StringConstraint::PrintableAscii {
+                        min_len: 1,
+                        max_len: 64,
+                    },
+                },
+                required: true,
+                description: "NTP host".into(),
+            }],
+        ));
+        specs.push(make_pkg_plugin(
+            "fw_flush",
+            None,
+            ToolSafetyClass::Destructive,
+            vec![abi_contract::PluginParamSpec {
+                name: "table".into(),
+                ty: abi_contract::ParamType::Str {
+                    constraint: abi_contract::StringConstraint::Identifier {
+                        max_len: 16,
+                        allow_dot_plus: false,
+                        exclude_shells: true,
+                    },
+                },
+                required: true,
+                description: "nft table".into(),
+            }],
+        ));
+
+        let host = Arc::new(MockPluginHost::new(specs));
+        let exec = Arc::new(MockSyscallExecutor::new());
+        let llm = Arc::new(MockLlmEngine::new(SysAdminTool::GetMemoryStats));
+        let reflex = Arc::new(MockReflexController::new());
+        let sys = Arc::new(MockSystemControl::new());
+        let script_engine = Arc::new(ScriptEngine::new(ScriptEngineConfig::default()));
+
+        let ctx = Arc::new(ConsoleContext::with_plugins(
+            exec.clone(),
+            llm,
+            reflex,
+            sys,
+            script_engine,
+            host.clone(),
+        ));
+        let mut repl = ReplSession::new(ctx);
+
+        // !plugin list / --core / --pkg
+        let list_all = repl.handle_line("!plugin list");
+        assert_eq!(list_all.exit_code(), 0);
+        assert!(list_all.output.contains("[ok] plugin_list"));
+        assert!(list_all.output.contains("ntp_probe"));
+        assert!(list_all.output.contains("get_memory_stats"));
+
+        let list_pkg = repl.handle_line("!plugin list --pkg");
+        assert!(list_pkg.output.contains("ntp_probe"));
+        assert!(!list_pkg.output.contains("get_memory_stats"));
+
+        let list_core = repl.handle_line("!plugin list --core");
+        assert!(list_core.output.contains("get_memory_stats"));
+        assert!(!list_core.output.contains("ntp_probe"));
+
+        // !plugin info (found & missing)
+        let info_ok = repl.handle_line("!plugin info ntp_probe");
+        assert_eq!(info_ok.exit_code(), 0);
+        assert!(info_ok.output.contains("[plugin] ntp_probe(server: str[..64])"));
+        assert!(info_ok.output.contains("alias=!ntp"));
+        assert!(info_ok.output.contains("@exec=argv"));
+
+        let info_miss = repl.handle_line("!plugin info nonexistent");
+        assert_eq!(info_miss.exit_code(), 1);
+        assert_eq!(
+            info_miss.output,
+            "[err] plugin info: plugin 'nonexistent' not found\n"
+        );
+
+        // !plugin reload
+        let reload = repl.handle_line("!plugin reload");
+        assert_eq!(reload.exit_code(), 0);
+        assert_eq!(
+            reload.output,
+            "[plugin] reloaded 2 verified external package plugin(s)\n"
+        );
+
+        // !plugin call & dynamic @tier0 alias (single positional + key=val)
+        let call_res = repl.handle_line(r#"!plugin call ntp_probe server="time.google.com""#);
+        assert_eq!(call_res.exit_code(), 0, "{}", call_res.output);
+        assert!(call_res.output.contains("[ok] ntp_probe"));
+
+        let alias_pos = repl.handle_line("!ntp pool.ntp.org");
+        assert_eq!(alias_pos.exit_code(), 0, "{}", alias_pos.output);
+        assert!(alias_pos.output.contains("[ok] ntp_probe"));
+
+        let alias_kv = repl.handle_line("!ntp server=1.1.1.1");
+        assert_eq!(alias_kv.exit_code(), 0, "{}", alias_kv.output);
+
+        // Disable plugin -> rejected via both !plugin call and dynamic !alias
+        let dis = repl.handle_line("!plugin disable ntp_probe");
+        assert_eq!(dis.exit_code(), 0);
+        assert_eq!(dis.output, "[plugin] plugin 'ntp_probe' disabled\n");
+
+        let call_dis = repl.handle_line("!plugin call ntp_probe server=pool.ntp.org");
+        assert_eq!(call_dis.exit_code(), 1);
+        assert!(call_dis.output.contains("currently disabled"));
+
+        let alias_dis = repl.handle_line("!ntp pool.ntp.org");
+        assert_eq!(alias_dis.exit_code(), 1);
+        assert_eq!(
+            alias_dis.output,
+            "[tier0] unknown Tier-0 command '!ntp' (try !help)\n"
+        );
+
+        // Re-enable works
+        let en = repl.handle_line("!plugin enable ntp_probe");
+        assert_eq!(en.exit_code(), 0);
+        assert_eq!(en.output, "[plugin] plugin 'ntp_probe' enabled\n");
+        assert_eq!(repl.handle_line("!ntp pool.ntp.org").exit_code(), 0);
+
+        // Unknown !cmd preserves exact legacy message and exit_code() == 1
+        let unk = repl.handle_line("!does-not-exist");
+        assert_eq!(unk.exit_code(), 1);
+        assert_eq!(
+            unk.output,
+            "[tier0] unknown Tier-0 command '!does-not-exist' (try !help)\n"
+        );
+
+        // Auto-sync hook fires on InstallPackage and confirmed RemovePackage
+        let before_sync = host.reload_count.load(Ordering::SeqCst);
+        let inst = repl.handle_line("!pkg install chrony");
+        assert_eq!(inst.exit_code(), 0);
+        assert_eq!(host.reload_count.load(Ordering::SeqCst), before_sync + 1);
+
+        let rm_prompt = repl.handle_line("!pkg remove chrony");
+        assert!(rm_prompt.output.contains("[safety]"));
+        assert_eq!(host.reload_count.load(Ordering::SeqCst), before_sync + 1);
+        let rm_ok = repl.handle_line("y");
+        assert_eq!(rm_ok.exit_code(), 0);
+        assert_eq!(host.reload_count.load(Ordering::SeqCst), before_sync + 2);
+    }
+
+    #[test]
+    fn tier1_topk_pythonic_trace_and_destructive_invoke_plugin_confirmation() {
+        let mut specs = plugin_registry::core_plugin_specs();
+        specs.push(make_pkg_plugin(
+            "fw_flush",
+            None,
+            ToolSafetyClass::Destructive,
+            vec![],
+        ));
+        let host = Arc::new(MockPluginHost::new(specs));
+        let exec = Arc::new(MockSyscallExecutor::new());
+        let reflex = Arc::new(MockReflexController::new());
+        let sys = Arc::new(MockSystemControl::new());
+        let script_engine = Arc::new(ScriptEngine::new(ScriptEngineConfig::default()));
+
+        let mut args = std::collections::BTreeMap::new();
+        args.insert("table".into(), abi_contract::PluginValue::Str("filter".into()));
+        let llm = Arc::new(TopKCapturingLlm::new(vec![
+            AgentDecision::Tool {
+                tool: SysAdminTool::KillProcess {
+                    pid: 4242,
+                    signal: SignalKind::SIGTERM,
+                },
+            },
+            AgentDecision::Reply,
+            AgentDecision::Tool {
+                tool: SysAdminTool::InvokePlugin {
+                    plugin: "fw_flush".into(),
+                    args,
+                    safety: ToolSafetyClass::Destructive,
+                },
+            },
+        ]));
+
+        let ctx = Arc::new(ConsoleContext::with_plugins(
+            exec.clone(),
+            llm.clone(),
+            reflex,
+            sys,
+            script_engine,
+            host.clone(),
+        ));
+        let mut repl = ReplSession::new(ctx);
+        repl.set_auto_approve(true);
+
+        // Turn 1 (auto-approved): verifies Top-K retrieval, Pythonic [gemma] trace, and history!
+        let t1 = repl.handle_line("kill pid 4242 cleanly");
+        assert!(
+            t1.output
+                .contains("[gemma] kill_process(pid=4242, signal=\"SIGTERM\") (9 tok, 120 ms, 75.0 tok/s)\n"),
+            "{}",
+            t1.output
+        );
+        assert!(!t1.output.contains("{\"tool\":"), "{}", t1.output);
+        assert!(
+            llm.seen_candidates
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.contains(&"fw_flush".to_string())),
+            "Top-K candidates must be forwarded to infer_agent_step_with_plugins"
+        );
+        assert!(
+            repl.history().iter().any(|t| {
+                t.role == TurnRole::ToolCall
+                    && t.content == "kill_process(pid=4242, signal=\"SIGTERM\")"
+            }),
+            "ToolCall history must be Pythonic"
+        );
+
+        // Turn 2 (interactive): Destructive InvokePlugin asks [y/N] and displays plugin name!
+        repl.set_auto_approve(false);
+        let t2 = repl.handle_line("flush the firewall table");
+        assert!(
+            t2.output
+                .contains("[gemma] fw_flush(table=\"filter\") (9 tok, 120 ms, 75.0 tok/s)\n"),
+            "{}",
+            t2.output
+        );
+        assert!(t2.output.contains("[safety]"), "{}", t2.output);
+        assert!(repl.has_pending_confirmation());
+
+        // Cancel first to verify display_name() in cancel message
+        let cancel = repl.handle_line("n");
+        assert_eq!(cancel.output, "[safety] cancelled pending fw_flush\n");
+        assert!(!repl.has_pending_confirmation());
+
+        // Re-propose and confirm with 'y'
+        *llm.steps.lock().unwrap() = VecDeque::from(vec![AgentDecision::Tool {
+            tool: SysAdminTool::InvokePlugin {
+                plugin: "fw_flush".into(),
+                args: std::collections::BTreeMap::new(),
+                safety: ToolSafetyClass::Destructive,
+            },
+        }]);
+        let _t3 = repl.handle_line("flush the firewall table again");
+        assert!(repl.has_pending_confirmation());
+        let ok = repl.handle_line("y");
+        assert!(!repl.has_pending_confirmation());
+        assert!(ok.output.contains("[ok] fw_flush"), "{}", ok.output);
+        assert!(ok.output.contains("[reply] "), "{}", ok.output);
+        assert!(repl
+            .history()
+            .iter()
+            .any(|t| t.role == TurnRole::ToolCall && t.content == "fw_flush()"));
     }
 }

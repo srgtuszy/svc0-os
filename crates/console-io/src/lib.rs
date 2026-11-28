@@ -15,7 +15,7 @@ pub use ssh::{
 };
 pub use tier0::{
     help_text, parse_tier0_command, parse_tier0_shortcut, AutoModeAction, ModelControlAction,
-    ScriptCliCommand, Tier0Command,
+    PluginCliCommand, ScriptCliCommand, Tier0Command,
 };
 pub use uart::{
     detect_serial_device, ensure_console_stdio, format_boot_banner, read_bounded_line,

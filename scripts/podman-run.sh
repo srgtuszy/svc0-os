@@ -8,9 +8,18 @@ fi
 
 IMAGE="${SVC0_BUILDER_IMAGE:-localhost/svc0-builder:latest}"
 REPO_ROOT="$(git -C "$(dirname "${BASH_SOURCE[0]}")/.." rev-parse --show-toplevel)"
+COMMON_GIT_DIR="$(git -C "$REPO_ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
 WORK_DIR="$(pwd)"
 
 mkdir -p "$HOME/.cargo/registry" "$HOME/.cargo/git" "$REPO_ROOT/artifacts"
+
+EXTRA_MOUNTS=()
+if [[ -n "$COMMON_GIT_DIR" ]]; then
+    MAIN_REPO_ROOT="$(cd "$COMMON_GIT_DIR/.." && pwd)"
+    if [[ "$MAIN_REPO_ROOT" != "$REPO_ROOT" && -d "$MAIN_REPO_ROOT" ]]; then
+        EXTRA_MOUNTS+=(-v "$MAIN_REPO_ROOT:$MAIN_REPO_ROOT")
+    fi
+fi
 
 KVM_ARGS=()
 if [[ -e /dev/kvm ]]; then
@@ -79,6 +88,7 @@ exec podman run --rm \
     -v "$HOME/.cargo/registry:$HOME/.cargo/registry" \
     -v "$HOME/.cargo/git:$HOME/.cargo/git" \
     -v "$REPO_ROOT:$REPO_ROOT" \
+    "${EXTRA_MOUNTS[@]}" \
     -w "$WORK_DIR" \
     "$IMAGE" \
     "$@"

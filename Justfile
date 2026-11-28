@@ -64,3 +64,23 @@ rpi5-kernel:
 # Build rootless flashable Raspberry Pi 5 SD/NVMe image (default profile: gemma3-1b)
 rpi5-image profile="gemma3-1b": build rpi5-kernel (models profile)
     ./scripts/podman-run.sh ./scripts/mk-rpi5-image.sh {{profile}}
+
+# Run full-OS local KVM benchmark (CPU, Memory RssAnon/RssFile, Disk I/O, split TTFT/decode tok/s)
+bench profile="tiny" *flags="": build
+    ./scripts/podman-run.sh python3 ./scripts/bench.py --qemu x86_64 --profile {{profile}} --quiet {{flags}}
+
+# Sweep all locally cached GGUF model profiles side-by-side on this machine
+bench-matrix *flags="": build
+    ./scripts/podman-run.sh python3 ./scripts/bench.py --matrix --quiet {{flags}}
+
+# Simulate Raspberry Pi 5 hardware envelope locally (4x Cortex-A76, 4G RAM, sd|nvme I/O profile)
+bench-rpi5-sim profile="tiny" storage="sd" *flags="": build
+    ./scripts/podman-run.sh python3 ./scripts/bench.py --rpi5-sim --profile {{profile}} --storage {{storage}} --quiet {{flags}}
+
+# Benchmark a live Raspberry Pi 5 over SSH (works with both upgraded /init and unmodified v0.2.0)
+bench-rpi target *flags="":
+    python3 ./scripts/bench.py --ssh {{target}} {{flags}}
+
+# Compare two saved benchmark JSON runs side-by-side
+bench-compare base cand:
+    python3 ./scripts/bench.py --compare {{base}} {{cand}}

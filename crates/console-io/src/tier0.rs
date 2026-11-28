@@ -1,7 +1,8 @@
 //! Tier-0 fast-path `!` command parser (`< 0.1 ms`, zero LLM involvement).
 
 use abi_contract::{
-    ChaosKind, CpuGovernor, RebootMode, ServiceAction, SignalKind, SysAdminTool, MAX_PROCESS_ROWS,
+    BenchOptions, BenchScope, ChaosKind, CpuGovernor, RebootMode, ServiceAction, SignalKind,
+    SysAdminTool, MAX_PROCESS_ROWS,
 };
 
 /// Action requested by `!auto [on|off]`.
@@ -9,6 +10,14 @@ use abi_contract::{
 pub enum AutoModeAction {
     Toggle,
     Set(bool),
+}
+
+/// Action requested by `!model <status|unload|load>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelControlAction {
+    Status,
+    Unload,
+    Load,
 }
 
 /// Parsed Tier-0 command dispatched directly in-process without LLM inference.
@@ -22,6 +31,8 @@ pub enum Tier0Command {
     Auto(AutoModeAction),
     Events { limit: usize },
     Model,
+    ModelControl(ModelControlAction),
+    Bench { opts: BenchOptions, json: bool },
     History,
     Clear,
     Shutdown(RebootMode),
@@ -88,7 +99,8 @@ pub fn parse_tier0_command(line: &str) -> Option<Result<Tier0Command, String>> {
         "!auto" => parse_auto(rest).map(Tier0Command::Auto),
         "!events" => parse_optional_usize(cmd, rest)
             .map(|limit| Tier0Command::Events { limit: limit.unwrap_or(10) }),
-        "!model" => expect_no_args(cmd, rest, Tier0Command::Model),
+        "!model" => parse_model(rest),
+        "!bench" => parse_bench(rest),
         "!history" => expect_no_args(cmd, rest, Tier0Command::History),
         "!clear" => expect_no_args(cmd, rest, Tier0Command::Clear),
         "!reboot" => expect_no_args(cmd, rest, Tier0Command::Shutdown(RebootMode::Restart)),
@@ -132,7 +144,9 @@ pub fn help_text() -> &'static str {
         "  !chaos <memhog [mb]|netdrop|stop>   Inject/stop synthetic kernel faults\n",
         "  !auto [on|off]                      Toggle auto-approval for destructive tools\n",
         "  !events [limit]                     Show recent kernel reflex events\n",
-        "  !model                              Show loaded Gemma runtime info\n",
+        "  !model [status|unload|load]         Inspect, unload, or reload Gemma worker\n",
+        "  !bench [all|cpu|mem|disk|llm] [--json] [--quick] [--with-unload]\n",
+        "                                      Run CPU/RAM/Disk/LLM benchmark suite\n",
         "  !reboot | !poweroff                 Sync and reboot/power off\n",
         "Tier-1 conversational ReAct path:\n",
         "  Enter plain English (e.g. 'what is eating RAM?') to invoke multi-step Gemma.\n",
@@ -545,6 +559,111 @@ fn parse_auto(rest: &str) -> Result<AutoModeAction, String> {
     }
 }
 
+fn parse_model(rest: &str) -> Result<Tier0Command, String> {
+    if rest.is_empty() {
+        return Ok(Tier0Command::Model);
+    }
+    let mut parts = rest.split_whitespace();
+    let sub = parts.next().unwrap_or_default();
+    if parts.next().is_some() {
+        return Err("usage: !model [status|unload|load]".to_string());
+    }
+    match sub.to_ascii_lowercase().as_str() {
+        "status" => Ok(Tier0Command::ModelControl(ModelControlAction::Status)),
+        "unload" => Ok(Tier0Command::ModelControl(ModelControlAction::Unload)),
+        "load" | "reload" => Ok(Tier0Command::ModelControl(ModelControlAction::Load)),
+        other => Err(format!(
+            "unknown !model subcommand '{other}' (expected status, unload, or load)"
+        )),
+    }
+}
+
+fn parse_bench(rest: &str) -> Result<Tier0Command, String> {
+    let mut opts = BenchOptions::default();
+    let mut json = false;
+    let mut saw_scope = false;
+    let mut explicit_iters = false;
+    let mut explicit_disk = false;
+
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    let mut idx = 0usize;
+    while idx < parts.len() {
+        let tok = parts[idx];
+        match tok.to_ascii_lowercase().as_str() {
+            "all" | " cpu" | "cpu" | "mem" | "memory" | "footprint" | "disk" | "llm" => {
+                if saw_scope {
+                    return Err(
+                        "usage: !bench [all|cpu|mem|disk|llm] [--json] [--quick] [--with-unload] [--iters <N>] [--disk-mib <M>]"
+                            .to_string(),
+                    );
+                }
+                saw_scope = true;
+                opts.scope = match tok.to_ascii_lowercase().as_str() {
+                    "all" => BenchScope::All,
+                    "cpu" => BenchScope::Cpu,
+                    "mem" | "memory" | "footprint" => BenchScope::Memory,
+                    "disk" => BenchScope::Disk,
+                    "llm" => BenchScope::Llm,
+                    _ => unreachable!(),
+                };
+                idx += 1;
+            }
+            "--json" | "-j" => {
+                json = true;
+                idx += 1;
+            }
+            "--quick" | "-q" => {
+                if !explicit_iters {
+                    opts.iterations = 1;
+                }
+                if !explicit_disk {
+                    opts.disk_mib = 4;
+                }
+                idx += 1;
+            }
+            "--with-unload" | "--unload-delta" => {
+                opts.measure_unload_delta = true;
+                idx += 1;
+            }
+            "--iters" => {
+                let Some(&val) = parts.get(idx + 1) else {
+                    return Err("usage: !bench --iters <1..=10>".to_string());
+                };
+                let n = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --iters value '{val}'"))?;
+                if !(1..=10).contains(&n) {
+                    return Err("invalid --iters value: must be in 1..=10".to_string());
+                }
+                opts.iterations = n;
+                explicit_iters = true;
+                idx += 2;
+            }
+            "--disk-mib" => {
+                let Some(&val) = parts.get(idx + 1) else {
+                    return Err("usage: !bench --disk-mib <1..=64>".to_string());
+                };
+                let m = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --disk-mib value '{val}'"))?;
+                if !(1..=64).contains(&m) {
+                    return Err("invalid --disk-mib value: must be in 1..=64".to_string());
+                }
+                opts.disk_mib = m;
+                explicit_disk = true;
+                idx += 2;
+            }
+            other => {
+                return Err(format!(
+                    "unknown !bench argument '{other}' (usage: !bench [all|cpu|mem|disk|llm] [--json] [--quick] [--with-unload])"
+                ));
+            }
+        }
+    }
+
+    Ok(Tier0Command::Bench { opts, json })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -723,6 +842,37 @@ mod tests {
         assert_eq!(
             parse_tier0_command("!model"),
             Some(Ok(Tier0Command::Model))
+        );
+        assert_eq!(
+            parse_tier0_command("!model status"),
+            Some(Ok(Tier0Command::ModelControl(ModelControlAction::Status)))
+        );
+        assert_eq!(
+            parse_tier0_command("!model unload"),
+            Some(Ok(Tier0Command::ModelControl(ModelControlAction::Unload)))
+        );
+        assert_eq!(
+            parse_tier0_command("!model load"),
+            Some(Ok(Tier0Command::ModelControl(ModelControlAction::Load)))
+        );
+        assert_eq!(
+            parse_tier0_command("!bench"),
+            Some(Ok(Tier0Command::Bench {
+                opts: BenchOptions::default(),
+                json: false,
+            }))
+        );
+        assert_eq!(
+            parse_tier0_command("!bench llm --json --quick --with-unload"),
+            Some(Ok(Tier0Command::Bench {
+                opts: BenchOptions {
+                    scope: BenchScope::Llm,
+                    iterations: 1,
+                    disk_mib: 4,
+                    measure_unload_delta: true,
+                },
+                json: true,
+            }))
         );
         assert_eq!(
             parse_tier0_command("!reboot"),

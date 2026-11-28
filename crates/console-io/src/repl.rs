@@ -10,7 +10,9 @@ use abi_contract::{
     ReflexController, SysAdminTool, SyscallExecutor, SystemControl, TurnRole,
 };
 
-use crate::tier0::{help_text, parse_tier0_command, AutoModeAction, Tier0Command};
+use crate::tier0::{
+    help_text, parse_tier0_command, AutoModeAction, ModelControlAction, Tier0Command,
+};
 
 /// Maximum number of [`ConversationTurn`] entries retained per REPL session.
 pub const MAX_HISTORY_TURNS: usize = 24;
@@ -343,6 +345,72 @@ impl ReplSession {
                     info.system_kv_tokens
                 ))
             }
+            Tier0Command::ModelControl(action) => match action {
+                ModelControlAction::Status => {
+                    let info = self.ctx.llm_engine.model_info();
+                    let state = if info.loaded { "loaded" } else { "unloaded" };
+                    let mut out = format!(
+                        "[model] state={state} arch={} fmt={} path={} cpus={:?} sys_kv_tokens={}\n",
+                        info.arch,
+                        info.quantized_format,
+                        info.model_path,
+                        info.pinned_idle_cpus,
+                        info.system_kv_tokens
+                    );
+                    if let Some(mem) = self.ctx.system_control.inspect_worker_memory() {
+                        let _ = writeln!(
+                            out,
+                            "[model-mem] pid={} RssAnon={} KiB ({:.2} MiB) RssFile={} KiB ({:.2} MiB) Pss={} KiB VmHWM={} KiB oom_score_adj={} seccomp={} sched={} cpus={}",
+                            mem.pid,
+                            mem.rss_anon_kib,
+                            mem.rss_anon_kib as f64 / 1024.0,
+                            mem.rss_file_kib,
+                            mem.rss_file_kib as f64 / 1024.0,
+                            mem.pss_kib,
+                            mem.vm_hwm_kib,
+                            mem.oom_score_adj,
+                            mem.seccomp_mode,
+                            mem.sched_policy,
+                            mem.cpus_allowed,
+                        );
+                    }
+                    ReplOutcome::text(out)
+                }
+                ModelControlAction::Unload => match self.ctx.llm_engine.unload_model() {
+                    Ok(msg) => ReplOutcome::text(format!("[model] {msg}\n")),
+                    Err(err) => ReplOutcome::text(format!("[err] model unload: {err}\n")),
+                },
+                ModelControlAction::Load => match self.ctx.llm_engine.reload_model() {
+                    Ok(m) => ReplOutcome::text(format!(
+                        "[model] state=loaded arch={} fmt={} path={} cpus={:?} sys_kv_tokens={} load_ms={} sys_kv_prefill_ms={}\n",
+                        m.info.arch,
+                        m.info.quantized_format,
+                        m.info.model_path,
+                        m.info.pinned_idle_cpus,
+                        m.info.system_kv_tokens,
+                        m.load_ms,
+                        m.system_kv_prefill_ms,
+                    )),
+                    Err(err) => ReplOutcome::text(format!("[err] model load: {err}\n")),
+                },
+            },
+            Tier0Command::Bench { opts, json } => match self.ctx.system_control.run_benchmark(opts) {
+                Ok(report) => {
+                    if json {
+                        match serde_json::to_string(&report) {
+                            Ok(serialized) => {
+                                ReplOutcome::text(format!("[bench-json] {serialized}\n"))
+                            }
+                            Err(err) => {
+                                ReplOutcome::text(format!("[err] bench serialize: {err}\n"))
+                            }
+                        }
+                    } else {
+                        ReplOutcome::text(format!("{report}"))
+                    }
+                }
+                Err(err) => ReplOutcome::text(format!("[err] bench: {err}\n")),
+            },
             Tier0Command::History => {
                 if self.history.is_empty() {
                     return ReplOutcome::text("[history] (empty)\n");

@@ -13,7 +13,10 @@ pub use ssh::{
     generate_host_key, handle_ssh_connection, load_or_generate_host_key, serve_ssh,
     serve_ssh_on_listener, SshServerConfig,
 };
-pub use tier0::{help_text, parse_tier0_command, parse_tier0_shortcut, AutoModeAction, Tier0Command};
+pub use tier0::{
+    help_text, parse_tier0_command, parse_tier0_shortcut, AutoModeAction, ModelControlAction,
+    Tier0Command,
+};
 pub use uart::{
     detect_serial_device, ensure_console_stdio, format_boot_banner, read_bounded_line,
     run_uart_repl, run_uart_session, BootBannerInfo, ConsoleLineInput, MAX_CONSOLE_LINE_BYTES,

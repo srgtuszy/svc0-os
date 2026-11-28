@@ -1184,6 +1184,7 @@ dependencies = [
  "console-io",
  "critical-section",
  "kernel-reflex",
+ "script-engine",
  "sunset",
  "sunset-async",
  "tokio",

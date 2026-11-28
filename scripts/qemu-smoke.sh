@@ -11,14 +11,15 @@
 #   SVC0_SKIP_STRESS=1    skip tests/*/ standalone verifier stress suites
 set -euo pipefail
 
-REPO_ROOT="$(git -C "$(dirname "${BASH_SOURCE[0]}")/.." rev-parse --show-toplevel)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ARTIFACTS_DIR="$REPO_ROOT/artifacts"
 TARGET_BASE="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+STRESS_TARGET_DIR="${SVC0_STRESS_TARGET_DIR:-${TARGET_BASE}-stress}"
 INITRAMFS_DIR="${SVC0_INITRAMFS_DIR:-$ARTIFACTS_DIR}"
 MAX_BOOT_MS="${SVC0_MAX_BOOT_MS:-400}"
 mkdir -p "$INITRAMFS_DIR"
 
-echo "=== [1/4] Zero-Userland, Zero-C/C++ & Unsafe Audit ==="
+echo "=== [1/5] Zero-Userland, Zero-C/C++ & Unsafe Audit ==="
 if grep -rnE 'std::process::Command|tokio::process::Command|Command::new\(' "$REPO_ROOT/crates" --include='*.rs'; then
     echo "FAIL: Forbidden subprocess execution found in crates/" >&2
     exit 1
@@ -45,7 +46,7 @@ if [[ "${SVC0_SKIP_STRESS:-0}" != "1" ]]; then
     for manifest in "$REPO_ROOT"/tests/*/Cargo.toml; do
         [[ -f "$manifest" ]] || continue
         echo "--- verifier stress suite: ${manifest#"$REPO_ROOT"/} ---"
-        CARGO_TARGET_DIR="$REPO_ROOT/target-verifier-stress" \
+        CARGO_TARGET_DIR="$STRESS_TARGET_DIR" \
             cargo test --offline --manifest-path "$manifest" 2>&1 | grep -E '^test |^test result|panicked|error' 
         if [[ "${PIPESTATUS[0]}" -ne 0 ]]; then
             echo "FAIL: verifier stress suite $manifest" >&2
@@ -66,7 +67,7 @@ if [[ "${SVC0_SMOKE_REPACK:-0}" == "1" ]]; then
     done
 fi
 
-echo "=== [2/4] Static ELF & Single-File initramfs Check ==="
+echo "=== [2/5] Static ELF & Single-File initramfs Check ==="
 for pair in "x86_64-unknown-linux-musl:x86_64:X86-64" "aarch64-unknown-linux-musl:aarch64:AArch64"; do
     IFS=: read -r target arch machine <<< "$pair"
     bin="$TARGET_BASE/$target/release/pid1-init"
@@ -115,7 +116,7 @@ if [[ -f "$ARTIFACTS_DIR/model-tiny.ext4" ]]; then
     DRIVE_MODEL=(-drive "file=$ARTIFACTS_DIR/model-tiny.ext4,format=raw,readonly=on,if=virtio")
 fi
 
-echo "=== [3/4] QEMU x86_64 KVM Boot Smoke ==="
+echo "=== [3/5] QEMU x86_64 KVM Boot Smoke ==="
 X86_EXPECT_ARCH=""
 [[ ${#DRIVE_MODEL[@]} -gt 0 ]] && X86_EXPECT_ARCH="gemma3"
 SVC0_SMOKE_EXPECT_ARCH="$X86_EXPECT_ARCH" run_boot_smoke "x86_64" "$MAX_BOOT_MS" \
@@ -135,7 +136,7 @@ SVC0_SMOKE_EXPECT_ARCH="$X86_EXPECT_ARCH" run_boot_smoke "x86_64" "$MAX_BOOT_MS"
     -watchdog-action reset \
     "${DRIVE_MODEL[@]}"
 
-echo "=== [4/4] QEMU aarch64 TCG Boot Smoke ==="
+echo "=== [4/5] QEMU aarch64 TCG Boot Smoke ==="
 run_boot_smoke "aarch64" 0 \
     qemu-system-aarch64 \
     -M virt \
@@ -152,6 +153,14 @@ run_boot_smoke "aarch64" 0 \
     -device i6300esb \
     -watchdog-action reset \
     "${DRIVE_MODEL[@]}"
+
+if [[ "${SVC0_SKIP_V02_E2E:-0}" != "1" ]]; then
+    echo "=== [5/5] QEMU x86_64 KVM v0.2.0 Persistent OverlayFS + APK + Supervisor + Rollback + Conversational Repl + RPi5 Image ==="
+    CARGO_TARGET_DIR="$TARGET_BASE" \
+    SVC0_STRESS_TARGET_DIR="$STRESS_TARGET_DIR" \
+    SVC0_INITRAMFS_DIR="$INITRAMFS_DIR" \
+        python3 "$REPO_ROOT/tests/qemu_v02_e2e.py"
+fi
 
 # Optional Gemma 4 E2B edge profile (4 GB VM, lazy-mmap PLE): SVC0_SMOKE_GEMMA4=1.
 if [[ "${SVC0_SMOKE_GEMMA4:-0}" == "1" ]]; then
@@ -180,4 +189,4 @@ if [[ "${SVC0_SMOKE_GEMMA4:-0}" == "1" ]]; then
         -drive "file=$ARTIFACTS_DIR/model-gemma4.ext4,format=raw,readonly=on,if=virtio"
 fi
 
-echo "ALL 4 VERIFICATION GATES PASSED."
+echo "ALL 5 VERIFICATION GATES PASSED."

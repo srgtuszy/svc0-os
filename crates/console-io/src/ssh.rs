@@ -841,7 +841,7 @@ fn sunset_err_to_io(err: sunset::Error) -> io::Error {
 mod tests {
     use super::*;
     use crate::repl::test_support::make_test_context;
-    use abi_contract::{PsiResource, SysAdminTool};
+    use abi_contract::{BleSensorTelemetry, PsiResource, SysAdminTool};
     use sunset::CliEvent;
     use sunset_async::SSHClient;
 
@@ -1108,9 +1108,178 @@ mod tests {
             .await
             .expect("interactive ssh shell test timed out");
 
+        // Broadcast a live KernelEvent alert and ensure SSH receives it
         assert!(shell_transcript.contains("[reflex] PSI Cpu"));
         assert!(shell_transcript.contains("[ok] get_memory_stats"));
         assert!(shell_transcript.contains("closing SSH session"));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn ssh_loopback_streams_ble_reflex_alerts_and_ble_exec() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let config = SshServerConfig::new(addr).unwrap();
+        let (ctx, _exec, _reflex, _sys) = make_test_context(SysAdminTool::BleStatus);
+        let (event_tx, _) = broadcast::channel(16);
+
+        let server_task = tokio::spawn({
+            let ctx = ctx.clone();
+            let event_tx = event_tx.clone();
+            async move {
+                let _ = serve_ssh_on_listener(listener, config, ctx, event_tx).await;
+            }
+        });
+
+        let ble_exec_out = tokio::time::timeout(
+            Duration::from_secs(5),
+            loopback_ssh_exec(addr, "!ble status"),
+        )
+        .await
+        .expect("ssh exec !ble status timed out");
+        assert!(ble_exec_out.contains("[ok] ble_status"), "unexpected exec output: {ble_exec_out}");
+        assert!(ble_exec_out.contains("hci0:"), "missing hci0 status: {ble_exec_out}");
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (mut rsock, mut wsock) = tokio::io::split(stream);
+        let client = SSHClient::new_owned();
+        let done = Notify::new();
+        let ready = Notify::new();
+        let chan_slot: tokio::sync::Mutex<Option<ChanInOut<'_>>> = tokio::sync::Mutex::new(None);
+
+        let net_fut = async {
+            tokio::select! {
+                res = client.run_tokio(&mut rsock, &mut wsock) => res,
+                _ = done.notified() => Ok(()),
+            }
+        };
+
+        let progress_fut = async {
+            tokio::select! {
+                _ = done.notified() => {}
+                _ = async {
+                    let mut pending_io: Option<ChanInOut<'_>> = None;
+                    loop {
+                        let action = {
+                            let mut ph = ProgressHolder::new();
+                            match client.progress(&mut ph).await {
+                                Ok(CliEvent::Hostkey(h)) => {
+                                    h.accept().unwrap();
+                                    0
+                                }
+                                Ok(CliEvent::Username(u)) => {
+                                    u.username("admin").unwrap();
+                                    0
+                                }
+                                Ok(CliEvent::Authenticated) => 1,
+                                Ok(CliEvent::SessionOpened(mut opener)) => {
+                                    opener.shell().unwrap();
+                                    2
+                                }
+                                Ok(CliEvent::PollAgain)
+                                | Ok(CliEvent::Banner(_))
+                                | Ok(CliEvent::SessionExit(_)) => 0,
+                                Ok(CliEvent::Defunct) | Err(_) => 3,
+                                _ => 0,
+                            }
+                        };
+                        if action == 1 && pending_io.is_none() {
+                            let (ch, _) = client.open_session_nopty().await.unwrap();
+                            pending_io = Some(ch);
+                        } else if action == 2 {
+                            *chan_slot.lock().await = pending_io.take();
+                            ready.notify_one();
+                        } else if action == 3 {
+                            break;
+                        }
+                    }
+                } => {}
+            }
+        };
+
+        let shell_session = async {
+            ready.notified().await;
+            let mut io = chan_slot.lock().await.take().unwrap();
+            let mut collected = String::new();
+            let mut buf = [0u8; 512];
+
+            while !collected.contains("svc0# ") {
+                let n = io.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+
+            for ev in [
+                KernelEvent::BleAdvertisement {
+                    bdaddr: "AA:BB:CC:DD:EE:FF".into(),
+                    rssi_dbm: -52,
+                    name: Some("bthome-th".into()),
+                    adv_hex: "020106".into(),
+                    sensor: Some(BleSensorTelemetry {
+                        format: "BTHome v2".into(),
+                        temperature_c: Some(22.5),
+                        humidity_pct: None,
+                        pressure_hpa: None,
+                        battery_pct: None,
+                        voltage_mv: None,
+                        illuminance_lux: None,
+                        motion: None,
+                        contact_open: None,
+                        button_event: None,
+                        extra: None,
+                    }),
+                },
+                KernelEvent::BleGattNotification {
+                    bdaddr: "AA:BB:CC:DD:EE:FF".into(),
+                    uuid: "2a6e".into(),
+                    handle: 0x0012,
+                    value_hex: "ca08".into(),
+                },
+                KernelEvent::BleGattWrite {
+                    peer_bdaddr: "12:34:56:78:9A:BC".into(),
+                    uuid: "6e400002-b5a3-f393-e0a9-e50e24dcca9e".into(),
+                    value_hex: "6f6b".into(),
+                },
+                KernelEvent::BlePairingEvent {
+                    bdaddr: "AA:BB:CC:DD:EE:FF".into(),
+                    authenticated: true,
+                    status: "bonded (SC)".into(),
+                },
+            ] {
+                event_tx.send(ev).unwrap();
+            }
+
+            while !collected.contains("[reflex] ble-auth AA:BB:CC:DD:EE:FF") {
+                let n = io.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+
+            io.write_all(b"exit\n").await.unwrap();
+            while let Ok(n) = io.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+
+            done.notify_waiters();
+            collected
+        };
+
+        let (_net_res, _prog_res, transcript) =
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(net_fut, progress_fut, shell_session)
+            })
+            .await
+            .expect("ble ssh shell test timed out");
+
+        assert!(transcript.contains("[reflex] ble-adv AA:BB:CC:DD:EE:FF (bthome-th, -52 dBm) [BTHome v2]"));
+        assert!(transcript.contains("[reflex] ble-notify AA:BB:CC:DD:EE:FF 2a6e (0x0012) = 0xca08"));
+        assert!(transcript.contains("[reflex] ble-write from 12:34:56:78:9A:BC"));
+        assert!(transcript.contains("[reflex] ble-auth AA:BB:CC:DD:EE:FF (auth=true): bonded (SC)"));
 
         server_task.abort();
     }

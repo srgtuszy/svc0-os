@@ -83,9 +83,18 @@ fn main() {
     }
 
     let script_engine = Arc::new(ScriptEngine::new(ScriptEngineConfig::default()));
+    let pkg_for_plugin_verifier = Arc::clone(&pkg_manager);
+    let plugin_registry = Arc::new(plugin_registry::PluginRegistry::new(
+        plugin_registry::PluginRegistryConfig {
+            manifest_verifier: Some(Arc::new(move |path| {
+                pkg_for_plugin_verifier.verify_owned_file(path)
+            })),
+            ..plugin_registry::PluginRegistryConfig::default()
+        },
+    ));
     let reflex_trait: Arc<dyn abi_contract::ReflexController> = reflex.clone();
 
-    let executor = Arc::new(CompositeSyscallExecutor::new(
+    let executor = Arc::new(CompositeSyscallExecutor::with_plugin_registry(
         KernelSyscallExecutor::new(),
         Arc::clone(&pkg_manager),
         Arc::clone(&supervisor),
@@ -93,6 +102,7 @@ fn main() {
         Arc::clone(&script_engine),
         Arc::clone(&llm_engine),
         Arc::clone(&reflex_trait),
+        Arc::clone(&plugin_registry),
     ));
 
     let sys_ctrl = Arc::new(Pid1SystemControl::with_all_subsystems(

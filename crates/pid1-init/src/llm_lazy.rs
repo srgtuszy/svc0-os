@@ -12,7 +12,7 @@
 
 use abi_contract::{
     AgentStepOutcome, ConversationTurn, InferenceBenchReport, KernelEvent, LlmConstrainedEngine,
-    LlmInferenceOutcome, ModelLoadMetrics, ModelRuntimeInfo,
+    LlmInferenceOutcome, ModelLoadMetrics, ModelRuntimeInfo, PluginSpec,
 };
 use llm_harness::{GemmaLlmHarness, DEFAULT_MODEL_PATH};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -29,11 +29,15 @@ enum WorkerRequest {
     Infer {
         user_prompt: String,
         recent_events: Vec<KernelEvent>,
+        #[serde(default)]
+        candidate_plugins: Vec<PluginSpec>,
     },
     InferAgentStep {
         history: Vec<ConversationTurn>,
         recent_events: Vec<KernelEvent>,
         step_index: usize,
+        #[serde(default)]
+        candidate_plugins: Vec<PluginSpec>,
     },
     StreamEnglishReply {
         history: Vec<ConversationTurn>,
@@ -494,6 +498,15 @@ impl LlmConstrainedEngine for LazyGemmaEngine {
         user_prompt: &str,
         recent_events: &[KernelEvent],
     ) -> Result<LlmInferenceOutcome, String> {
+        self.infer_tool_with_plugins(user_prompt, recent_events, &[])
+    }
+
+    fn infer_tool_with_plugins(
+        &self,
+        user_prompt: &str,
+        recent_events: &[KernelEvent],
+        candidate_plugins: &[PluginSpec],
+    ) -> Result<LlmInferenceOutcome, String> {
         let client = self.acquire_ready()?;
         let mut guard = client
             .lock()
@@ -502,6 +515,7 @@ impl LlmConstrainedEngine for LazyGemmaEngine {
         let req = WorkerRequest::Infer {
             user_prompt: user_prompt.to_string(),
             recent_events: recent_events.to_vec(),
+            candidate_plugins: candidate_plugins.to_vec(),
         };
         if let Err(err) = write_frame(&mut guard.req_tx, &req) {
             guard.terminate_and_reap();
@@ -533,6 +547,16 @@ impl LlmConstrainedEngine for LazyGemmaEngine {
         recent_events: &[KernelEvent],
         step_index: usize,
     ) -> Result<AgentStepOutcome, String> {
+        self.infer_agent_step_with_plugins(history, recent_events, step_index, &[])
+    }
+
+    fn infer_agent_step_with_plugins(
+        &self,
+        history: &[ConversationTurn],
+        recent_events: &[KernelEvent],
+        step_index: usize,
+        candidate_plugins: &[PluginSpec],
+    ) -> Result<AgentStepOutcome, String> {
         let client = self.acquire_ready()?;
         let mut guard = client
             .lock()
@@ -542,6 +566,7 @@ impl LlmConstrainedEngine for LazyGemmaEngine {
             history: history.to_vec(),
             recent_events: recent_events.to_vec(),
             step_index,
+            candidate_plugins: candidate_plugins.to_vec(),
         };
         if let Err(err) = write_frame(&mut guard.req_tx, &req) {
             guard.terminate_and_reap();
@@ -896,11 +921,20 @@ where
             WorkerRequest::Infer {
                 user_prompt,
                 recent_events,
+                candidate_plugins,
             } => {
                 let res = match current_harness.as_ref() {
                     Some(harness) => {
                         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            harness.infer_tool(&user_prompt, &recent_events)
+                            if candidate_plugins.is_empty() {
+                                harness.infer_tool(&user_prompt, &recent_events)
+                            } else {
+                                harness.infer_tool_with_plugins(
+                                    &user_prompt,
+                                    &recent_events,
+                                    &candidate_plugins,
+                                )
+                            }
                         })) {
                             Ok(r) => r,
                             Err(_) => Err("gemma-worker panicked during inference".to_string()),
@@ -916,11 +950,21 @@ where
                 history,
                 recent_events,
                 step_index,
+                candidate_plugins,
             } => {
                 let res = match current_harness.as_ref() {
                     Some(harness) => {
                         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            harness.infer_agent_step(&history, &recent_events, step_index)
+                            if candidate_plugins.is_empty() {
+                                harness.infer_agent_step(&history, &recent_events, step_index)
+                            } else {
+                                harness.infer_agent_step_with_plugins(
+                                    &history,
+                                    &recent_events,
+                                    step_index,
+                                    &candidate_plugins,
+                                )
+                            }
                         })) {
                             Ok(r) => r,
                             Err(_) => Err("gemma-worker panicked during agent step".to_string()),
@@ -1136,6 +1180,7 @@ mod tests {
                 some_avg10: 10.5,
                 full_avg10: 1.0,
             }],
+            candidate_plugins: Vec::new(),
         };
         write_frame(&mut buf, &req).unwrap();
         let mut cursor = io::Cursor::new(buf);

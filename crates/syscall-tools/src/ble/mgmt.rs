@@ -127,6 +127,7 @@ struct MgmtRuntimeState {
     privacy_enabled: bool,
     local_irk: [u8; 16],
     active_adv: BTreeMap<u8, AdvInstanceSpec>,
+    active_pairing_peers: BTreeSet<String>,
     connected_peers: BTreeSet<String>,
     last_adv_emit: BTreeMap<String, Instant>,
     gatt_server_active: bool,
@@ -141,11 +142,22 @@ impl Default for MgmtRuntimeState {
             privacy_enabled: false,
             local_irk: [0u8; 16],
             active_adv: BTreeMap::new(),
+            active_pairing_peers: BTreeSet::new(),
             connected_peers: BTreeSet::new(),
             last_adv_emit: BTreeMap::new(),
             gatt_server_active: false,
         }
     }
+}
+
+/// Only confirm `MGMT_EV_USER_CONFIRM_REQUEST` when an explicit `BlePairDevice` session is
+/// active for that peer OR the kernel sets a Just-Works `confirm_hint` while `sc_mode != Only`.
+pub fn should_accept_user_confirm(
+    confirm_hint: u8,
+    sc_mode: BleScMode,
+    explicit_pair_active: bool,
+) -> bool {
+    explicit_pair_active || (confirm_hint != 0 && sc_mode != BleScMode::Only)
 }
 
 fn runtime_state() -> &'static Mutex<MgmtRuntimeState> {
@@ -1179,6 +1191,21 @@ pub fn kernel_pair_device(
         }
     }
 
+    struct ActivePairGuard(String);
+    impl Drop for ActivePairGuard {
+        fn drop(&mut self) {
+            if let Ok(mut st) = runtime_state().lock() {
+                st.active_pairing_peers.remove(&self.0);
+            }
+        }
+    }
+
+    let target_norm = normalize_bdaddr(bdaddr);
+    if let Ok(mut st) = runtime_state().lock() {
+        st.active_pairing_peers.insert(target_norm.clone());
+    }
+    let _pair_guard = ActivePairGuard(target_norm.clone());
+
     let mut params = [0u8; 8];
     params[0..6].copy_from_slice(&bda_le);
     params[6] = addr_type_to_mgmt(atype);
@@ -1187,7 +1214,6 @@ pub fn kernel_pair_device(
     let frame = encode_mgmt_frame(MGMT_OP_PAIR_DEVICE, index, &params)?;
     sock.write_frame(&frame)?;
 
-    let target_norm = normalize_bdaddr(bdaddr);
     let deadline = Instant::now() + Duration::from_millis(PAIR_TIMEOUT_MS as u64);
     while Instant::now() < deadline {
         let rem = deadline.saturating_duration_since(Instant::now());
@@ -1293,18 +1319,41 @@ fn handle_unsolicited_event(sock: &MgmtSocket, ev: &MgmtEventFrame, root: &Path)
             let mut bda = [0u8; 6];
             bda.copy_from_slice(&ev.params[0..6]);
             let atype = ev.params[6];
+            let confirm_hint = ev.params[7];
             let peer = bdaddr_from_le_bytes(&bda);
+            let (sc_mode, explicit_pair_active) = runtime_state()
+                .lock()
+                .map(|s| (s.sc_mode, s.active_pairing_peers.contains(&peer)))
+                .unwrap_or((BleScMode::Only, false));
+            let accept = should_accept_user_confirm(confirm_hint, sc_mode, explicit_pair_active);
+
             let mut p = [0u8; 7];
             p[0..6].copy_from_slice(&bda);
             p[6] = atype;
-            if let Ok(frame) = encode_mgmt_frame(MGMT_OP_USER_CONFIRM_REPLY, ev.index, &p) {
-                let _ = sock.write_frame(&frame);
+            if accept {
+                if let Ok(frame) = encode_mgmt_frame(MGMT_OP_USER_CONFIRM_REPLY, ev.index, &p) {
+                    let _ = sock.write_frame(&frame);
+                }
+                emit_ble_event(KernelEvent::BlePairingEvent {
+                    bdaddr: peer,
+                    authenticated: explicit_pair_active && confirm_hint == 0,
+                    status: if explicit_pair_active {
+                        "numeric_comparison_confirmed".to_string()
+                    } else {
+                        "just_works_confirmed".to_string()
+                    },
+                });
+            } else {
+                if let Ok(frame) = encode_mgmt_frame(MGMT_OP_USER_CONFIRM_NEG_REPLY, ev.index, &p)
+                {
+                    let _ = sock.write_frame(&frame);
+                }
+                emit_ble_event(KernelEvent::BlePairingEvent {
+                    bdaddr: peer,
+                    authenticated: false,
+                    status: "user_confirm_rejected_unsolicited".to_string(),
+                });
             }
-            emit_ble_event(KernelEvent::BlePairingEvent {
-                bdaddr: peer,
-                authenticated: true,
-                status: "numeric_comparison_confirmed".to_string(),
-            });
         }
         MGMT_EV_NEW_LONG_TERM_KEY if ev.params.len() >= 37 => {
             let mut bda = [0u8; 6];

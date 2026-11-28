@@ -393,6 +393,13 @@ fn push_unique_uuid(list: &mut Vec<String>, uuid: String) {
     }
 }
 
+/// Strip all Unicode control characters (including ANSI ESC `\x1b`, BEL `\x07`, CR, LF)
+/// from untrusted RF strings so terminal escapes or fake log lines cannot be injected.
+pub fn sanitize_rf_text(raw: &str) -> Option<String> {
+    let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
+    (!clean.is_empty()).then_some(clean)
+}
+
 /// Decode raw BLE Advertising + Scan-Response LTV bytes into name, UUIDs, manufacturer ID,
 /// and optional IoT sensor telemetry (`BTHome v2`, `ATC1441`, `PVVX`, `RuuviTag RAWv2`,
 /// `iBeacon`, `Eddystone-URL`, `Eddystone-TLM`).
@@ -417,11 +424,12 @@ pub fn decode_ble_ad(raw: &[u8]) -> ParsedBleAd {
 
         match ad_type {
             0x08 | 0x09 => {
-                let parsed = String::from_utf8_lossy(data).trim_end_matches('\0').to_string();
-                if !parsed.is_empty() && (ad_type == 0x09 || !name_is_complete) {
-                    name = Some(parsed);
-                    if ad_type == 0x09 {
-                        name_is_complete = true;
+                if let Some(parsed) = sanitize_rf_text(&String::from_utf8_lossy(data)) {
+                    if ad_type == 0x09 || !name_is_complete {
+                        name = Some(parsed);
+                        if ad_type == 0x09 {
+                            name_is_complete = true;
+                        }
                     }
                 }
             }
@@ -676,7 +684,8 @@ fn decode_eddystone(payload: &[u8]) -> Option<BleSensorTelemetry> {
                 }
             }
             let mut out = empty_sensor("Eddystone-URL");
-            out.extra = Some(format!("url={url} tx={tx}dBm"));
+            let clean_url = sanitize_rf_text(&url).unwrap_or_default();
+            out.extra = sanitize_rf_text(&format!("url={clean_url} tx={tx}dBm"));
             Some(out)
         }
         0x20 if payload.len() >= 14 && payload[1] == 0x00 => {

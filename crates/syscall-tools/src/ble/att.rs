@@ -14,6 +14,7 @@ use abi_contract::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::ble::adv_iot::sanitize_rf_text;
 use crate::ble::mgmt::{addr_type_to_mgmt, bdaddr_from_le_bytes, bdaddr_to_le_bytes, encode_hex, set_gatt_server_active_flag};
 use crate::emit_ble_event;
 
@@ -171,12 +172,8 @@ pub fn encode_att_uuid(uuid: &str) -> Result<Vec<u8>, String> {
 
 pub fn decode_characteristic_value(uuid: &str, bytes: &[u8]) -> (Option<String>, Option<String>) {
     let norm = resolve_gatt_target_uuid(uuid).unwrap_or_else(|| uuid.to_ascii_lowercase());
-    let utf8_lossy = if !bytes.is_empty()
-        && bytes
-            .iter()
-            .all(|&b| (0x20..=0x7E).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t'))
-    {
-        Some(String::from_utf8_lossy(bytes).to_string())
+    let utf8_lossy = if !bytes.is_empty() {
+        core::str::from_utf8(bytes).ok().and_then(sanitize_rf_text)
     } else {
         None
     };
@@ -196,7 +193,8 @@ pub fn decode_characteristic_value(uuid: &str, bytes: &[u8]) -> (Option<String>,
             Some(format!("{:.2} hPa", v as f64 * 0.001))
         }
         _ => utf8_lossy.clone(),
-    };
+    }
+    .and_then(|s| sanitize_rf_text(&s));
     (utf8_lossy, decoded)
 }
 
@@ -493,6 +491,79 @@ fn apply_bt_security(fd: i32, sec: BleSecurityLevel) -> Result<(), String> {
     Ok(())
 }
 
+pub const MAX_DISCOVERED_SERVICES: usize = 32;
+pub const MAX_DISCOVERED_CHARS_PER_SERVICE: usize = 64;
+
+/// Advance primary service discovery monotonically, rejecting overlapping/regressing handle ranges.
+pub fn step_primary_services_rsp(
+    cur_start: u16,
+    attr_len: u8,
+    data: &[u8],
+    services: &mut Vec<(u16, u16, String)>,
+) -> Result<Option<u16>, String> {
+    let step = usize::from(attr_len);
+    if step < 6 || data.len() < step {
+        return Ok(None);
+    }
+    let mut max_end = 0u16;
+    let mut progressed = false;
+    for chunk in data.chunks_exact(step) {
+        let s_h = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let e_h = u16::from_le_bytes([chunk[2], chunk[3]]);
+        if s_h < cur_start || e_h < s_h || s_h <= max_end {
+            return Ok(None);
+        }
+        if services.len() >= MAX_DISCOVERED_SERVICES {
+            return Ok(None);
+        }
+        let uuid = parse_att_uuid(&chunk[4..step])?;
+        services.push((s_h, e_h, uuid));
+        max_end = e_h;
+        progressed = true;
+    }
+    if !progressed || services.len() >= MAX_DISCOVERED_SERVICES {
+        return Ok(None);
+    }
+    Ok(max_end.checked_add(1).filter(|&n| n > cur_start))
+}
+
+/// Advance characteristic discovery monotonically within `[start_handle, end_handle]`.
+pub fn step_characteristics_rsp(
+    cur_start: u16,
+    end_handle: u16,
+    attr_len: u8,
+    data: &[u8],
+    chars: &mut Vec<(u16, u8, u16, String)>,
+) -> Result<Option<u16>, String> {
+    let step = usize::from(attr_len);
+    if step < 7 || data.len() < step {
+        return Ok(None);
+    }
+    let mut max_decl = 0u16;
+    let mut progressed = false;
+    for chunk in data.chunks_exact(step) {
+        let decl_h = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let props = chunk[2];
+        let val_h = u16::from_le_bytes([chunk[3], chunk[4]]);
+        if decl_h < cur_start || decl_h > end_handle || decl_h <= max_decl {
+            return Ok(None);
+        }
+        if chars.len() >= MAX_DISCOVERED_CHARS_PER_SERVICE {
+            return Ok(None);
+        }
+        let uuid = parse_att_uuid(&chunk[5..step])?;
+        chars.push((decl_h, props, val_h, uuid));
+        max_decl = decl_h;
+        progressed = true;
+    }
+    if !progressed || chars.len() >= MAX_DISCOVERED_CHARS_PER_SERVICE {
+        return Ok(None);
+    }
+    Ok(max_decl
+        .checked_add(1)
+        .filter(|&n| n > cur_start && n <= end_handle))
+}
+
 struct AttClient {
     fd: OwnedFd,
     mtu: u16,
@@ -646,31 +717,19 @@ impl AttClient {
 
     fn discover_primary_services(&self) -> Result<Vec<(u16, u16, String)>, String> {
         let mut services = Vec::new();
-        let mut start = 0x0001u16;
+        let mut cur_start = 0x0001u16;
         let uuid_2800 = 0x2800u16.to_le_bytes().to_vec();
-        loop {
+        while services.len() < MAX_DISCOVERED_SERVICES {
             match self.request(&AttPdu::ReadByGroupTypeReq {
-                start_handle: start,
+                start_handle: cur_start,
                 end_handle: 0xFFFF,
                 uuid: uuid_2800.clone(),
             })? {
                 AttPdu::ReadByGroupTypeRsp { attr_len, data } => {
-                    let step = usize::from(attr_len);
-                    if step < 6 || data.len() < step {
-                        break;
+                    match step_primary_services_rsp(cur_start, attr_len, &data, &mut services)? {
+                        Some(next) => cur_start = next,
+                        None => break,
                     }
-                    let mut last_end = start;
-                    for chunk in data.chunks_exact(step) {
-                        let s_h = u16::from_le_bytes([chunk[0], chunk[1]]);
-                        let e_h = u16::from_le_bytes([chunk[2], chunk[3]]);
-                        let uuid = parse_att_uuid(&chunk[4..step])?;
-                        services.push((s_h, e_h, uuid));
-                        last_end = e_h;
-                    }
-                    if last_end == 0xFFFF {
-                        break;
-                    }
-                    start = last_end.saturating_add(1);
                 }
                 AttPdu::ErrorResponse {
                     error_code: ATT_ERR_ATTRIBUTE_NOT_FOUND,
@@ -691,32 +750,25 @@ impl AttClient {
         end_handle: u16,
     ) -> Result<Vec<(u16, u8, u16, String)>, String> {
         let mut chars = Vec::new();
-        let mut start = start_handle;
+        let mut cur_start = start_handle;
         let uuid_2803 = 0x2803u16.to_le_bytes().to_vec();
-        while start <= end_handle {
+        while cur_start <= end_handle && chars.len() < MAX_DISCOVERED_CHARS_PER_SERVICE {
             match self.request(&AttPdu::ReadByTypeReq {
-                start_handle: start,
+                start_handle: cur_start,
                 end_handle,
                 uuid: uuid_2803.clone(),
             })? {
                 AttPdu::ReadByTypeRsp { attr_len, data } => {
-                    let step = usize::from(attr_len);
-                    if step < 7 || data.len() < step {
-                        break;
+                    match step_characteristics_rsp(
+                        cur_start,
+                        end_handle,
+                        attr_len,
+                        &data,
+                        &mut chars,
+                    )? {
+                        Some(next) => cur_start = next,
+                        None => break,
                     }
-                    let mut last_h = start;
-                    for chunk in data.chunks_exact(step) {
-                        let decl_h = u16::from_le_bytes([chunk[0], chunk[1]]);
-                        let props = chunk[2];
-                        let val_h = u16::from_le_bytes([chunk[3], chunk[4]]);
-                        let uuid = parse_att_uuid(&chunk[5..step])?;
-                        chars.push((decl_h, props, val_h, uuid));
-                        last_h = decl_h;
-                    }
-                    if last_h >= end_handle {
-                        break;
-                    }
-                    start = last_h.saturating_add(1);
                 }
                 AttPdu::ErrorResponse {
                     error_code: ATT_ERR_ATTRIBUTE_NOT_FOUND,
@@ -729,20 +781,41 @@ impl AttClient {
     }
 
     fn discover_cccd(&self, start_handle: u16, end_handle: u16) -> Option<u16> {
-        if start_handle > end_handle {
-            return None;
-        }
-        if let Ok(AttPdu::FindInformationRsp { format: 1, entries }) =
-            self.request(&AttPdu::FindInformationReq {
-                start_handle,
-                end_handle,
-            })
-        {
+        let mut cur_start = start_handle;
+        let mut hops = 0usize;
+        while cur_start <= end_handle && hops < 16 {
+            hops += 1;
+            let Ok(AttPdu::FindInformationRsp { format, entries }) =
+                self.request(&AttPdu::FindInformationReq {
+                    start_handle: cur_start,
+                    end_handle,
+                })
+            else {
+                break;
+            };
+            if entries.is_empty() {
+                break;
+            }
+            let mut max_h = 0u16;
+            let mut progressed = false;
             for (h, u) in entries {
-                if u == [0x02, 0x29] {
+                if h < cur_start || h > end_handle || h <= max_h {
+                    return None;
+                }
+                if format == 1 && u == [0x02, 0x29] {
                     return Some(h);
                 }
+                max_h = h;
+                progressed = true;
             }
+            if !progressed {
+                break;
+            }
+            let Some(next) = max_h.checked_add(1).filter(|&n| n > cur_start && n <= end_handle)
+            else {
+                break;
+            };
+            cur_start = next;
         }
         None
     }

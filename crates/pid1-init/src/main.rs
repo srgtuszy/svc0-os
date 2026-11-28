@@ -88,10 +88,11 @@ fn main() {
         eprintln!("[reflex] WARN: {err}");
     }
 
-    let sys_ctrl = Arc::new(Pid1SystemControl::with_subsystems(
+    let sys_ctrl = Arc::new(Pid1SystemControl::with_all_subsystems(
         executor.clone(),
         reflex.clone(),
         supervisor.clone(),
+        lazy_gemma.clone(),
     ));
 
     let ssh_bind = SocketAddr::from(([0, 0, 0, 0], 22));

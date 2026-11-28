@@ -1,17 +1,27 @@
 //! In-binary fork-only `!chaos` fault injectors, `!prove-noshell`, and clean `reboot(2)`
 //! lifecycle control implementing `abi_contract::SystemControl`.
 
+use crate::llm_lazy::LazyGemmaEngine;
 use crate::signals;
 use abi_contract::{
-    ChaosKind, NoShellProof, RebootMode, SysAdminTool, SyscallExecutor, SystemControl, ToolOutput,
+    BenchOptions, BenchScope, BenchmarkSuiteReport, ChaosKind, LlmConstrainedEngine, NoShellProof,
+    ProcessMemoryDetail, RebootMode, ReflexController, SysAdminTool, SyscallExecutor,
+    SystemControl, ToolOutput,
 };
 use kernel_reflex::EpollReflexController;
 use rustix::system::{reboot, RebootCommand};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use svc_supervisor::ServiceSupervisor;
+use syscall_tools::bench::{
+    collect_memory_footprint, compute_cpu_usage_delta, find_gemma_worker_pid,
+    inspect_process_memory, measure_tier0_syscall_latency, read_block_device_stats,
+    read_proc_stat_snapshot, read_thermals_celsius, run_cpu_benchmark, run_disk_benchmark,
+    total_whole_disk_read_kib,
+};
+use syscall_tools::system_stats::get_psi_pressure;
 
 const MEMHOG_CHUNK_BYTES: usize = 1024 * 1024;
 const PAGE_BYTES: usize = 4096;
@@ -131,6 +141,7 @@ pub struct Pid1SystemControl {
     executor: Arc<dyn SyscallExecutor>,
     reflex: Option<Arc<EpollReflexController>>,
     supervisor: Option<Arc<ServiceSupervisor>>,
+    llm: Option<Arc<LazyGemmaEngine>>,
     chaos_pids: Mutex<Vec<i32>>,
 }
 
@@ -141,10 +152,12 @@ impl Pid1SystemControl {
             executor,
             reflex: None,
             supervisor: None,
+            llm: None,
             chaos_pids: Mutex::new(Vec::new()),
         }
     }
 
+    #[allow(dead_code)]
     pub fn with_subsystems(
         executor: Arc<dyn SyscallExecutor>,
         reflex: Arc<EpollReflexController>,
@@ -154,8 +167,45 @@ impl Pid1SystemControl {
             executor,
             reflex: Some(reflex),
             supervisor: Some(supervisor),
+            llm: None,
             chaos_pids: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn with_all_subsystems(
+        executor: Arc<dyn SyscallExecutor>,
+        reflex: Arc<EpollReflexController>,
+        supervisor: Arc<ServiceSupervisor>,
+        llm: Arc<LazyGemmaEngine>,
+    ) -> Self {
+        Self {
+            executor,
+            reflex: Some(reflex),
+            supervisor: Some(supervisor),
+            llm: Some(llm),
+            chaos_pids: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn pet_watchdog_best_effort(&self) {
+        if let Some(r) = &self.reflex {
+            let _ = r.pet_watchdog();
+        }
+    }
+
+    fn current_service_pids(&self) -> Vec<u32> {
+        let res = self.executor.execute(&SysAdminTool::ListServices);
+        match res.output {
+            Some(ToolOutput::Services(svcs)) => svcs.into_iter().filter_map(|s| s.pid).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn resolve_worker_pid(&self) -> Option<u32> {
+        self.llm
+            .as_ref()
+            .and_then(|l| l.worker_pid())
+            .or_else(find_gemma_worker_pid)
     }
 
     /// Return currently live tracked chaos child PIDs (pruning any already reaped).
@@ -379,6 +429,184 @@ impl SystemControl for Pid1SystemControl {
             reboot(cmd).map_err(|e| format!("reboot(2) failed: {e}"))?;
         }
         Ok(())
+    }
+
+    fn inspect_worker_memory(&self) -> Option<ProcessMemoryDetail> {
+        self.resolve_worker_pid().and_then(inspect_process_memory)
+    }
+
+    fn run_benchmark(&self, opts: BenchOptions) -> Result<BenchmarkSuiteReport, String> {
+        let suite_start = Instant::now();
+        self.pet_watchdog_best_effort();
+
+        let want_cpu = matches!(opts.scope, BenchScope::All | BenchScope::Cpu);
+        let want_mem = matches!(opts.scope, BenchScope::All | BenchScope::Memory);
+        let want_disk = matches!(opts.scope, BenchScope::All | BenchScope::Disk);
+        let want_llm = matches!(opts.scope, BenchScope::All | BenchScope::Llm);
+
+        let svc_pids = self.current_service_pids();
+
+        // 1. Optional Unload -> Reload cycle to isolate exact OS-only vs LLM-loaded footprint & load I/O
+        let mut unloaded_sys_anon_kib: Option<u64> = None;
+        let mut unloaded_worker_anon_kib: Option<u64> = None;
+        let mut reload_metrics = None;
+        let mut reload_disk_read_kib: Option<u64> = None;
+
+        if opts.measure_unload_delta {
+            if let Some(llm) = &self.llm {
+                if llm.unload_model().is_ok() {
+                    std::thread::sleep(Duration::from_millis(20));
+                    if let Ok(unloaded_snap) =
+                        collect_memory_footprint(self.resolve_worker_pid(), &svc_pids)
+                    {
+                        unloaded_sys_anon_kib = Some(unloaded_snap.system.anon_pages_kib);
+                        unloaded_worker_anon_kib = unloaded_snap
+                            .gemma_worker
+                            .as_ref()
+                            .map(|w| w.rss_anon_kib);
+                    }
+                    self.pet_watchdog_best_effort();
+                    let d_before = read_block_device_stats();
+                    if let Ok(m) = llm.reload_model() {
+                        let d_after = read_block_device_stats();
+                        reload_disk_read_kib = Some(
+                            total_whole_disk_read_kib(&d_after)
+                                .saturating_sub(total_whole_disk_read_kib(&d_before)),
+                        );
+                        reload_metrics = Some(m);
+                    }
+                    self.pet_watchdog_best_effort();
+                }
+            }
+        }
+
+        // 2. CPU Baseline
+        let mut cpu_report = if want_cpu {
+            let syscall_samples = if opts.iterations <= 1 { 200 } else { 500 };
+            let r = run_cpu_benchmark(Duration::from_millis(120), syscall_samples)?;
+            self.pet_watchdog_best_effort();
+            Some(r)
+        } else {
+            None
+        };
+
+        // 3. Memory Footprint (before active inference pass)
+        let mut mem_report = if want_mem {
+            let mut m = collect_memory_footprint(self.resolve_worker_pid(), &svc_pids)?;
+            m.unloaded_system_anon_kib = unloaded_sys_anon_kib;
+            m.unloaded_worker_rss_anon_kib = unloaded_worker_anon_kib;
+            if let Some(gw) = &m.gemma_worker {
+                m.llm_heap_delta_kib = Some(
+                    gw.rss_anon_kib
+                        .saturating_sub(unloaded_worker_anon_kib.unwrap_or(0)),
+                );
+                m.llm_page_cache_kib = Some(gw.rss_file_kib);
+            }
+            Some(m)
+        } else {
+            None
+        };
+
+        // 4. Storage Capacity & I/O Microbenchmark
+        let disk_report = if want_disk {
+            let d = run_disk_benchmark(opts.disk_mib)?;
+            self.pet_watchdog_best_effort();
+            Some(d)
+        } else {
+            None
+        };
+
+        // 5. Phase-Split LLM Inference + Concurrent SCHED_IDLE Contention Probe
+        let mut llm_report = None;
+        if want_llm {
+            if let Some(llm) = &self.llm {
+                let info_now = llm.model_info();
+                if info_now.loaded || info_now.arch == "standby" || info_now.arch == "warming-up" {
+                    self.pet_watchdog_best_effort();
+                    match llm.benchmark_inference(opts.iterations) {
+                        Ok(mut rep) => {
+                            if let Some(rm) = &reload_metrics {
+                                rep.load_ms = Some(rm.load_ms);
+                                rep.system_kv_prefill_ms = Some(rm.system_kv_prefill_ms);
+                                rep.load_disk_read_kib = reload_disk_read_kib;
+                            } else if let Some((l_ms, kv_ms)) = llm.load_timings_ms() {
+                                rep.load_ms = Some(l_ms);
+                                rep.system_kv_prefill_ms = Some(kv_ms);
+                            }
+                            llm_report = Some(rep);
+                        }
+                        Err(err) if matches!(opts.scope, BenchScope::Llm) => {
+                            return Err(err);
+                        }
+                        Err(_) => {}
+                    }
+                    self.pet_watchdog_best_effort();
+
+                    // Concurrent SCHED_IDLE contention check: measure Tier-0 syscall latency and
+                    // non-LLM core busy % while `gemma-worker` actively runs a tool decode.
+                    if let Some(cpu) = cpu_report.as_mut() {
+                        if llm.model_info().loaded {
+                            let pinned = llm.model_info().pinned_idle_cpus;
+                            let stat_before = read_proc_stat_snapshot().ok();
+                            let llm_ref = Arc::clone(llm);
+                            let bg = std::thread::spawn(move || {
+                                let _ = llm_ref.infer_tool("how much memory is free?", &[]);
+                            });
+                            std::thread::sleep(Duration::from_millis(5));
+                            let load_lat = measure_tier0_syscall_latency(200);
+                            let _ = bg.join();
+                            if let (Some(sb), Ok(sa)) = (stat_before, read_proc_stat_snapshot()) {
+                                let (_, _, cores_delta) = compute_cpu_usage_delta(&sb, &sa);
+                                let non_llm: Vec<f32> = cores_delta
+                                    .iter()
+                                    .filter(|c| !pinned.contains(&(c.cpu_id as usize)))
+                                    .map(|c| c.busy_pct)
+                                    .collect();
+                                if !non_llm.is_empty() {
+                                    let avg = non_llm.iter().sum::<f32>() / (non_llm.len() as f32);
+                                    cpu.non_llm_cores_busy_under_load_pct = Some(avg);
+                                }
+                            }
+                            cpu.tier0_under_llm_load_latency = Some(load_lat);
+                            cpu.thermal_celsius_after = read_thermals_celsius();
+                            self.pet_watchdog_best_effort();
+                        }
+                    }
+
+                    // Update post-inference `gemma-worker` peak RSS/page-cache fields.
+                    if let Some(mem) = mem_report.as_mut() {
+                        if let Some(post_gw) =
+                            self.resolve_worker_pid().and_then(inspect_process_memory)
+                        {
+                            mem.post_infer_worker_rss_anon_kib = Some(post_gw.rss_anon_kib);
+                            mem.post_infer_worker_rss_file_kib = Some(post_gw.rss_file_kib);
+                            mem.llm_page_cache_kib = Some(post_gw.rss_file_kib);
+                            mem.gemma_worker = Some(post_gw);
+                        }
+                    }
+                } else if matches!(opts.scope, BenchScope::Llm) {
+                    return Err(format!(
+                        "LLM model is not loaded at `{}` ({})",
+                        info_now.model_path, info_now.quantized_format
+                    ));
+                }
+            }
+        }
+
+        let psi = get_psi_pressure().ok();
+        let uptime_ms = console_io::read_uptime_ms();
+        let total_bench_ms = suite_start.elapsed().as_millis() as u64;
+
+        Ok(BenchmarkSuiteReport {
+            schema_version: 1,
+            uptime_ms,
+            psi,
+            cpu: cpu_report,
+            memory: mem_report,
+            disk: disk_report,
+            llm: llm_report,
+            total_bench_ms,
+        })
     }
 }
 

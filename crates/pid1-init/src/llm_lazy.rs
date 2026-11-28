@@ -11,14 +11,15 @@
 //!    rather than triggering a `PID 1` kernel panic.
 
 use abi_contract::{
-    AgentStepOutcome, ConversationTurn, KernelEvent, LlmConstrainedEngine, LlmInferenceOutcome,
-    ModelRuntimeInfo,
+    AgentStepOutcome, ConversationTurn, InferenceBenchReport, KernelEvent, LlmConstrainedEngine,
+    LlmInferenceOutcome, ModelLoadMetrics, ModelRuntimeInfo,
 };
 use llm_harness::{GemmaLlmHarness, DEFAULT_MODEL_PATH};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::FromRawFd;
+use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 
 const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -38,6 +39,11 @@ enum WorkerRequest {
         history: Vec<ConversationTurn>,
         recent_events: Vec<KernelEvent>,
     },
+    Benchmark {
+        iterations: usize,
+    },
+    UnloadModel,
+    LoadModel,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -45,12 +51,18 @@ enum WorkerResponse {
     InitReady {
         info: ModelRuntimeInfo,
         seccomp_locked: bool,
+        load_ms: u64,
+        system_kv_prefill_ms: u64,
+        standby: bool,
     },
     InitFailed(String),
     InferResult(Result<LlmInferenceOutcome, String>),
     AgentStepResult(Result<AgentStepOutcome, String>),
     ReplyToken(String),
     ReplyDone(Result<String, String>),
+    BenchmarkResult(Result<InferenceBenchReport, String>),
+    UnloadResult(ModelRuntimeInfo),
+    LoadResult(Result<ModelLoadMetrics, String>),
 }
 
 struct PipeClient {
@@ -75,9 +87,16 @@ impl PipeClient {
 enum EngineState {
     WarmingUp { child_pid: i32 },
     Unloaded(ModelRuntimeInfo),
+    Standby {
+        info: ModelRuntimeInfo,
+        seccomp_locked: bool,
+        client: Arc<Mutex<PipeClient>>,
+    },
     Ready {
         info: ModelRuntimeInfo,
         seccomp_locked: bool,
+        load_ms: u64,
+        system_kv_prefill_ms: u64,
         client: Arc<Mutex<PipeClient>>,
     },
     Failed(String),
@@ -103,18 +122,38 @@ pub struct LazyGemmaEngine {
     state: Arc<LazyGemmaState>,
 }
 
+fn should_boot_lazy_standby() -> bool {
+    if std::env::var_os("SVC0_LLM_LAZY").is_some_and(|v| v == "1" || v == "true") {
+        return true;
+    }
+    if let Ok(cmdline) = std::fs::read_to_string("/proc/cmdline") {
+        if cmdline
+            .split_whitespace()
+            .any(|tok| tok == "svc0.llm=lazy" || tok == "svc0_llm=lazy")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl LazyGemmaEngine {
-    /// Fork `gemma-worker` to load [`DEFAULT_MODEL_PATH`] (`/models/model.gguf`) asynchronously.
+    /// Fork `gemma-worker` to load [`DEFAULT_MODEL_PATH`] (`/models/model.gguf`) asynchronously
+    /// (or wait in zero-weight standby if `SVC0_LLM_LAZY=1` / `svc0.llm=lazy` is set).
     ///
     /// Must be called while the caller (`PID 1`) is still single-threaded so `fork()` is free of
     /// multi-threaded allocator/lock hazards.
     pub fn spawn_default() -> Self {
-        Self::spawn_forked_with_loader(DEFAULT_MODEL_PATH, GemmaLlmHarness::new)
+        Self::spawn_forked_with_loader(DEFAULT_MODEL_PATH, should_boot_lazy_standby(), GemmaLlmHarness::new)
     }
 
-    fn spawn_forked_with_loader<F>(model_path: impl Into<String>, loader: F) -> Self
+    fn spawn_forked_with_loader<F>(
+        model_path: impl Into<String>,
+        boot_standby: bool,
+        loader: F,
+    ) -> Self
     where
-        F: FnOnce() -> GemmaLlmHarness,
+        F: Fn() -> GemmaLlmHarness,
     {
         let model_path = model_path.into();
         let mut req_fds = [-1i32; 2];
@@ -149,7 +188,7 @@ impl LazyGemmaEngine {
         if pid == 0 {
             close_fd_if_valid(req_fds[1]);
             close_fd_if_valid(resp_fds[0]);
-            run_gemma_worker_child(req_fds[0], resp_fds[1], loader);
+            run_gemma_worker_child(req_fds[0], resp_fds[1], &model_path, boot_standby, loader);
         }
 
         // Parent closes child's pipe ends.
@@ -177,7 +216,10 @@ impl LazyGemmaEngine {
                     Ok(Some(WorkerResponse::InitReady {
                         info,
                         seccomp_locked,
-                    })) if info.loaded => {
+                        load_ms,
+                        system_kv_prefill_ms,
+                        standby,
+                    })) if info.loaded || standby => {
                         let client = Arc::new(Mutex::new(PipeClient {
                             child_pid: pid,
                             req_tx,
@@ -185,11 +227,21 @@ impl LazyGemmaEngine {
                         }));
                         if let Ok(mut guard) = bg_state.inner.lock() {
                             if matches!(*guard, EngineState::WarmingUp { .. }) {
-                                *guard = EngineState::Ready {
-                                    info,
-                                    seccomp_locked,
-                                    client,
-                                };
+                                if standby {
+                                    *guard = EngineState::Standby {
+                                        info,
+                                        seccomp_locked,
+                                        client,
+                                    };
+                                } else {
+                                    *guard = EngineState::Ready {
+                                        info,
+                                        seccomp_locked,
+                                        load_ms,
+                                        system_kv_prefill_ms,
+                                        client,
+                                    };
+                                }
                             } else if let Ok(c) = client.lock() {
                                 c.terminate_and_reap();
                             }
@@ -266,12 +318,39 @@ impl LazyGemmaEngine {
         }
     }
 
+    /// Return the live `gemma-worker` child PID if running (`WarmingUp`, `Standby`, or `Ready`).
+    pub fn worker_pid(&self) -> Option<u32> {
+        let guard = self.state.inner.lock().ok()?;
+        let pid = match &*guard {
+            EngineState::WarmingUp { child_pid } => *child_pid,
+            EngineState::Standby { client, .. } | EngineState::Ready { client, .. } => {
+                client.lock().ok()?.child_pid
+            }
+            EngineState::Unloaded(_) | EngineState::Failed(_) => return None,
+        };
+        u32::try_from(pid).ok()
+    }
+
+    /// Return `(load_ms, system_kv_prefill_ms)` from the most recent model load in `gemma-worker`.
+    pub fn load_timings_ms(&self) -> Option<(u64, u64)> {
+        let guard = self.state.inner.lock().ok()?;
+        match &*guard {
+            EngineState::Ready {
+                load_ms,
+                system_kv_prefill_ms,
+                ..
+            } => Some((*load_ms, *system_kv_prefill_ms)),
+            _ => None,
+        }
+    }
+
     /// Returns whether a live `gemma-worker` process has confirmed its BPF `seccomp` lock.
     #[allow(dead_code)]
     pub fn is_worker_seccomp_locked(&self) -> Option<bool> {
         let guard = self.state.inner.lock().ok()?;
         match &*guard {
-            EngineState::Ready { seccomp_locked, .. } => Some(*seccomp_locked),
+            EngineState::Ready { seccomp_locked, .. }
+            | EngineState::Standby { seccomp_locked, .. } => Some(*seccomp_locked),
             _ => None,
         }
     }
@@ -287,7 +366,7 @@ impl LazyGemmaEngine {
                     child_to_kill = Some(*child_pid);
                     *guard = EngineState::Failed("shutdown requested".to_string());
                 }
-                EngineState::Ready { client, .. } => {
+                EngineState::Standby { client, .. } | EngineState::Ready { client, .. } => {
                     client_to_kill = Some(Arc::clone(client));
                     *guard = EngineState::Failed("shutdown requested".to_string());
                 }
@@ -306,7 +385,7 @@ impl LazyGemmaEngine {
         }
     }
 
-    fn acquire_ready(&self) -> Result<Arc<Mutex<PipeClient>>, String> {
+    fn wait_past_warmup(&self) -> Result<(), String> {
         let mut guard = self
             .state
             .inner
@@ -319,10 +398,75 @@ impl LazyGemmaEngine {
                 .wait(guard)
                 .map_err(|_| "lazy gemma condvar wait poisoned".to_string())?;
         }
+        Ok(())
+    }
+
+    fn acquire_ready(&self) -> Result<Arc<Mutex<PipeClient>>, String> {
+        self.wait_past_warmup()?;
+        let needs_auto_load = {
+            let guard = self
+                .state
+                .inner
+                .lock()
+                .map_err(|_| "lazy gemma state mutex poisoned".to_string())?;
+            match &*guard {
+                EngineState::Ready { client, .. } => return Ok(Arc::clone(client)),
+                EngineState::Standby { .. } => true,
+                EngineState::Unloaded(info) => {
+                    return Err(format!(
+                        "LLM model not loaded at `{}` ({})",
+                        info.model_path, info.quantized_format
+                    ));
+                }
+                EngineState::Failed(reason) => return Err(format!("LLM engine failed: {reason}")),
+                EngineState::WarmingUp { .. } => unreachable!(),
+            }
+        };
+
+        if needs_auto_load {
+            let _ = self.reload_model()?;
+        }
+
+        let guard = self
+            .state
+            .inner
+            .lock()
+            .map_err(|_| "lazy gemma state mutex poisoned".to_string())?;
         match &*guard {
             EngineState::Ready { client, .. } => Ok(Arc::clone(client)),
             EngineState::Unloaded(info) => Err(format!(
                 "LLM model not loaded at `{}` ({})",
+                info.model_path, info.quantized_format
+            )),
+            EngineState::Standby { info, .. } => Err(format!(
+                "LLM model remained in standby at `{}` ({})",
+                info.model_path, info.quantized_format
+            )),
+            EngineState::Failed(reason) => Err(format!("LLM engine failed: {reason}")),
+            EngineState::WarmingUp { .. } => unreachable!(),
+        }
+    }
+
+    fn acquire_worker_client(&self) -> Result<(Arc<Mutex<PipeClient>>, bool), String> {
+        self.wait_past_warmup()?;
+        let guard = self
+            .state
+            .inner
+            .lock()
+            .map_err(|_| "lazy gemma state mutex poisoned".to_string())?;
+        match &*guard {
+            EngineState::Ready {
+                client,
+                seccomp_locked,
+                ..
+            }
+            | EngineState::Standby {
+                client,
+                seccomp_locked,
+                ..
+            } => Ok((Arc::clone(client), *seccomp_locked)),
+            EngineState::Unloaded(info) => Err(format!(
+                "gemma-worker inactive: model absent at `{}` ({})",
                 info.model_path, info.quantized_format
             )),
             EngineState::Failed(reason) => Err(format!("LLM engine failed: {reason}")),
@@ -493,7 +637,9 @@ impl LlmConstrainedEngine for LazyGemmaEngine {
                 pinned_idle_cpus: Vec::new(),
                 system_kv_tokens: 0,
             },
-            EngineState::Unloaded(info) | EngineState::Ready { info, .. } => info.clone(),
+            EngineState::Unloaded(info)
+            | EngineState::Standby { info, .. }
+            | EngineState::Ready { info, .. } => info.clone(),
             EngineState::Failed(reason) => ModelRuntimeInfo {
                 loaded: false,
                 arch: "failed".to_string(),
@@ -504,11 +650,145 @@ impl LlmConstrainedEngine for LazyGemmaEngine {
             },
         }
     }
+
+    fn benchmark_inference(&self, iterations: usize) -> Result<InferenceBenchReport, String> {
+        let client = self.acquire_ready()?;
+        let mut guard = client
+            .lock()
+            .map_err(|_| "gemma-worker IPC mutex poisoned".to_string())?;
+
+        if let Err(err) = write_frame(&mut guard.req_tx, &WorkerRequest::Benchmark { iterations }) {
+            guard.terminate_and_reap();
+            drop(guard);
+            return Err(self.mark_failed(format!("gemma-worker IPC write failed: {err}")));
+        }
+
+        match read_frame::<WorkerResponse>(&mut guard.resp_rx) {
+            Ok(Some(WorkerResponse::BenchmarkResult(res))) => res,
+            Ok(Some(_)) => Err("unexpected response variant from gemma-worker".to_string()),
+            Ok(None) => {
+                let status_desc = wait_and_describe_exit(guard.child_pid);
+                drop(guard);
+                Err(self.mark_failed(format!(
+                    "gemma-worker terminated during benchmark ({status_desc})"
+                )))
+            }
+            Err(err) => {
+                guard.terminate_and_reap();
+                drop(guard);
+                Err(self.mark_failed(format!("gemma-worker IPC read failed: {err}")))
+            }
+        }
+    }
+
+    fn unload_model(&self) -> Result<String, String> {
+        let (client, seccomp_locked) = self.acquire_worker_client()?;
+        let mut guard = client
+            .lock()
+            .map_err(|_| "gemma-worker IPC mutex poisoned".to_string())?;
+
+        if let Err(err) = write_frame(&mut guard.req_tx, &WorkerRequest::UnloadModel) {
+            guard.terminate_and_reap();
+            drop(guard);
+            return Err(self.mark_failed(format!("gemma-worker IPC write failed: {err}")));
+        }
+
+        let new_info = match read_frame::<WorkerResponse>(&mut guard.resp_rx) {
+            Ok(Some(WorkerResponse::UnloadResult(info))) => info,
+            Ok(Some(_)) => return Err("unexpected response variant during unload".to_string()),
+            Ok(None) => {
+                let status_desc = wait_and_describe_exit(guard.child_pid);
+                drop(guard);
+                return Err(self.mark_failed(format!(
+                    "gemma-worker terminated during unload ({status_desc})"
+                )));
+            }
+            Err(err) => {
+                guard.terminate_and_reap();
+                drop(guard);
+                return Err(self.mark_failed(format!("gemma-worker IPC read failed: {err}")));
+            }
+        };
+        let pid = guard.child_pid;
+        drop(guard);
+
+        if let Ok(mut st) = self.state.inner.lock() {
+            *st = EngineState::Standby {
+                info: new_info.clone(),
+                seccomp_locked,
+                client,
+            };
+        }
+
+        Ok(format!(
+            "unloaded model weights from gemma-worker (pid={pid}); worker remains in seccomp standby"
+        ))
+    }
+
+    fn reload_model(&self) -> Result<ModelLoadMetrics, String> {
+        let (client, seccomp_locked) = self.acquire_worker_client()?;
+        let mut guard = client
+            .lock()
+            .map_err(|_| "gemma-worker IPC mutex poisoned".to_string())?;
+
+        if let Err(err) = write_frame(&mut guard.req_tx, &WorkerRequest::LoadModel) {
+            guard.terminate_and_reap();
+            drop(guard);
+            return Err(self.mark_failed(format!("gemma-worker IPC write failed: {err}")));
+        }
+
+        let metrics = match read_frame::<WorkerResponse>(&mut guard.resp_rx) {
+            Ok(Some(WorkerResponse::LoadResult(res))) => res?,
+            Ok(Some(_)) => return Err("unexpected response variant during reload".to_string()),
+            Ok(None) => {
+                let status_desc = wait_and_describe_exit(guard.child_pid);
+                drop(guard);
+                return Err(self.mark_failed(format!(
+                    "gemma-worker terminated during reload ({status_desc})"
+                )));
+            }
+            Err(err) => {
+                guard.terminate_and_reap();
+                drop(guard);
+                return Err(self.mark_failed(format!("gemma-worker IPC read failed: {err}")));
+            }
+        };
+        drop(guard);
+
+        if let Ok(mut st) = self.state.inner.lock() {
+            *st = EngineState::Ready {
+                info: metrics.info.clone(),
+                seccomp_locked,
+                load_ms: metrics.load_ms,
+                system_kv_prefill_ms: metrics.system_kv_prefill_ms,
+                client,
+            };
+        }
+
+        Ok(metrics)
+    }
 }
 
-fn run_gemma_worker_child<F>(req_read_fd: i32, resp_write_fd: i32, loader: F) -> !
+fn standby_runtime_info(model_path: &str) -> ModelRuntimeInfo {
+    ModelRuntimeInfo {
+        loaded: false,
+        arch: "standby".to_string(),
+        model_path: model_path.to_string(),
+        quantized_format: "unloaded standby (gemma-worker seccomp locked)".to_string(),
+        pinned_idle_cpus: Vec::new(),
+        system_kv_tokens: 0,
+    }
+}
+
+fn run_gemma_worker_child<F>(
+    req_read_fd: i32,
+    resp_write_fd: i32,
+    model_path: &str,
+    boot_standby: bool,
+    loader: F,
+) -> !
 where
-    F: FnOnce() -> GemmaLlmHarness,
+    F: Fn() -> GemmaLlmHarness,
 {
     // SAFETY: Resetting inherited parent signal handlers and binding child death to parent exit
     // inside the forked `gemma-worker` process.
@@ -528,46 +808,105 @@ where
     // SAFETY: `resp_write_fd` is a uniquely owned write-end pipe FD in the child.
     let mut resp_tx = unsafe { File::from_raw_fd(resp_write_fd) };
 
-    let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(loader));
-    let harness = match loaded {
-        Ok(h) => h,
-        Err(_) => {
-            let _ = write_frame(
-                &mut resp_tx,
-                &WorkerResponse::InitFailed("gemma-worker panicked during initialization".into()),
-            );
+    let mut current_harness: Option<GemmaLlmHarness> = if boot_standby && Path::new(model_path).exists()
+    {
+        let info = standby_runtime_info(model_path);
+        if write_frame(
+            &mut resp_tx,
+            &WorkerResponse::InitReady {
+                info,
+                seccomp_locked,
+                load_ms: 0,
+                system_kv_prefill_ms: 0,
+                standby: true,
+            },
+        )
+        .is_err()
+        {
             std::process::exit(1);
         }
-    };
+        None
+    } else {
+        let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&loader));
+        let harness = match loaded {
+            Ok(h) => h,
+            Err(_) => {
+                let _ = write_frame(
+                    &mut resp_tx,
+                    &WorkerResponse::InitFailed(
+                        "gemma-worker panicked during initialization".into(),
+                    ),
+                );
+                std::process::exit(1);
+            }
+        };
 
-    let info = harness.model_info();
-    let is_loaded = info.loaded;
-    if write_frame(
-        &mut resp_tx,
-        &WorkerResponse::InitReady {
-            info,
-            seccomp_locked,
-        },
-    )
-    .is_err()
-    {
-        std::process::exit(1);
-    }
-    if !is_loaded {
-        std::process::exit(0);
-    }
+        let metrics = harness.load_metrics();
+        let is_loaded = metrics.info.loaded;
+        if write_frame(
+            &mut resp_tx,
+            &WorkerResponse::InitReady {
+                info: metrics.info,
+                seccomp_locked,
+                load_ms: metrics.load_ms,
+                system_kv_prefill_ms: metrics.system_kv_prefill_ms,
+                standby: false,
+            },
+        )
+        .is_err()
+        {
+            std::process::exit(1);
+        }
+        if !is_loaded {
+            std::process::exit(0);
+        }
+        Some(harness)
+    };
 
     while let Ok(Some(req)) = read_frame::<WorkerRequest>(&mut req_rx) {
         match req {
+            WorkerRequest::UnloadModel => {
+                current_harness = None;
+                let info = standby_runtime_info(model_path);
+                if write_frame(&mut resp_tx, &WorkerResponse::UnloadResult(info)).is_err() {
+                    break;
+                }
+            }
+            WorkerRequest::LoadModel => {
+                current_harness = None;
+                let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(&loader)) {
+                    Ok(h) => {
+                        let m = h.load_metrics();
+                        if m.info.loaded {
+                            current_harness = Some(h);
+                            Ok(m)
+                        } else {
+                            Err(format!(
+                                "LLM model not loaded at `{}` ({})",
+                                m.info.model_path, m.info.quantized_format
+                            ))
+                        }
+                    }
+                    Err(_) => Err("gemma-worker panicked during model reload".to_string()),
+                };
+                if write_frame(&mut resp_tx, &WorkerResponse::LoadResult(res)).is_err() {
+                    break;
+                }
+            }
             WorkerRequest::Infer {
                 user_prompt,
                 recent_events,
             } => {
-                let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    harness.infer_tool(&user_prompt, &recent_events)
-                })) {
-                    Ok(r) => r,
-                    Err(_) => Err("gemma-worker panicked during inference".to_string()),
+                let res = match current_harness.as_ref() {
+                    Some(harness) => {
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            harness.infer_tool(&user_prompt, &recent_events)
+                        })) {
+                            Ok(r) => r,
+                            Err(_) => Err("gemma-worker panicked during inference".to_string()),
+                        }
+                    }
+                    None => Err("LLM model is currently unloaded".to_string()),
                 };
                 if write_frame(&mut resp_tx, &WorkerResponse::InferResult(res)).is_err() {
                     break;
@@ -578,11 +917,16 @@ where
                 recent_events,
                 step_index,
             } => {
-                let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    harness.infer_agent_step(&history, &recent_events, step_index)
-                })) {
-                    Ok(r) => r,
-                    Err(_) => Err("gemma-worker panicked during agent step".to_string()),
+                let res = match current_harness.as_ref() {
+                    Some(harness) => {
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            harness.infer_agent_step(&history, &recent_events, step_index)
+                        })) {
+                            Ok(r) => r,
+                            Err(_) => Err("gemma-worker panicked during agent step".to_string()),
+                        }
+                    }
+                    None => Err("LLM model is currently unloaded".to_string()),
                 };
                 if write_frame(&mut resp_tx, &WorkerResponse::AgentStepResult(res)).is_err() {
                     break;
@@ -593,24 +937,47 @@ where
                 recent_events,
             } => {
                 let mut stream_err = false;
-                let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    harness.stream_english_reply(&history, &recent_events, &mut |chunk| {
-                        if !stream_err
-                            && write_frame(
-                                &mut resp_tx,
-                                &WorkerResponse::ReplyToken(chunk.to_string()),
-                            )
-                            .is_err()
-                        {
-                            stream_err = true;
+                let res = match current_harness.as_ref() {
+                    Some(harness) => {
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            harness.stream_english_reply(&history, &recent_events, &mut |chunk| {
+                                if !stream_err
+                                    && write_frame(
+                                        &mut resp_tx,
+                                        &WorkerResponse::ReplyToken(chunk.to_string()),
+                                    )
+                                    .is_err()
+                                {
+                                    stream_err = true;
+                                }
+                            })
+                        })) {
+                            Ok(r) => r,
+                            Err(_) => {
+                                Err("gemma-worker panicked during reply synthesis".to_string())
+                            }
                         }
-                    })
-                })) {
-                    Ok(r) => r,
-                    Err(_) => Err("gemma-worker panicked during reply synthesis".to_string()),
+                    }
+                    None => Err("LLM model is currently unloaded".to_string()),
                 };
                 if stream_err || write_frame(&mut resp_tx, &WorkerResponse::ReplyDone(res)).is_err()
                 {
+                    break;
+                }
+            }
+            WorkerRequest::Benchmark { iterations } => {
+                let res = match current_harness.as_ref() {
+                    Some(harness) => {
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            harness.benchmark_inference(iterations)
+                        })) {
+                            Ok(r) => r,
+                            Err(_) => Err("gemma-worker panicked during benchmark".to_string()),
+                        }
+                    }
+                    None => Err("LLM model is currently unloaded".to_string()),
+                };
+                if write_frame(&mut resp_tx, &WorkerResponse::BenchmarkResult(res)).is_err() {
                     break;
                 }
             }
@@ -782,10 +1149,11 @@ mod tests {
 
     #[test]
     fn forked_worker_transitions_to_unloaded_when_model_absent() {
-        let engine = LazyGemmaEngine::spawn_forked_with_loader("/nonexistent/model.gguf", || {
-            std::thread::sleep(Duration::from_millis(30));
-            GemmaLlmHarness::new()
-        });
+        let engine =
+            LazyGemmaEngine::spawn_forked_with_loader("/nonexistent/model.gguf", false, || {
+                std::thread::sleep(Duration::from_millis(30));
+                GemmaLlmHarness::new()
+            });
 
         let early = engine.model_info();
         assert!(!early.loaded);
@@ -800,7 +1168,7 @@ mod tests {
 
     #[test]
     fn forked_worker_panic_or_crash_transitions_to_failed_without_hanging() {
-        let engine = LazyGemmaEngine::spawn_forked_with_loader("/models/crash.gguf", || {
+        let engine = LazyGemmaEngine::spawn_forked_with_loader("/models/crash.gguf", false, || {
             panic!("simulated loader panic / crash");
         });
 
@@ -812,7 +1180,7 @@ mod tests {
         assert!(err.contains("failed"), "unexpected err: {err}");
         assert_eq!(engine.model_info().arch, "failed");
 
-        let oom_engine = LazyGemmaEngine::spawn_forked_with_loader("/models/oom.gguf", || {
+        let oom_engine = LazyGemmaEngine::spawn_forked_with_loader("/models/oom.gguf", false, || {
             // SAFETY: Simulating sudden OOM termination inside child process only.
             unsafe { libc::_exit(137) };
         });

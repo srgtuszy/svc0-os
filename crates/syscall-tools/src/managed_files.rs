@@ -11,7 +11,10 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use abi_contract::{ManagedFileContent, StateSnapshot, SysAdminTool, MAX_MANAGED_FILE_BYTES};
+use abi_contract::{
+    ManagedFileContent, StateSnapshot, SysAdminTool, ALLOWED_MANAGED_FILE_PREFIXES,
+    MAX_MANAGED_FILE_BYTES, PROTECTED_FILE_PATHS,
+};
 
 /// Safety ceiling when snapshotting a pre-existing managed file before overwrite (256 KiB).
 const MAX_SNAPSHOT_FILE_BYTES: u64 = 256 * 1024;
@@ -53,6 +56,16 @@ fn verify_resolved_virtual_target(
         )
     })?;
     let virt = format!("/{}", rel.to_string_lossy());
+    if PROTECTED_FILE_PATHS.contains(&virt.as_str())
+        || virt.starts_with("/etc/apk/keys")
+        || !ALLOWED_MANAGED_FILE_PREFIXES
+            .iter()
+            .any(|pfx| virt.starts_with(pfx))
+    {
+        return Err(format!(
+            "resolved target '{virt}' for '{original_path}' is protected or outside managed prefixes"
+        ));
+    }
     SysAdminTool::ReadConfigFile { file_path: virt }
         .validate()
         .map_err(|e| format!("symlink target for '{original_path}' rejected: {e}"))
@@ -163,8 +176,22 @@ fn resolve_managed_path(
             if !meta.is_file() {
                 return Err(format!("managed path '{file_path}' is not a regular file"));
             }
+            let canon_target = fs::canonicalize(&target)
+                .map_err(|e| format!("failed to canonicalize '{file_path}': {e}"))?;
+            verify_resolved_virtual_target(&canon_root, &canon_target, file_path)?;
+            return Ok(canon_target);
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let check_path = if cur.exists() {
+                let canon_parent = fs::canonicalize(&cur).map_err(|err| {
+                    format!("failed to canonicalize parent for '{file_path}': {err}")
+                })?;
+                canon_parent.join(leaf)
+            } else {
+                target.clone()
+            };
+            verify_resolved_virtual_target(&canon_root, &check_path, file_path)?;
+        }
         Err(e) => {
             return Err(format!("failed to stat '{file_path}': {e}"));
         }
@@ -579,6 +606,42 @@ mod tests {
         // Binary / invalid UTF-8 file must be rejected on read.
         fs::write(root.join("data/bin.dat"), [0xff, 0xfe, 0xfd]).unwrap();
         assert!(read_config_file(&root, "/data/bin.dat").is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_directory_symlink_bypass_into_protected_paths() {
+        let root = temp_root("dir-symlink-bypass");
+        fs::create_dir_all(root.join("data/var/lib/svc0/ble")).unwrap();
+        fs::write(
+            root.join("data/var/lib/svc0/ble/bonds.json"),
+            r#"{"bonds":[]}"#,
+        )
+        .unwrap();
+        symlink("ble", root.join("data/var/lib/svc0/b")).unwrap();
+
+        assert!(read_config_file(&root, "/data/var/lib/svc0/b/bonds.json").is_err());
+        assert!(write_managed_file(&root, "/data/var/lib/svc0/b/bonds.json", "{}").is_err());
+        assert!(snapshot_managed_file(&root, "/data/var/lib/svc0/b/bonds.json").is_err());
+
+        // Leaf symlink to protected bond vault or outside allowed prefix (/boot/ble.conf)
+        fs::create_dir_all(root.join("var/www")).unwrap();
+        fs::create_dir_all(root.join("var/lib/svc0/ble")).unwrap();
+        fs::write(root.join("var/lib/svc0/ble/bonds.json"), "{}").unwrap();
+        symlink(
+            "../../var/lib/svc0/ble/bonds.json",
+            root.join("var/www/index.html"),
+        )
+        .unwrap();
+        assert!(read_config_file(&root, "/var/www/index.html").is_err());
+        assert!(write_managed_file(&root, "/var/www/index.html", "x").is_err());
+
+        fs::create_dir_all(root.join("etc")).unwrap();
+        fs::create_dir_all(root.join("boot")).unwrap();
+        fs::write(root.join("boot/ble.conf"), "powered = true\n").unwrap();
+        symlink("../boot/ble.conf", root.join("etc/ble.conf")).unwrap();
+        assert!(read_config_file(&root, "/etc/ble.conf").is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

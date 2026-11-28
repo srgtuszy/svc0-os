@@ -12,11 +12,14 @@ use abi_contract::{
 
 use crate::ble::adv_iot::{build_adv_payload, decode_ble_ad, AdvBuildRequest};
 use crate::ble::att::{
-    decode_characteristic_value, encode_att_uuid, parse_att_uuid, resolve_gatt_target_uuid, AttPdu,
-    GattServerConfigDoc, GattServerTable, NUS_RX_UUID, NUS_SVC_UUID,
+    decode_characteristic_value, encode_att_uuid, parse_att_uuid, resolve_gatt_target_uuid,
+    step_characteristics_rsp, step_primary_services_rsp, AttPdu, GattServerConfigDoc,
+    GattServerTable, MAX_DISCOVERED_CHARS_PER_SERVICE, MAX_DISCOVERED_SERVICES, NUS_RX_UUID,
+    NUS_SVC_UUID,
 };
 use crate::ble::mgmt::{
     bdaddr_from_le_bytes, bdaddr_to_le_bytes, decode_mgmt_frame, encode_mgmt_frame,
+    should_accept_user_confirm,
 };
 use crate::ble::vault::{
     bond_vault_path, load_bonds, remove_bond, upsert_bond, BleBondRecord,
@@ -618,4 +621,100 @@ fn simulated_ble_tools_and_snapshot_rollbacks_roundtrip() {
         .is_err());
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn strips_control_chars_from_untrusted_rf_strings() {
+    for payload in [
+        b"\x1b[2J\x1b]0;pwn\x07".as_slice(),
+        b"ok\r\n[reflex] fake".as_slice(),
+    ] {
+        let mut ad = vec![(1 + payload.len()) as u8, 0x09];
+        ad.extend_from_slice(payload);
+        let parsed = decode_ble_ad(&ad);
+        if let Some(decoded) = parsed.name {
+            assert!(
+                !decoded.chars().any(|c| c.is_control()),
+                "control char leaked into AD name: {decoded:?}"
+            );
+        }
+
+        let (utf8, dec) = decode_characteristic_value(NUS_RX_UUID, payload);
+        if let Some(u) = utf8 {
+            assert!(!u.chars().any(|c| c.is_control()), "control char in utf8: {u:?}");
+        }
+        if let Some(d) = dec {
+            assert!(!d.chars().any(|c| c.is_control()), "control char in decoded: {d:?}");
+        }
+    }
+}
+
+#[test]
+fn att_discovery_rejects_non_monotonic_handles_and_enforces_caps() {
+    let mut svcs = Vec::new();
+    // Regressing start_handle (0x0003 < cur_start 0x0005)
+    let bad_svc = [0x03, 0x00, 0x08, 0x00, 0x1A, 0x18];
+    assert_eq!(
+        step_primary_services_rsp(0x0005, 6, &bad_svc, &mut svcs).unwrap(),
+        None
+    );
+    assert!(svcs.is_empty());
+
+    // Inverted range (end < start)
+    let inv_svc = [0x0A, 0x00, 0x05, 0x00, 0x1A, 0x18];
+    assert_eq!(
+        step_primary_services_rsp(0x0005, 6, &inv_svc, &mut svcs).unwrap(),
+        None
+    );
+
+    // Service count cap <= MAX_DISCOVERED_SERVICES
+    for i in 0..=MAX_DISCOVERED_SERVICES {
+        let s = (i as u16) * 2 + 1;
+        let e = s + 1;
+        let mut data = Vec::new();
+        data.extend_from_slice(&s.to_le_bytes());
+        data.extend_from_slice(&e.to_le_bytes());
+        data.extend_from_slice(&[0x1A, 0x18]);
+        let next = step_primary_services_rsp(s, 6, &data, &mut svcs).unwrap();
+        if svcs.len() >= MAX_DISCOVERED_SERVICES {
+            assert_eq!(next, None);
+            break;
+        }
+    }
+    assert_eq!(svcs.len(), MAX_DISCOVERED_SERVICES);
+
+    // Non-monotonic characteristic handles & cap <= MAX_DISCOVERED_CHARS_PER_SERVICE
+    let mut chars = Vec::new();
+    let bad_ch = [0x04, 0x00, 0x02, 0x05, 0x00, 0x6E, 0x2A];
+    assert_eq!(
+        step_characteristics_rsp(0x0006, 0x0020, 7, &bad_ch, &mut chars).unwrap(),
+        None
+    );
+    for i in 0..=MAX_DISCOVERED_CHARS_PER_SERVICE {
+        let h = (i as u16) + 1;
+        let mut data = Vec::new();
+        data.extend_from_slice(&h.to_le_bytes());
+        data.push(0x02);
+        data.extend_from_slice(&(h + 100).to_le_bytes());
+        data.extend_from_slice(&[0x6E, 0x2A]);
+        let next = step_characteristics_rsp(h, 0x1000, 7, &data, &mut chars).unwrap();
+        if chars.len() >= MAX_DISCOVERED_CHARS_PER_SERVICE {
+            assert_eq!(next, None);
+            break;
+        }
+    }
+    assert_eq!(chars.len(), MAX_DISCOVERED_CHARS_PER_SERVICE);
+}
+
+#[test]
+fn smp_user_confirm_and_strict_bdaddr_checks() {
+    assert!(bdaddr_to_le_bytes("+A:BB:CC:DD:EE:FF").is_err());
+    // Unsolicited confirm_hint == 0 (MITM numeric comparison) must NEVER auto-accept.
+    assert!(!should_accept_user_confirm(0, BleScMode::On, false));
+    assert!(!should_accept_user_confirm(0, BleScMode::Only, false));
+    // Just-Works confirm_hint != 0 is rejected under BleScMode::Only unless explicit pairing.
+    assert!(!should_accept_user_confirm(1, BleScMode::Only, false));
+    assert!(should_accept_user_confirm(1, BleScMode::On, false));
+    // Explicit active pairing session is allowed.
+    assert!(should_accept_user_confirm(0, BleScMode::Only, true));
 }

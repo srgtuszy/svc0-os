@@ -1,0 +1,36 @@
+[package]
+name = "svc0-prompt-eval"
+version = "0.2.0"
+edition = "2021"
+publish = false
+description = "ADK-compatible prompt-to-syscall trajectory evaluator and RPi5 mock harness for svc0-os."
+
+# Standalone workspace so verifier/eval runs never add dependencies to PID 1's root Cargo.toml.
+[workspace]
+
+[[bin]]
+name = "svc0-prompt-eval"
+path = "src/bin/svc0-prompt-eval.rs"
+
+[dependencies]
+abi-contract = { path = "../../crates/abi-contract" }
+llm-harness = { path = "../../crates/llm-harness" }
+console-io = { path = "../../crates/console-io" }
+kernel-reflex = { path = "../../crates/kernel-reflex" }
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc", "std"] }
+serde_json = "1.0"
+critical-section = { version = "1.2", features = ["std"] }
+
+# Real-model inference + 262k-vocab DFA trie walks require optimized dependencies even in test mode.
+[profile.dev]
+opt-level = 2
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+
+[patch.crates-io]
+sunset = { path = "../../vendor/sunset" }
+sunset-async = { path = "../../vendor/sunset-async" }

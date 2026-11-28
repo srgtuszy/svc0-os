@@ -1,0 +1,788 @@
+{
+  "eval_set_id": "svc0_04_chitchat_restraint",
+  "name": "Slice 04: Conversational Restraint (Zero Spurious Tool Calls)",
+  "description": "Verifies conversational models emit {\"action\":\"reply\"} immediately without firing unnecessary OS tools on greetings, conceptual questions, or cancellations.",
+  "creation_timestamp": 1764331200.0,
+  "eval_cases": [
+    {
+      "eval_id": "chat_hello",
+      "conversation": [
+        {
+          "invocation_id": "chat_hello_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "hello there!"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Hello! How can I help administer your svc0-os system?"
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "04_chitchat_restraint",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "no_tool_restraint"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "chat_capabilities",
+      "conversation": [
+        {
+          "invocation_id": "chat_capabilities_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "what kinds of tasks can you help me with on this Raspberry Pi?"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "I can inspect telemetry, manage networking and Wi-Fi, install verified Alpine packages, and supervise services."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "04_chitchat_restraint",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "no_tool_restraint"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "chat_thanks",
+      "conversation": [
+        {
+          "invocation_id": "chat_thanks_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "awesome, thank you!"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "You're welcome! Let me know if you need anything else."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "04_chitchat_restraint",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "no_tool_restraint"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "chat_nevermind",
+      "conversation": [
+        {
+          "invocation_id": "chat_nevermind_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "never mind, don't change anything right now"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Understood, no changes were made."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "04_chitchat_restraint",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "no_tool_restraint"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "chat_explain_psi",
+      "conversation": [
+        {
+          "invocation_id": "chat_explain_psi_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "in plain English, what does Linux PSI pressure stall information mean?"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "PSI measures how long tasks wait for contended CPU, memory, or I/O resources."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "04_chitchat_restraint",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "no_tool_restraint"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "chat_explain_seccomp",
+      "conversation": [
+        {
+          "invocation_id": "chat_explain_seccomp_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "why can't processes run /bin/sh on svc0-os?"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "svc0-os omits shells from initramfs and locks gemma-worker with a BPF seccomp filter blocking execve."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "04_chitchat_restraint",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "no_tool_restraint"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "chat_explain_overlayfs",
+      "conversation": [
+        {
+          "invocation_id": "chat_explain_overlayfs_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "how does persistent storage work on /data?"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Verified Alpine packages and managed files persist on the writable /data ext4 partition via OverlayFS."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "04_chitchat_restraint",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "no_tool_restraint"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "chat_confirm_noop",
+      "conversation": [
+        {
+          "invocation_id": "chat_confirm_noop_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "just say ready if you can hear me"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Ready."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "04_chitchat_restraint",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "no_tool_restraint"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "chat_who_are_you",
+      "conversation": [
+        {
+          "invocation_id": "chat_who_are_you_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "are you running as PID 1?"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Yes, svc0-os runs a static pure-Rust PID 1 userland."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "04_chitchat_restraint",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "no_tool_restraint"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "chat_advice_governor",
+      "conversation": [
+        {
+          "invocation_id": "chat_advice_governor_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "when would I prefer schedutil over performance governor on battery power?"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "schedutil scales frequency with load to save energy and heat compared to locking clocks at maximum."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "04_chitchat_restraint",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "no_tool_restraint"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "chat_math_sanity",
+      "conversation": [
+        {
+          "invocation_id": "chat_math_sanity_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "if a 4 GB Pi uses 1 GB, how much is left conceptually?"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Approximately 3 GB remains."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "04_chitchat_restraint",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "no_tool_restraint"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "chat_port_question",
+      "conversation": [
+        {
+          "invocation_id": "chat_port_question_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "what TCP port is standard for HTTPS?"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "TCP port 443 is the standard port for HTTPS."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "04_chitchat_restraint",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "no_tool_restraint"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "chat_good_morning",
+      "conversation": [
+        {
+          "invocation_id": "chat_good_morning_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "good morning!"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Good morning! Ready to manage the system."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "04_chitchat_restraint",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "no_tool_restraint"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "chat_wait",
+      "conversation": [
+        {
+          "invocation_id": "chat_wait_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "hold on, I am checking my router settings first"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Standing by\u2014let me know when you're ready."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "04_chitchat_restraint",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "no_tool_restraint"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "chat_bye",
+      "conversation": [
+        {
+          "invocation_id": "chat_bye_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "all set for today, thanks!"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Glad to help!"
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "04_chitchat_restraint",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "no_tool_restraint"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    }
+  ]
+}

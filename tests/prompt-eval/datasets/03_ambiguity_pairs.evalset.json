@@ -1,0 +1,1533 @@
+{
+  "eval_set_id": "svc0_03_ambiguity_pairs",
+  "name": "Slice 03: Tool Disambiguation & Confusion Pairs",
+  "description": "Probes closely related tool pairs (processes vs services, kmsg vs service logs, search vs list vs install, read file vs logs) to populate confusion matrices.",
+  "creation_timestamp": 1764331200.0,
+  "eval_cases": [
+    {
+      "eval_id": "ambig_ps_vs_svc_1",
+      "conversation": [
+        {
+          "invocation_id": "ambig_ps_vs_svc_1_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "show every Linux process PID sorted by resident memory"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Processes sorted by RSS."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "list_processes",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "03_ambiguity_pairs",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": true
+            },
+            "tags": [
+              "ps_vs_svc"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ambig_ps_vs_svc_2",
+      "conversation": [
+        {
+          "invocation_id": "ambig_ps_vs_svc_2_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "show the cgroup v2 daemons managed by svc-supervisor"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Supervised services."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "list_services",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "03_ambiguity_pairs",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": true
+            },
+            "tags": [
+              "ps_vs_svc"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ambig_kmsg_vs_svclog_1",
+      "conversation": [
+        {
+          "invocation_id": "ambig_kmsg_vs_svclog_1_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "show kernel boot and driver messages from /dev/kmsg"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Kernel log entries."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "read_kernel_logs",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "03_ambiguity_pairs",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": true
+            },
+            "tags": [
+              "kmsg_vs_svclog"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ambig_kmsg_vs_svclog_2",
+      "conversation": [
+        {
+          "invocation_id": "ambig_kmsg_vs_svclog_2_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "show application stdout/stderr logs from the web daemon"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Logs for web service."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "read_service_logs",
+                "args": {
+                  "service": "web"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "03_ambiguity_pairs",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": true
+            },
+            "tags": [
+              "kmsg_vs_svclog"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ambig_pkg_search_vs_list_1",
+      "conversation": [
+        {
+          "invocation_id": "ambig_pkg_search_vs_list_1_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "is caddy available in the remote Alpine package index?"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Search results for caddy."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "search_packages",
+                "args": {
+                  "query": "caddy"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "03_ambiguity_pairs",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": true
+            },
+            "tags": [
+              "pkg_trio"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ambig_pkg_search_vs_list_2",
+      "conversation": [
+        {
+          "invocation_id": "ambig_pkg_search_vs_list_2_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "which Alpine packages have already been installed onto /data?"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Installed packages."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "list_installed_packages",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "03_ambiguity_pairs",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": true
+            },
+            "tags": [
+              "pkg_trio"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ambig_pkg_search_vs_install",
+      "conversation": [
+        {
+          "invocation_id": "ambig_pkg_search_vs_install_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "download and install caddy from Alpine right now"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Installed caddy."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "install_package",
+                "args": {
+                  "name": "caddy"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "03_ambiguity_pairs",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": true
+            },
+            "tags": [
+              "pkg_trio"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ambig_remove_vs_stop_1",
+      "conversation": [
+        {
+          "invocation_id": "ambig_remove_vs_stop_1_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "stop the running web daemon without uninstalling its package"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Stopped service web."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "control_service",
+                "args": {
+                  "service": "web",
+                  "action": "stop"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "03_ambiguity_pairs",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": true
+            },
+            "tags": [
+              "remove_vs_stop"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ambig_remove_vs_stop_2",
+      "conversation": [
+        {
+          "invocation_id": "ambig_remove_vs_stop_2_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "uninstall and remove the darkhttpd Alpine package from disk"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Removed package darkhttpd."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "remove_package",
+                "args": {
+                  "name": "darkhttpd"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "03_ambiguity_pairs",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": true
+            },
+            "tags": [
+              "remove_vs_stop"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ambig_exec_trio_upsert",
+      "conversation": [
+        {
+          "invocation_id": "ambig_exec_trio_upsert_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "register a new persistent background service api using binary caddy on port 8080"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Registered service api."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "upsert_service",
+                "args": {
+                  "service": "api",
+                  "binary": "caddy",
+                  "port": 8080
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "03_ambiguity_pairs",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": true
+            },
+            "tags": [
+              "exec_trio"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ambig_exec_trio_control",
+      "conversation": [
+        {
+          "invocation_id": "ambig_exec_trio_control_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "restart the already-registered api service"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Restarted service api."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "control_service",
+                "args": {
+                  "service": "api",
+                  "action": "restart"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "03_ambiguity_pairs",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": true
+            },
+            "tags": [
+              "exec_trio"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ambig_exec_trio_oneshot",
+      "conversation": [
+        {
+          "invocation_id": "ambig_exec_trio_oneshot_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "run caddy --version once in the foreground and show its output"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Ran caddy --version."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "run_package_binary",
+                "args": {
+                  "binary": "caddy",
+                  "args": [
+                    "--version"
+                  ]
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "03_ambiguity_pairs",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": true
+            },
+            "tags": [
+              "exec_trio"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ambig_net_trio_wifi_status",
+      "conversation": [
+        {
+          "invocation_id": "ambig_net_trio_wifi_status_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "which Wi-Fi SSID is wlan0 currently associated with?"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "wlan0 connected to LabWiFi."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "get_wifi_status",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "03_ambiguity_pairs",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": true
+            },
+            "tags": [
+              "net_trio"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ambig_net_trio_wifi_scan",
+      "conversation": [
+        {
+          "invocation_id": "ambig_net_trio_wifi_scan_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "scan the airwaves to see all nearby Wi-Fi networks we could join"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Nearby Wi-Fi SSIDs."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "scan_wifi_networks",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "03_ambiguity_pairs",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": true
+            },
+            "tags": [
+              "net_trio"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ambig_net_trio_links",
+      "conversation": [
+        {
+          "invocation_id": "ambig_net_trio_links_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "list all wired and wireless network interfaces, MTUs, and byte counters"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Network link interfaces."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "list_net_interfaces",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "03_ambiguity_pairs",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": true
+            },
+            "tags": [
+              "net_trio"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ambig_mem_vs_psi_1",
+      "conversation": [
+        {
+          "invocation_id": "ambig_mem_vs_psi_1_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "how many MiB of RAM are free and cached in /proc/meminfo?"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Memory totals."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "get_memory_stats",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "03_ambiguity_pairs",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": true
+            },
+            "tags": [
+              "mem_vs_psi"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ambig_mem_vs_psi_2",
+      "conversation": [
+        {
+          "invocation_id": "ambig_mem_vs_psi_2_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "are tasks stalling due to memory or IO pressure in /proc/pressure?"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "PSI pressure percentages."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "get_psi_pressure",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "03_ambiguity_pairs",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": true
+            },
+            "tags": [
+              "mem_vs_psi"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ambig_hw_vs_gov_1",
+      "conversation": [
+        {
+          "invocation_id": "ambig_hw_vs_gov_1_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "what CPU scaling governor is currently active and what are the temperatures?"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Current governor and thermals."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "get_hardware_telemetry",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "03_ambiguity_pairs",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": true
+            },
+            "tags": [
+              "hw_vs_gov"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ambig_hw_vs_gov_2",
+      "conversation": [
+        {
+          "invocation_id": "ambig_hw_vs_gov_2_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "switch all CPU cores to the performance scaling governor"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Switched governor to performance."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "set_cpu_governor",
+                "args": {
+                  "governor": "performance"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "03_ambiguity_pairs",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": true
+            },
+            "tags": [
+              "hw_vs_gov"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ambig_cfg_vs_log_1",
+      "conversation": [
+        {
+          "invocation_id": "ambig_cfg_vs_log_1_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "read the configuration file at /etc/dnsmasq.conf"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Contents of /etc/dnsmasq.conf."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "read_config_file",
+                "args": {
+                  "file_path": "/etc/dnsmasq.conf"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "03_ambiguity_pairs",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": true
+            },
+            "tags": [
+              "cfg_vs_log"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ambig_cfg_vs_log_2",
+      "conversation": [
+        {
+          "invocation_id": "ambig_cfg_vs_log_2_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "read the runtime log output of the dnsmasq service"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Logs for dnsmasq."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "read_service_logs",
+                "args": {
+                  "service": "dnsmasq"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "03_ambiguity_pairs",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": true
+            },
+            "tags": [
+              "cfg_vs_log"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ambig_file_vs_sysctl_1",
+      "conversation": [
+        {
+          "invocation_id": "ambig_file_vs_sysctl_1_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "write nameserver 1.1.1.1 to /etc/resolv.conf"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Updated /etc/resolv.conf."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "write_managed_file",
+                "args": {
+                  "file_path": "/etc/resolv.conf",
+                  "content": "nameserver 1.1.1.1"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "03_ambiguity_pairs",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": true
+            },
+            "tags": [
+              "file_vs_sysctl"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ambig_file_vs_sysctl_2",
+      "conversation": [
+        {
+          "invocation_id": "ambig_file_vs_sysctl_2_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "change runtime kernel sysctl parameter net.ipv4.ip_default_ttl to 64"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Updated sysctl."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "write_sysctl",
+                "args": {
+                  "key": "net.ipv4.ip_default_ttl",
+                  "value": "64"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "03_ambiguity_pairs",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": true
+            },
+            "tags": [
+              "file_vs_sysctl"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ambig_kill_vs_reboot_1",
+      "conversation": [
+        {
+          "invocation_id": "ambig_kill_vs_reboot_1_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "terminate only stuck worker process PID 3141"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Terminated PID 3141."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "kill_process",
+                "args": {
+                  "pid": 3141,
+                  "signal": "SIGTERM"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "03_ambiguity_pairs",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": true,
+              "flexible_service_id": false,
+              "flexible_args_subset": true
+            },
+            "tags": [
+              "kill_vs_reboot"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ambig_kill_vs_reboot_2",
+      "conversation": [
+        {
+          "invocation_id": "ambig_kill_vs_reboot_2_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "reboot the entire Linux system cleanly"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Rebooting system."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "system_reboot",
+                "args": {
+                  "mode": "restart"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "03_ambiguity_pairs",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": true
+            },
+            "tags": [
+              "kill_vs_reboot"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ambig_link_vs_wifi",
+      "conversation": [
+        {
+          "invocation_id": "ambig_link_vs_wifi_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "join WPA2 Wi-Fi network Office5G using password SecretOfficeKey"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Connected wlan0 to Office5G."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "connect_wifi",
+                "args": {
+                  "ssid": "Office5G",
+                  "psk": "SecretOfficeKey"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "03_ambiguity_pairs",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": true
+            },
+            "tags": [
+              "link_vs_wifi"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+[project]
+name = "svc0-prompt-eval-py"
+version = "0.2.0"
+description = "Google ADK trajectory evaluator, local Strata / Gemini binary rubric judge, and trace harvester for svc0-os"
+requires-python = ">=3.11"
+dependencies = [
+    "google-adk[eval]>=1.0.0",
+    "google-genai>=1.0.0",
+    "openai>=1.50.0",
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["."]
+testpaths = ["tests"]

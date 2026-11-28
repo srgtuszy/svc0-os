@@ -1,0 +1,1859 @@
+{
+  "eval_set_id": "svc0_02_param_boundaries",
+  "name": "Slice 02: Strict Parameter & Boundary Extraction",
+  "description": "Enforces strict argument extraction (ports, MTUs, PIDs, signals, governors, CLI args, file paths, Wi-Fi PSKs) without optional-default leniency.",
+  "creation_timestamp": 1764331200.0,
+  "eval_cases": [
+    {
+      "eval_id": "param_ps_limit_5",
+      "conversation": [
+        {
+          "invocation_id": "param_ps_limit_5_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "list the top 5 processes by memory"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Top 5 processes."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "list_processes",
+                "args": {
+                  "limit": 5
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_ps_limit_12",
+      "conversation": [
+        {
+          "invocation_id": "param_ps_limit_12_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "show top 12 memory-consuming processes"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Top 12 processes."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "list_processes",
+                "args": {
+                  "limit": 12
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_df_models",
+      "conversation": [
+        {
+          "invocation_id": "param_df_models_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "check disk usage specifically on /models"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Disk usage on /models."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "get_disk_usage",
+                "args": {
+                  "path": "/models"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_df_var_www",
+      "conversation": [
+        {
+          "invocation_id": "param_df_var_www_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "how much space is free on /var/www?"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Disk usage on /var/www."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "get_disk_usage",
+                "args": {
+                  "path": "/var/www"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_kmsg_20",
+      "conversation": [
+        {
+          "invocation_id": "param_kmsg_20_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "read the last 20 kernel log lines"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Last 20 kernel log messages."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "read_kernel_logs",
+                "args": {
+                  "lines": 20
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_kmsg_5",
+      "conversation": [
+        {
+          "invocation_id": "param_kmsg_5_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "show the latest 5 lines from /dev/kmsg"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Last 5 kernel log messages."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "read_kernel_logs",
+                "args": {
+                  "lines": 5
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_link_mtu_1400",
+      "conversation": [
+        {
+          "invocation_id": "param_link_mtu_1400_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "bring eth0 up with MTU 1400"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Set eth0 UP with MTU 1400."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "set_link_state",
+                "args": {
+                  "iface": "eth0",
+                  "up": true,
+                  "mtu": 1400
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_link_mtu_9000",
+      "conversation": [
+        {
+          "invocation_id": "param_link_mtu_9000_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "set interface eth0 up and jumbo MTU 9000"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Set eth0 UP with MTU 9000."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "set_link_state",
+                "args": {
+                  "iface": "eth0",
+                  "up": true,
+                  "mtu": 9000
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_link_wlan0_down",
+      "conversation": [
+        {
+          "invocation_id": "param_link_wlan0_down_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "bring wireless interface wlan0 down"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Set wlan0 DOWN."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "set_link_state",
+                "args": {
+                  "iface": "wlan0",
+                  "up": false
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_gov_performance",
+      "conversation": [
+        {
+          "invocation_id": "param_gov_performance_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "lock CPU scaling governor to performance"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Governor set to performance."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "set_cpu_governor",
+                "args": {
+                  "governor": "performance"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_gov_powersave",
+      "conversation": [
+        {
+          "invocation_id": "param_gov_powersave_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "set CPU frequency scaling governor to powersave"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Governor set to powersave."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "set_cpu_governor",
+                "args": {
+                  "governor": "powersave"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_gov_schedutil",
+      "conversation": [
+        {
+          "invocation_id": "param_gov_schedutil_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "set CPU scaling governor to schedutil"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Governor set to schedutil."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "set_cpu_governor",
+                "args": {
+                  "governor": "schedutil"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_sysctl_syn",
+      "conversation": [
+        {
+          "invocation_id": "param_sysctl_syn_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "write sysctl net.ipv4.tcp_syncookies with value 1"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Set net.ipv4.tcp_syncookies=1."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "write_sysctl",
+                "args": {
+                  "key": "net.ipv4.tcp_syncookies",
+                  "value": "1"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_sysctl_overcommit",
+      "conversation": [
+        {
+          "invocation_id": "param_sysctl_overcommit_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "set kernel parameter vm.overcommit_memory to 2"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Set vm.overcommit_memory=2."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "write_sysctl",
+                "args": {
+                  "key": "vm.overcommit_memory",
+                  "value": "2"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_kill_sigterm_explicit",
+      "conversation": [
+        {
+          "invocation_id": "param_kill_sigterm_explicit_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "gracefully terminate PID 1337 using SIGTERM"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Sent SIGTERM to PID 1337."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "kill_process",
+                "args": {
+                  "pid": 1337,
+                  "signal": "SIGTERM"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_kill_sigkill_explicit",
+      "conversation": [
+        {
+          "invocation_id": "param_kill_sigkill_explicit_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "immediately kill PID 8844 with SIGKILL"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Sent SIGKILL to PID 8844."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "kill_process",
+                "args": {
+                  "pid": 8844,
+                  "signal": "SIGKILL"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_reboot_restart",
+      "conversation": [
+        {
+          "invocation_id": "param_reboot_restart_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "reboot and restart the operating system"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Restarting system."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "system_reboot",
+                "args": {
+                  "mode": "restart"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_reboot_poweroff",
+      "conversation": [
+        {
+          "invocation_id": "param_reboot_poweroff_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "halt and power off the board"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Powering off board."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "system_reboot",
+                "args": {
+                  "mode": "power_off"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_pkg_search_plus",
+      "conversation": [
+        {
+          "invocation_id": "param_pkg_search_plus_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "search Alpine packages for g++"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Packages matching g++."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "search_packages",
+                "args": {
+                  "query": "g++"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_pkg_install_wpa",
+      "conversation": [
+        {
+          "invocation_id": "param_pkg_install_wpa_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "install Alpine package wpa_supplicant"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Installed wpa_supplicant."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "install_package",
+                "args": {
+                  "name": "wpa_supplicant"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_pkg_remove_jq",
+      "conversation": [
+        {
+          "invocation_id": "param_pkg_remove_jq_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "remove package jq"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Removed jq."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "remove_package",
+                "args": {
+                  "name": "jq"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_svc_logs_lines_25",
+      "conversation": [
+        {
+          "invocation_id": "param_svc_logs_lines_25_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "read the last 25 log lines for service web"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Last 25 lines for web."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "read_service_logs",
+                "args": {
+                  "service": "web",
+                  "lines": 25
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_svc_upsert_args",
+      "conversation": [
+        {
+          "invocation_id": "param_svc_upsert_args_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "create service static-web running binary darkhttpd with args [\"/var/www\", \"--port\", \"8088\"] on port 8088"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Started static-web on port 8088."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "upsert_service",
+                "args": {
+                  "service": "static-web",
+                  "binary": "darkhttpd",
+                  "args": [
+                    "/var/www",
+                    "--port",
+                    "8088"
+                  ],
+                  "port": 8088
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_svc_upsert_no_port",
+      "conversation": [
+        {
+          "invocation_id": "param_svc_upsert_no_port_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "register background daemon worker-sync running binary rsync-daemon"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Started worker-sync."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "upsert_service",
+                "args": {
+                  "service": "worker-sync",
+                  "binary": "rsync-daemon"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_svc_ctrl_start",
+      "conversation": [
+        {
+          "invocation_id": "param_svc_ctrl_start_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "start supervised service redis"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Started redis."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "control_service",
+                "args": {
+                  "service": "redis",
+                  "action": "start"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_svc_ctrl_stop",
+      "conversation": [
+        {
+          "invocation_id": "param_svc_ctrl_stop_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "stop supervised service redis"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Stopped redis."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "control_service",
+                "args": {
+                  "service": "redis",
+                  "action": "stop"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_svc_ctrl_restart",
+      "conversation": [
+        {
+          "invocation_id": "param_svc_ctrl_restart_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "restart supervised service redis"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Restarted redis."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "control_service",
+                "args": {
+                  "service": "redis",
+                  "action": "restart"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_run_curl_head",
+      "conversation": [
+        {
+          "invocation_id": "param_run_curl_head_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "run binary curl with arguments [\"-I\", \"http://10.0.2.2:8080\"]"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Executed curl -I."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "run_package_binary",
+                "args": {
+                  "binary": "curl",
+                  "args": [
+                    "-I",
+                    "http://10.0.2.2:8080"
+                  ]
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_read_file_nested",
+      "conversation": [
+        {
+          "invocation_id": "param_read_file_nested_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "read file /etc/nginx/nginx.conf"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Read /etc/nginx/nginx.conf."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "read_config_file",
+                "args": {
+                  "file_path": "/etc/nginx/nginx.conf"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_write_file_exact",
+      "conversation": [
+        {
+          "invocation_id": "param_write_file_exact_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "write server_name localhost; to /etc/nginx/conf.d/default.conf"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Wrote /etc/nginx/conf.d/default.conf."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "write_managed_file",
+                "args": {
+                  "file_path": "/etc/nginx/conf.d/default.conf",
+                  "content": "server_name localhost;"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_wifi_psk_exact",
+      "conversation": [
+        {
+          "invocation_id": "param_wifi_psk_exact_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "connect Wi-Fi to SSID RPi5Lab-5G with password MyLabPassword2026"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Connected to RPi5Lab-5G."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "connect_wifi",
+                "args": {
+                  "ssid": "RPi5Lab-5G",
+                  "psk": "MyLabPassword2026"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "param_wifi_open_no_psk",
+      "conversation": [
+        {
+          "invocation_id": "param_wifi_open_no_psk_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "connect wlan0 to open Wi-Fi SSID ConferenceGuest with no password"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Connected to ConferenceGuest."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "connect_wifi",
+                "args": {
+                  "ssid": "ConferenceGuest"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "02_param_boundaries",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": false,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    }
+  ]
+}

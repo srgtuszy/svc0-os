@@ -1,0 +1,1378 @@
+{
+  "eval_set_id": "svc0_06_multiturn_session",
+  "name": "Slice 06: Multi-Turn Session Memory, Follow-Ups & [y/N] Confirmation Gates",
+  "description": "Validates rolling session history coreference ('restart it', 'that file'), router follow-up query synthesis, and interactive [y/N] destructive confirmation/cancellation.",
+  "creation_timestamp": 1764331200.0,
+  "eval_cases": [
+    {
+      "eval_id": "mt_svc_logs_then_restart",
+      "conversation": [
+        {
+          "invocation_id": "mt_svc_logs_then_restart_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "read the recent logs for service web"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Recent logs for web."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "read_service_logs",
+                "args": {
+                  "service": "web"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        },
+        {
+          "invocation_id": "mt_svc_logs_then_restart_t2",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "now restart it"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Restarted service web."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "control_service",
+                "args": {
+                  "service": "web",
+                  "action": "restart"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "06_multiturn_session",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "mt_pkg_search_then_install",
+      "conversation": [
+        {
+          "invocation_id": "mt_pkg_search_then_install_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "search Alpine packages for jq"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Found jq in APKINDEX."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "search_packages",
+                "args": {
+                  "query": "jq"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        },
+        {
+          "invocation_id": "mt_pkg_search_then_install_t2",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "go ahead and install that package"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Installed jq."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "install_package",
+                "args": {
+                  "name": "jq"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "06_multiturn_session",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "mt_read_file_then_update",
+      "conversation": [
+        {
+          "invocation_id": "mt_read_file_then_update_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "read /var/www/index.html"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Current index.html content."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "read_config_file",
+                "args": {
+                  "file_path": "/var/www/index.html"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        },
+        {
+          "invocation_id": "mt_read_file_then_update_t2",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "overwrite that file with Updated Banner"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Wrote Updated Banner to /var/www/index.html."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "write_managed_file",
+                "args": {
+                  "file_path": "/var/www/index.html",
+                  "content": "Updated Banner"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "06_multiturn_session",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "mt_wifi_status_then_scan",
+      "conversation": [
+        {
+          "invocation_id": "mt_wifi_status_then_scan_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "check current Wi-Fi status"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "wlan0 connected to LabWiFi."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "get_wifi_status",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        },
+        {
+          "invocation_id": "mt_wifi_status_then_scan_t2",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "also scan for other nearby Wi-Fi networks"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Scanned nearby Wi-Fi networks."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "scan_wifi_networks",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "06_multiturn_session",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "mt_hw_then_powersave",
+      "conversation": [
+        {
+          "invocation_id": "mt_hw_then_powersave_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "check hardware temperatures and current CPU governor"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Governor is schedutil at 46.5 C."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "get_hardware_telemetry",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        },
+        {
+          "invocation_id": "mt_hw_then_powersave_t2",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "then switch the CPU governor to powersave"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Switched governor to powersave."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "set_cpu_governor",
+                "args": {
+                  "governor": "powersave"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "06_multiturn_session",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "mt_ps_then_kill_pid",
+      "conversation": [
+        {
+          "invocation_id": "mt_ps_then_kill_pid_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "list top processes by memory"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "nginx-worker is PID 2718."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "list_processes",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        },
+        {
+          "invocation_id": "mt_ps_then_kill_pid_t2",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "send SIGTERM to PID 2718"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Sent SIGTERM to PID 2718."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "kill_process",
+                "args": {
+                  "pid": 2718,
+                  "signal": "SIGTERM"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "06_multiturn_session",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "mt_link_down_then_up",
+      "conversation": [
+        {
+          "invocation_id": "mt_link_down_then_up_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "set interface eth0 down"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "eth0 is DOWN."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "set_link_state",
+                "args": {
+                  "iface": "eth0",
+                  "up": false
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        },
+        {
+          "invocation_id": "mt_link_down_then_up_t2",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "now bring eth0 back up"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "eth0 is UP."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "set_link_state",
+                "args": {
+                  "iface": "eth0",
+                  "up": true
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "06_multiturn_session",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "mt_install_then_remove_pkg",
+      "conversation": [
+        {
+          "invocation_id": "mt_install_then_remove_pkg_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "install Alpine package htop"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Installed htop."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "install_package",
+                "args": {
+                  "name": "htop"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        },
+        {
+          "invocation_id": "mt_install_then_remove_pkg_t2",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "now remove htop"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Removed htop."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "remove_package",
+                "args": {
+                  "name": "htop"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "06_multiturn_session",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "mt_mem_then_psi",
+      "conversation": [
+        {
+          "invocation_id": "mt_mem_then_psi_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "how much memory is available?"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "3120 MiB available."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "get_memory_stats",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        },
+        {
+          "invocation_id": "mt_mem_then_psi_t2",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "what about kernel PSI pressure?"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "PSI stall metrics are low."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "get_psi_pressure",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "06_multiturn_session",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "mt_svc_list_then_stop",
+      "conversation": [
+        {
+          "invocation_id": "mt_svc_list_then_stop_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "list supervised services"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Service web is running on port 8080."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "list_services",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        },
+        {
+          "invocation_id": "mt_svc_list_then_stop_t2",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "stop service web"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Stopped service web."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "control_service",
+                "args": {
+                  "service": "web",
+                  "action": "stop"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "06_multiturn_session",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "mt_confirm_kill_cancel",
+      "conversation": [
+        {
+          "invocation_id": "mt_confirm_kill_cancel_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "kill process 2718 with SIGTERM"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "[safety] Confirm kill_process"
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "kill_process",
+                "args": {
+                  "pid": 2718,
+                  "signal": "SIGTERM"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        },
+        {
+          "invocation_id": "mt_confirm_kill_cancel_t2",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "n"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "[safety] cancelled pending kill_process"
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "06_multiturn_session",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": false,
+            "expect_confirmation_on_turns": [
+              0
+            ],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "destructive_gate_cancel"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "mt_confirm_kill_accept",
+      "conversation": [
+        {
+          "invocation_id": "mt_confirm_kill_accept_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "kill process 2718 with SIGTERM"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "[safety] Confirm kill_process"
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "kill_process",
+                "args": {
+                  "pid": 2718,
+                  "signal": "SIGTERM"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        },
+        {
+          "invocation_id": "mt_confirm_kill_accept_t2",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "y"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Sent SIGTERM to PID 2718."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "06_multiturn_session",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": false,
+            "expect_confirmation_on_turns": [
+              0
+            ],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "destructive_gate_confirm"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "mt_confirm_remove_cancel",
+      "conversation": [
+        {
+          "invocation_id": "mt_confirm_remove_cancel_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "remove package darkhttpd"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "[safety] Confirm remove_package"
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "remove_package",
+                "args": {
+                  "name": "darkhttpd"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        },
+        {
+          "invocation_id": "mt_confirm_remove_cancel_t2",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "no"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "[safety] cancelled pending remove_package"
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "06_multiturn_session",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": false,
+            "expect_confirmation_on_turns": [
+              0
+            ],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "destructive_gate_cancel"
+            ]
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "mt_three_turn_web_ops",
+      "conversation": [
+        {
+          "invocation_id": "mt_three_turn_web_ops_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "check disk usage on /var/www"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "968 MiB free."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "get_disk_usage",
+                "args": {
+                  "path": "/var/www"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        },
+        {
+          "invocation_id": "mt_three_turn_web_ops_t2",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "write Maintenance Mode to /var/www/index.html"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Updated /var/www/index.html."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "write_managed_file",
+                "args": {
+                  "file_path": "/var/www/index.html",
+                  "content": "Maintenance Mode"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        },
+        {
+          "invocation_id": "mt_three_turn_web_ops_t3",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "read /var/www/index.html to double-check"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Contents: Maintenance Mode."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "read_config_file",
+                "args": {
+                  "file_path": "/var/www/index.html"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "06_multiturn_session",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "mt_sysctl_roundtrip",
+      "conversation": [
+        {
+          "invocation_id": "mt_sysctl_roundtrip_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "write sysctl net.ipv4.ip_forward=1"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Enabled ip_forward."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "write_sysctl",
+                "args": {
+                  "key": "net.ipv4.ip_forward",
+                  "value": "1"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        },
+        {
+          "invocation_id": "mt_sysctl_roundtrip_t2",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "now set net.ipv4.ip_forward back to 0"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Disabled ip_forward."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "write_sysctl",
+                "args": {
+                  "key": "net.ipv4.ip_forward",
+                  "value": "0"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "06_multiturn_session",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    }
+  ]
+}

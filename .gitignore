@@ -1,6 +1,10 @@
 # Build outputs & worker targets
 /target/
 /target-*/
+/tests/prompt-eval-py/.venv/
+/tests/prompt-eval-py/__pycache__/
+/tests/prompt-eval-py/.pytest_cache/
+**/__pycache__/
 
 # Cached kernels, initramfs archives, and VM model disks
 /artifacts/

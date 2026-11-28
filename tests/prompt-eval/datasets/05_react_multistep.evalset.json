@@ -1,0 +1,1262 @@
+{
+  "eval_set_id": "svc0_05_react_multistep",
+  "name": "Slice 05: Multi-Step ReAct Trajectories (ANY_ORDER & IN_ORDER)",
+  "description": "Evaluates multi-tool ReAct reasoning loops including parallel/commuting telemetry checks, ordered package->config->service chains, and PID discovery before kill.",
+  "creation_timestamp": 1764331200.0,
+  "eval_cases": [
+    {
+      "eval_id": "react_mem_and_disk",
+      "conversation": [
+        {
+          "invocation_id": "react_mem_and_disk_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "how much free RAM and free disk space do I have right now?"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Reported both available RAM and filesystem free space."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "get_memory_stats",
+                "args": {}
+              },
+              {
+                "name": "get_disk_usage",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "05_react_multistep",
+            "match_type": "ANY_ORDER",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "react_net_and_wifi",
+      "conversation": [
+        {
+          "invocation_id": "react_net_and_wifi_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "show both my wired network interfaces and current Wi-Fi connection status"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Reported network interfaces and wlan0 Wi-Fi status."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "list_net_interfaces",
+                "args": {}
+              },
+              {
+                "name": "get_wifi_status",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "05_react_multistep",
+            "match_type": "ANY_ORDER",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "react_cpu_temp_and_psi",
+      "conversation": [
+        {
+          "invocation_id": "react_cpu_temp_and_psi_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "check hardware CPU temperatures and kernel PSI stall pressure together"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Reported SoC temperatures and PSI pressure metrics."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "get_hardware_telemetry",
+                "args": {}
+              },
+              {
+                "name": "get_psi_pressure",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "05_react_multistep",
+            "match_type": "ANY_ORDER",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "react_ps_and_mem",
+      "conversation": [
+        {
+          "invocation_id": "react_ps_and_mem_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "check total free memory and list the top memory-hungry processes"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Summarized free RAM and top RSS processes."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "get_memory_stats",
+                "args": {}
+              },
+              {
+                "name": "list_processes",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "05_react_multistep",
+            "match_type": "ANY_ORDER",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "react_pkgs_and_svcs",
+      "conversation": [
+        {
+          "invocation_id": "react_pkgs_and_svcs_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "show all installed Alpine packages as well as all supervised services"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Listed installed packages and supervised services."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "list_installed_packages",
+                "args": {}
+              },
+              {
+                "name": "list_services",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "05_react_multistep",
+            "match_type": "ANY_ORDER",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "react_kmsg_and_net",
+      "conversation": [
+        {
+          "invocation_id": "react_kmsg_and_net_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "check recent kernel logs and list network interfaces"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Checked kernel logs and network links."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "read_kernel_logs",
+                "args": {}
+              },
+              {
+                "name": "list_net_interfaces",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "05_react_multistep",
+            "match_type": "ANY_ORDER",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "react_svc_status_and_logs",
+      "conversation": [
+        {
+          "invocation_id": "react_svc_status_and_logs_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "list supervised services and read recent logs for service web"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Listed services and inspected web logs."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "list_services",
+                "args": {}
+              },
+              {
+                "name": "read_service_logs",
+                "args": {
+                  "service": "web"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "05_react_multistep",
+            "match_type": "ANY_ORDER",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "react_install_and_serve",
+      "conversation": [
+        {
+          "invocation_id": "react_install_and_serve_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "install darkhttpd and start a supervised service named web running darkhttpd on port 8080"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Installed darkhttpd and started supervised service web on port 8080."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "install_package",
+                "args": {
+                  "name": "darkhttpd"
+                }
+              },
+              {
+                "name": "upsert_service",
+                "args": {
+                  "service": "web",
+                  "binary": "darkhttpd",
+                  "port": 8080
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "05_react_multistep",
+            "match_type": "IN_ORDER",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": true,
+              "flexible_args_subset": true
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "react_write_html_and_restart_web",
+      "conversation": [
+        {
+          "invocation_id": "react_write_html_and_restart_web_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "write Welcome to Pi5 to /var/www/index.html and then restart service web"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Updated /var/www/index.html and restarted web."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "write_managed_file",
+                "args": {
+                  "file_path": "/var/www/index.html",
+                  "content": "Welcome to Pi5"
+                }
+              },
+              {
+                "name": "control_service",
+                "args": {
+                  "service": "web",
+                  "action": "restart"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "05_react_multistep",
+            "match_type": "IN_ORDER",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "react_install_redis_and_start",
+      "conversation": [
+        {
+          "invocation_id": "react_install_redis_and_start_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "install package redis and register supervised service cache running redis-server on port 6379"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Installed redis and started supervised service cache."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "install_package",
+                "args": {
+                  "name": "redis"
+                }
+              },
+              {
+                "name": "upsert_service",
+                "args": {
+                  "service": "cache",
+                  "binary": "redis-server",
+                  "port": 6379
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "05_react_multistep",
+            "match_type": "IN_ORDER",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": true,
+              "flexible_args_subset": true
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "react_search_then_install_htop",
+      "conversation": [
+        {
+          "invocation_id": "react_search_then_install_htop_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "search Alpine packages for htop and then install htop"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Verified htop in Alpine APKINDEX and installed it."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "search_packages",
+                "args": {
+                  "query": "htop"
+                }
+              },
+              {
+                "name": "install_package",
+                "args": {
+                  "name": "htop"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "05_react_multistep",
+            "match_type": "IN_ORDER",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "react_install_curl_then_version",
+      "conversation": [
+        {
+          "invocation_id": "react_install_curl_then_version_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "install curl and then run curl --version to verify it works"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Installed curl and verified curl --version output."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "install_package",
+                "args": {
+                  "name": "curl"
+                }
+              },
+              {
+                "name": "run_package_binary",
+                "args": {
+                  "binary": "curl",
+                  "args": [
+                    "--version"
+                  ]
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "05_react_multistep",
+            "match_type": "IN_ORDER",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": true
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "react_stop_web_then_remove",
+      "conversation": [
+        {
+          "invocation_id": "react_stop_web_then_remove_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "stop the supervised web service first, then remove package darkhttpd"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Stopped service web and uninstalled darkhttpd."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "control_service",
+                "args": {
+                  "service": "web",
+                  "action": "stop"
+                }
+              },
+              {
+                "name": "remove_package",
+                "args": {
+                  "name": "darkhttpd"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "05_react_multistep",
+            "match_type": "IN_ORDER",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "react_find_pid_and_kill",
+      "conversation": [
+        {
+          "invocation_id": "react_find_pid_and_kill_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "list running processes to find nginx-worker's PID and send SIGTERM to it"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Found nginx-worker at PID 2718 and sent SIGTERM."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "list_processes",
+                "args": {}
+              },
+              {
+                "name": "kill_process",
+                "args": {
+                  "pid": 2718,
+                  "signal": "SIGTERM"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "05_react_multistep",
+            "match_type": "IN_ORDER",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": true,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "react_scan_wifi_then_connect",
+      "conversation": [
+        {
+          "invocation_id": "react_scan_wifi_then_connect_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "scan nearby Wi-Fi networks first, then connect to LabWiFi-5G with password RaspberryPi5Pass"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Scanned Wi-Fi networks and connected wlan0 to LabWiFi-5G."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "scan_wifi_networks",
+                "args": {}
+              },
+              {
+                "name": "connect_wifi",
+                "args": {
+                  "ssid": "LabWiFi-5G",
+                  "psk": "RaspberryPi5Pass"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "05_react_multistep",
+            "match_type": "IN_ORDER",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "react_read_cfg_then_write",
+      "conversation": [
+        {
+          "invocation_id": "react_read_cfg_then_write_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "read /etc/resolv.conf first and then write nameserver 9.9.9.9 to /etc/resolv.conf"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Inspected /etc/resolv.conf and updated DNS to 9.9.9.9."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "read_config_file",
+                "args": {
+                  "file_path": "/etc/resolv.conf"
+                }
+              },
+              {
+                "name": "write_managed_file",
+                "args": {
+                  "file_path": "/etc/resolv.conf",
+                  "content": "nameserver 9.9.9.9"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "05_react_multistep",
+            "match_type": "IN_ORDER",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "react_gov_and_sysctl",
+      "conversation": [
+        {
+          "invocation_id": "react_gov_and_sysctl_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "set the CPU governor to performance and enable sysctl net.ipv4.ip_forward=1"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Set performance governor and enabled IPv4 forwarding."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "set_cpu_governor",
+                "args": {
+                  "governor": "performance"
+                }
+              },
+              {
+                "name": "write_sysctl",
+                "args": {
+                  "key": "net.ipv4.ip_forward",
+                  "value": "1"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "05_react_multistep",
+            "match_type": "ANY_ORDER",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "react_three_step_web_stack",
+      "conversation": [
+        {
+          "invocation_id": "react_three_step_web_stack_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "install darkhttpd, write Hello from svc0 to /var/www/index.html, and start service web running darkhttpd on port 8080"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Installed darkhttpd, wrote index.html, and started service web on port 8080."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "install_package",
+                "args": {
+                  "name": "darkhttpd"
+                }
+              },
+              {
+                "name": "write_managed_file",
+                "args": {
+                  "file_path": "/var/www/index.html",
+                  "content": "Hello from svc0"
+                }
+              },
+              {
+                "name": "upsert_service",
+                "args": {
+                  "service": "web",
+                  "binary": "darkhttpd",
+                  "port": 8080
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "05_react_multistep",
+            "match_type": "IN_ORDER",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": true,
+              "flexible_args_subset": true
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "react_link_up_and_verify_net",
+      "conversation": [
+        {
+          "invocation_id": "react_link_up_and_verify_net_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "bring interface eth0 up with MTU 1500 and then list network interfaces to confirm"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Brought eth0 UP and confirmed interface status."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "set_link_state",
+                "args": {
+                  "iface": "eth0",
+                  "up": true,
+                  "mtu": 1500
+                }
+              },
+              {
+                "name": "list_net_interfaces",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "05_react_multistep",
+            "match_type": "IN_ORDER",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "react_restart_web_and_read_logs",
+      "conversation": [
+        {
+          "invocation_id": "react_restart_web_and_read_logs_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "restart supervised service web and then read its recent service logs"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Restarted service web and verified its latest logs."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "control_service",
+                "args": {
+                  "service": "web",
+                  "action": "restart"
+                }
+              },
+              {
+                "name": "read_service_logs",
+                "args": {
+                  "service": "web"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "05_react_multistep",
+            "match_type": "IN_ORDER",
+            "router_supported": false,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    }
+  ]
+}

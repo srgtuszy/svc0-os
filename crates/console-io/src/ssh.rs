@@ -2,8 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::io;
+use std::io::{self, Write as _};
 use std::net::SocketAddr;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -62,6 +64,23 @@ impl SshServerConfig {
         })
     }
 
+    /// Build a configuration bound to `bind_addr` using an Ed25519 host key loaded from
+    /// `path` (or freshly generated and best-effort persisted to `path` with mode `0o600`).
+    pub fn with_persistent_host_key(
+        bind_addr: SocketAddr,
+        path: &Path,
+    ) -> Result<Self, sunset::Error> {
+        Ok(Self {
+            bind_addr,
+            host_key: load_or_generate_host_key(path)?,
+            allow_any_auth: true,
+            allowed_users: vec!["admin".to_string(), "root".to_string()],
+            max_connections: DEFAULT_MAX_SSH_CONNECTIONS,
+            login_grace_time: DEFAULT_LOGIN_GRACE_TIME,
+            idle_no_channel_timeout: DEFAULT_IDLE_NO_CHANNEL_TIMEOUT,
+        })
+    }
+
     fn is_user_allowed(&self, username: Option<&str>) -> bool {
         if self.allow_any_auth {
             return true;
@@ -83,6 +102,128 @@ impl Default for SshServerConfig {
 /// Generate a fresh Ed25519 SSH2 host key using pure-Rust `ed25519-dalek` via `sunset`.
 pub fn generate_host_key() -> Result<SignKey, sunset::Error> {
     SignKey::generate(KeyType::Ed25519, None)
+}
+
+/// Load an existing Ed25519 host key from `path` (supporting standard OpenSSH PEM keys via
+/// `SignKey::from_openssh` as well as `sunset::sshwire` binary keys), or generate a fresh
+/// Ed25519 host key and best-effort persist it to `path` (`0o600` mode) without failing on
+/// read-only filesystems.
+pub fn load_or_generate_host_key(path: &Path) -> Result<SignKey, sunset::Error> {
+    if let Ok(bytes) = std::fs::read(path) {
+        if !bytes.is_empty() {
+            if let Ok(key) = SignKey::from_openssh(&bytes) {
+                return Ok(key);
+            }
+            if let Ok((key, used)) = sunset::sshwire::read_ssh::<SignKey>(&bytes, None) {
+                if used == bytes.len() {
+                    return Ok(key);
+                }
+            }
+        }
+    }
+
+    let key = generate_host_key()?;
+    if let Some(encoded) = encode_openssh_ed25519_private_key(&key) {
+        persist_host_key_best_effort(path, encoded.as_bytes());
+    } else {
+        let mut wire = Vec::new();
+        if sunset::sshwire::ssh_push_vec(&mut wire, &key).is_ok() {
+            persist_host_key_best_effort(path, &wire);
+        }
+    }
+    Ok(key)
+}
+
+fn persist_host_key_best_effort(path: &Path, data: &[u8]) {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true).mode(0o600);
+    if let Ok(mut file) = opts.open(path) {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        if file.write_all(data).is_ok() {
+            let _ = file.sync_all();
+        }
+    }
+}
+
+fn push_ssh_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+fn encode_openssh_ed25519_private_key(key: &SignKey) -> Option<String> {
+    let SignKey::Ed25519(signing_key) = key else {
+        return None;
+    };
+    let seed = signing_key.to_bytes();
+    let pub_bytes = signing_key.verifying_key().to_bytes();
+
+    let mut pub_blob = Vec::with_capacity(51);
+    push_ssh_bytes(&mut pub_blob, b"ssh-ed25519");
+    push_ssh_bytes(&mut pub_blob, &pub_bytes);
+
+    let checkint: u32 = rand::random();
+    let mut priv_blob = Vec::with_capacity(144);
+    priv_blob.extend_from_slice(&checkint.to_be_bytes());
+    priv_blob.extend_from_slice(&checkint.to_be_bytes());
+    push_ssh_bytes(&mut priv_blob, b"ssh-ed25519");
+    push_ssh_bytes(&mut priv_blob, &pub_bytes);
+    let mut keypair = [0u8; 64];
+    keypair[..32].copy_from_slice(&seed);
+    keypair[32..].copy_from_slice(&pub_bytes);
+    push_ssh_bytes(&mut priv_blob, &keypair);
+    push_ssh_bytes(&mut priv_blob, b"svc0-os");
+    let mut pad: u8 = 1;
+    while priv_blob.len() % 8 != 0 {
+        priv_blob.push(pad);
+        pad = pad.wrapping_add(1);
+    }
+
+    let mut raw = Vec::with_capacity(256);
+    raw.extend_from_slice(b"openssh-key-v1\0");
+    push_ssh_bytes(&mut raw, b"none");
+    push_ssh_bytes(&mut raw, b"none");
+    push_ssh_bytes(&mut raw, b"");
+    raw.extend_from_slice(&1u32.to_be_bytes());
+    push_ssh_bytes(&mut raw, &pub_blob);
+    push_ssh_bytes(&mut raw, &priv_blob);
+
+    let b64 = encode_base64(&raw);
+    let mut pem = String::from("-----BEGIN OPENSSH PRIVATE KEY-----\n");
+    for chunk in b64.as_bytes().chunks(70) {
+        pem.push_str(core::str::from_utf8(chunk).ok()?);
+        pem.push('\n');
+    }
+    pem.push_str("-----END OPENSSH PRIVATE KEY-----\n");
+    Some(pem)
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 /// Bind and serve SSH2 connections forever on `config.bind_addr`.
@@ -596,35 +737,51 @@ async fn run_ssh_shell(
                                         return SessionFinish { drain_connection: true };
                                     }
 
-                                    let (returned_session, outcome) = if trimmed.is_empty() {
+                                    if trimmed.is_empty() {
                                         let outcome = session.handle_line(&line);
-                                        (session, outcome)
+                                        repl = Some(session);
+                                        let mut resp = format_for_channel(&outcome.output, is_pty);
+                                        let prompt = repl.as_ref().map(|r| r.prompt()).unwrap_or("svc0# ");
+                                        resp.extend_from_slice(prompt.as_bytes());
+                                        if write_chan_all(&mut chan_out, &resp).await.is_err() {
+                                            return SessionFinish { drain_connection: false };
+                                        }
                                     } else {
-                                        match tokio::task::spawn_blocking(move || {
-                                            let outcome = session.handle_line(&line);
+                                        let (chunk_tx, mut chunk_rx) =
+                                            tokio::sync::mpsc::unbounded_channel::<String>();
+                                        let handle = tokio::task::spawn_blocking(move || {
+                                            let outcome = session.handle_line_streaming(&line, |chunk| {
+                                                if !chunk.is_empty() {
+                                                    let _ = chunk_tx.send(chunk.to_string());
+                                                }
+                                            });
                                             (session, outcome)
-                                        })
-                                        .await
-                                        {
+                                        });
+
+                                        while let Some(chunk) = chunk_rx.recv().await {
+                                            let bytes = format_for_channel(&chunk, is_pty);
+                                            if write_chan_all(&mut chan_out, &bytes).await.is_err() {
+                                                return SessionFinish { drain_connection: false };
+                                            }
+                                        }
+
+                                        let (returned_session, outcome) = match handle.await {
                                             Ok(pair) => pair,
                                             Err(_) => {
                                                 return SessionFinish { drain_connection: false };
                                             }
-                                        }
-                                    };
-                                    repl = Some(returned_session);
+                                        };
+                                        repl = Some(returned_session);
 
-                                    let mut resp = format_for_channel(&outcome.output, is_pty);
-                                    if outcome.should_exit {
-                                        let _ = write_chan_all(&mut chan_out, &resp).await;
-                                        let _ = server.send_exit_status(chan_num, 0).await;
-                                        let _ = server.close_channel(chan_num).await;
-                                        return SessionFinish { drain_connection: true };
-                                    }
-                                    let prompt = repl.as_ref().map(|r| r.prompt()).unwrap_or("svc0# ");
-                                    resp.extend_from_slice(prompt.as_bytes());
-                                    if write_chan_all(&mut chan_out, &resp).await.is_err() {
-                                        return SessionFinish { drain_connection: false };
+                                        if outcome.should_exit {
+                                            let _ = server.send_exit_status(chan_num, 0).await;
+                                            let _ = server.close_channel(chan_num).await;
+                                            return SessionFinish { drain_connection: true };
+                                        }
+                                        let prompt = repl.as_ref().map(|r| r.prompt()).unwrap_or("svc0# ");
+                                        if write_chan_all(&mut chan_out, prompt.as_bytes()).await.is_err() {
+                                            return SessionFinish { drain_connection: false };
+                                        }
                                     }
                                 }
                             }
@@ -1296,5 +1453,44 @@ mod tests {
         }
 
         server_task.abort();
+    }
+
+    #[test]
+    fn persistent_ed25519_host_key_saves_reloads_and_tolerates_unwritable_path() {
+        let unique = format!(
+            "svc0-hostkey-test-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let key_path = dir.join("etc/ssh/ssh_host_ed25519_key");
+
+        let cfg1 = SshServerConfig::with_persistent_host_key(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            &key_path,
+        )
+        .expect("generate and save persistent host key");
+
+        let saved_pem = std::fs::read_to_string(&key_path).expect("saved host key file");
+        assert!(saved_pem.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----\n"));
+        let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let reloaded = load_or_generate_host_key(&key_path).expect("reload persistent host key");
+        assert_eq!(cfg1.host_key, reloaded);
+
+        // Corrupt file falls back to regenerating and overwriting cleanly
+        std::fs::write(&key_path, b"corrupt-key-bytes").unwrap();
+        let regenerated = load_or_generate_host_key(&key_path).expect("regenerate after corrupt");
+        let reloaded_again = load_or_generate_host_key(&key_path).expect("reload regenerated");
+        assert_eq!(regenerated, reloaded_again);
+
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Read-only / unwritable path (under /proc) must still return Ok(SignKey)
+        let ro_key =
+            load_or_generate_host_key(Path::new("/proc/svc0-nonexistent/ssh_host_ed25519_key"))
+                .expect("best-effort fallback on unwritable path");
+        assert!(matches!(ro_key, SignKey::Ed25519(_)));
     }
 }

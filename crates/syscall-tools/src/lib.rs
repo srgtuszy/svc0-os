@@ -3,11 +3,14 @@
 //! Implements every [`abi_contract::SysAdminTool`] purely in-process using Linux syscalls
 //! (`rustix`, `procfs`, `rtnetlink`, `libc` `ioctl`/`getifaddrs`) with zero subprocesses.
 
+pub mod dhcp;
 pub mod net;
 pub mod process;
 pub mod system_stats;
 
-pub use net::bring_up_default_networking;
+pub use net::{
+    bring_up_default_networking, ensure_etc_network_files, spawn_background_dhcp_watcher,
+};
 
 use std::time::Instant;
 

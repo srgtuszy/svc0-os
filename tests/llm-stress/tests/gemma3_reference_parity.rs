@@ -17,16 +17,19 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use abi_contract::{LlmConstrainedEngine, RebootMode, SysAdminTool};
+use abi_contract::{
+    parse_any_sysadmin_tool, parse_pythonic_decision, LlmConstrainedEngine, ParsedPythonicDecision,
+    PluginHost, PluginSpec, RebootMode, SysAdminTool, DEFAULT_TOP_K_PLUGINS,
+};
 use candle_core::quantized::{gguf_file, QMatMul, QTensor};
 use candle_core::{DType, Device, IndexOp, Module, Result as CandleResult, Tensor};
 use candle_nn::Embedding;
-use llm_harness::gemma3_backend::STATIC_SYSTEM_PROMPT;
-use llm_harness::grammar::SysAdminToolMasker;
+use llm_harness::grammar::{SchemaDfa, SysAdminToolMasker};
 use llm_harness::quantized_gemma4::LazyMmapTable;
 use llm_harness::tokenizer::GemmaTokenizer;
-use llm_harness::GemmaLlmHarness;
+use llm_harness::{detect_is_function_router, GemmaLlmHarness, ROUTER_SYSTEM_PREFIX};
 use memmap2::MmapOptions;
+use plugin_registry::PluginRegistry;
 use verifier_llm_stress::{tiny_model_path, Rng};
 
 const PROMPTS: [&str; 10] = [
@@ -285,14 +288,43 @@ impl DenseGemma3GeGluRef {
     }
 }
 
+fn reference_router_suffix(tok: &GemmaTokenizer, candidates: &[PluginSpec], dynamic_turn: &str) -> String {
+    // Clean-room re-statement of the live FunctionGemma router framing: Top-K native
+    // `<start_function_declaration>` blocks appended to the KV-cached `ROUTER_SYSTEM_PREFIX`
+    // developer turn, then the user turn, then the model turn primed with `<start_function_call>call:`.
+    let s = tok.start_of_turn_token();
+    let e = tok.end_of_turn_token();
+    let mut out = String::new();
+    for spec in candidates {
+        out.push_str(&spec.format_function_gemma_decl());
+    }
+    out.push_str(&format!("{e}\n{s}user\n{dynamic_turn}{e}\n{s}model\n<start_function_call>call:"));
+    out
+}
+
+/// Dense GeGLU reference decode over the exact live Pythonic router pipeline:
+/// Top-K `PluginSpec`s -> `ROUTER_SYSTEM_PREFIX` + declarations -> `SchemaDfa::from_plugin_specs`
+/// (router grammar excludes `reply()`) -> full-vocabulary masked greedy argmax with no KV sharing.
+/// Returns `(raw_decoded_call, top_k_candidates)`.
 fn reference_geglu_decode(
     model: &mut DenseGemma3GeGluRef,
     tok: &GemmaTokenizer,
-    masker: &mut SysAdminToolMasker,
+    base_masker: &SysAdminToolMasker,
+    registry: &PluginRegistry,
     prompt: &str,
-) -> String {
-    let mut ids = tok.encode(&tok.format_user_prefix(STATIC_SYSTEM_PROMPT), tok.add_bos_token());
-    ids.extend(tok.encode(&tok.format_user_suffix(prompt), false));
+) -> (String, Vec<PluginSpec>) {
+    let candidates = registry.retrieve_top_k(prompt, &[], &[], DEFAULT_TOP_K_PLUGINS);
+    assert!(
+        !candidates.is_empty() && candidates.len() <= DEFAULT_TOP_K_PLUGINS,
+        "Top-K retrieval for {prompt:?} returned {} plugins",
+        candidates.len()
+    );
+    let dfa = SchemaDfa::from_plugin_specs(&candidates, false).expect("compile Top-K Pythonic DFA");
+    assert!(dfa.is_dead_state_free(), "Top-K DFA for {prompt:?} has dead states");
+    let mut masker = base_masker.with_shared_vocab(dfa);
+
+    let mut ids = tok.encode(ROUTER_SYSTEM_PREFIX, tok.add_bos_token());
+    ids.extend(tok.encode(&reference_router_suffix(tok, &candidates, prompt), false));
     let input = Tensor::new(ids.as_slice(), &Device::Cpu).unwrap().unsqueeze(0).unwrap();
     let mut logits = model.forward_dense_logits(&input, 0).unwrap();
     let mut pos = ids.len();
@@ -313,11 +345,15 @@ fn reference_geglu_decode(
                 gen.push(best);
             }
         }
+        if masker.is_terminal_complete(state) {
+            break;
+        }
         let next = Tensor::new(&[best], &Device::Cpu).unwrap().unsqueeze(0).unwrap();
         logits = model.forward_dense_logits(&next, pos).unwrap();
         pos += 1;
     }
-    tok.decode(&gen, true).trim().to_string()
+    assert!(masker.is_complete(state), "reference decode for {prompt:?} did not complete a call");
+    (tok.decode(&gen, true).trim().to_string(), candidates)
 }
 
 fn advance_ascii_prefix(tok: &GemmaTokenizer, masker: &mut SysAdminToolMasker, prefix: &str) -> u16 {
@@ -431,7 +467,7 @@ fn lazy_gemma3_matches_dense_geglu_reference_and_routes_multi_intent() {
     let mut f = std::fs::File::open(&path).unwrap();
     let ct = gguf_file::Content::read(&mut f).unwrap();
     let tok = GemmaTokenizer::from_gguf(&ct).unwrap();
-    let mut masker = SysAdminToolMasker::new(&tok).unwrap();
+    let masker = SysAdminToolMasker::new(&tok).unwrap();
     let arch = ct
         .metadata
         .get("general.architecture")
@@ -439,17 +475,48 @@ fn lazy_gemma3_matches_dense_geglu_reference_and_routes_multi_intent() {
         .cloned();
     assert_eq!(arch.as_deref(), Some("gemma3"));
     let mut reference = DenseGemma3GeGluRef::from_gguf(&ct, &mut f).unwrap();
+    assert!(
+        detect_is_function_router(&ct, "gemma3"),
+        "tiny model must be detected as FunctionGemma router (ROUTER_SYSTEM_PREFIX framing)"
+    );
+    let registry = PluginRegistry::with_core_plugins();
 
     let harness = GemmaLlmHarness::load_from_path(&path).expect("load lazy harness");
+    // The harness KV-caches exactly the compact static router persona (no tool JSON in the prefix).
+    let sys_tokens = tok.encode(ROUTER_SYSTEM_PREFIX, tok.add_bos_token()).len();
+    assert_eq!(
+        harness.model_info().system_kv_tokens,
+        sys_tokens,
+        "system KV prefix must be exactly ROUTER_SYSTEM_PREFIX"
+    );
+    assert!(sys_tokens <= 32, "router persona prefix too large: {sys_tokens} tokens");
     let mut matches = 0usize;
     let mut distinct_tools = BTreeSet::new();
     let mut outcomes = Vec::new();
     let mut report = Vec::new();
 
     for p in PROMPTS {
-        let want = reference_geglu_decode(&mut reference, &tok, &mut masker, p);
+        let (want_raw, candidates) = reference_geglu_decode(&mut reference, &tok, &masker, &registry, p);
+        // Reference decode must itself be a contract-valid, spec-valid call from the Top-K set.
+        let want_tool = parse_any_sysadmin_tool(&want_raw, |_| None)
+            .unwrap_or_else(|e| panic!("reference decode {want_raw:?} for {p:?} is not a valid call: {e}"));
+        let ParsedPythonicDecision::Call(call) = parse_pythonic_decision(&want_raw).unwrap() else {
+            panic!("router reference emitted reply() for {p:?}");
+        };
+        let spec = candidates
+            .iter()
+            .find(|s| s.name == call.name)
+            .unwrap_or_else(|| panic!("reference decoded out-of-Top-K tool {} for {p:?}", call.name));
+        spec.validate_call(&call).unwrap();
+        let want = want_tool.format_pythonic();
+
         let outcome = harness.infer_tool(p, &[]).expect("harness inference");
         let got = outcome.raw_json.trim().to_string();
+        assert_eq!(
+            parse_any_sysadmin_tool(&got, |_| None).as_ref(),
+            Ok(&outcome.tool),
+            "harness raw call {got:?} disagrees with returned tool"
+        );
         let same = want == got;
         matches += same as usize;
         distinct_tools.insert(outcome.tool.name());

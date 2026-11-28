@@ -11,6 +11,7 @@ description = "Adversarial black-box tests for crates/llm-harness (owned by @ver
 [dependencies]
 abi-contract = { path = "../../crates/abi-contract" }
 llm-harness = { path = "../../crates/llm-harness" }
+plugin-registry = { path = "../../crates/plugin-registry" }
 candle-core = { version = "0.11.1", default-features = false }
 candle-nn = { version = "0.11.1", default-features = false }
 candle-transformers = { version = "0.11.1", default-features = false }

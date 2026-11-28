@@ -1,8 +1,8 @@
-//! Frozen Phase-0 ABI contract shared across all `svc0-os` subsystems.
+//! Frozen `v0.2.0` ABI contract shared across all `svc0-os` subsystems.
 //!
 //! Defines:
-//! - [`SysAdminTool`] and [`ToolSafetyClass`] (JSON-Schema-derived syscall contract)
-//! - [`ToolResult`] and bounded telemetry output payloads
+//! - [`SysAdminTool`], [`AgentDecision`], and [`ToolSafetyClass`] (JSON-Schema-derived contracts)
+//! - [`ToolResult`], [`ConversationTurn`], and bounded telemetry/package/service output payloads
 //! - [`KernelEvent`] and [`StateSnapshot`] for `epoll` reflexes and dead-man's-switch rollback
 //! - Pure-Rust subsystem traits ([`SyscallExecutor`], [`LlmConstrainedEngine`], [`ReflexController`], [`SystemControl`])
 
@@ -14,18 +14,44 @@ use serde::{Deserialize, Serialize};
 pub const MAX_PROCESS_ROWS: usize = 15;
 /// Hard ceiling on kernel log lines returned per call.
 pub const MAX_KMSG_LINES: usize = 25;
+/// Hard ceiling on package search results returned per call.
+pub const MAX_PACKAGE_ROWS: usize = 20;
+/// Hard ceiling on service log lines returned per call.
+pub const MAX_SERVICE_LOG_LINES: usize = 40;
+/// Hard ceiling on CLI arguments passed to a supervised or one-shot binary.
+pub const MAX_BINARY_ARGS: usize = 8;
+/// Hard ceiling on managed file content written via `WriteManagedFile` (16 KiB).
+pub const MAX_MANAGED_FILE_BYTES: usize = 16 * 1024;
+
+/// Shell binary names unconditionally banned from `UpsertService` and `RunPackageBinary`.
+pub const FORBIDDEN_SHELL_BINARIES: &[&str] = &[
+    "sh", "ash", "bash", "dash", "zsh", "ksh", "csh", "tcsh", "fish", "busybox",
+];
+
+/// Managed directory prefixes allowed for `ReadConfigFile` and `WriteManagedFile`.
+pub const ALLOWED_MANAGED_FILE_PREFIXES: &[&str] = &["/etc/", "/var/www/", "/data/"];
+
+/// Sensitive paths denied to `ReadConfigFile` and `WriteManagedFile`.
+pub const PROTECTED_FILE_PATHS: &[&str] = &[
+    "/etc/shadow",
+    "/etc/gshadow",
+    "/etc/passwd",
+    "/etc/group",
+    "/etc/ssh/ssh_host_ed25519_key",
+    "/data/etc/ssh/ssh_host_ed25519_key",
+];
 
 /// 3-tier safety classification governing execution and watchdog rollback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolSafetyClass {
-    /// Pure read-only telemetry (`ps`, `mem`, `df`, `net`, `psi`, `kmsg`). Executes immediately.
+    /// Pure read-only telemetry or diagnostic inspection. Executes immediately.
     ReadOnly,
-    /// Reversible kernel state mutation (`rtnetlink` link/MTU, `sysctl`, CPU governor).
+    /// Reversible mutation (`rtnetlink`, `sysctl`, governor, APK install, service start/config, managed file).
     /// Captures a pre-mutation [`StateSnapshot`], arms `/dev/watchdog` + health probe,
     /// and automatically reverts if the probe fails.
     Reversible,
-    /// Terminates processes or power-cycles the machine (`kill`, `reboot`).
+    /// Terminates processes, stops services, removes packages, executes mutating binaries, or reboots.
     /// Blocks `pid <= 1` unconditionally and requires `[y/N]` confirmation unless `!auto on` is set.
     Destructive,
 }
@@ -64,9 +90,18 @@ pub enum RebootMode {
     Restart,
 }
 
-/// Schema-locked syscall tool enum.
+/// Lifecycle control action for a supervised background service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceAction {
+    Start,
+    Stop,
+    Restart,
+}
+
+/// Schema-locked syscall, package, service, and config tool enum.
 ///
-/// Every Tier-1 Gemma inference pass is constrained via a deterministic token-level
+/// Every Tier-1 Gemma tool-selection pass is constrained via a deterministic token-level
 /// DFA derived from this enum's JSON Schema so shell commands or unknown tools have
 /// zero probability (`-inf` logit).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -120,6 +155,130 @@ pub enum SysAdminTool {
     SystemReboot {
         mode: RebootMode,
     },
+    /// Search the Alpine `APKINDEX` package catalog by name or keyword.
+    SearchPackages {
+        query: String,
+    },
+    /// List all Alpine packages currently installed on `/data` / `overlayfs`.
+    ListInstalledPackages,
+    /// Cryptographically verify, resolve dependencies, and transactionally install an Alpine package.
+    InstallPackage {
+        name: String,
+    },
+    /// Remove an installed Alpine package and clean up its tracked files.
+    RemovePackage {
+        name: String,
+    },
+    /// List all supervised services, their PIDs, cgroup memory usage, and states.
+    ListServices,
+    /// Read recent ring-buffered stdout/stderr lines from a supervised service.
+    ReadServiceLogs {
+        service: String,
+        #[serde(default)]
+        lines: Option<usize>,
+    },
+    /// Register or update a supervised daemon in a dedicated cgroup v2 slice and start it.
+    UpsertService {
+        service: String,
+        binary: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        port: Option<u16>,
+    },
+    /// Start, stop, or restart an existing supervised service.
+    ControlService {
+        service: String,
+        action: ServiceAction,
+    },
+    /// Run a verified installed package binary directly via `execve(argv)` (never `/bin/sh`).
+    RunPackageBinary {
+        binary: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
+    /// Read a managed configuration or web/app text file under `/etc/`, `/var/www/`, or `/data/`.
+    ReadConfigFile {
+        file_path: String,
+    },
+    /// Atomically write a managed text file under `/etc/`, `/var/www/`, or `/data/` with rollback backup.
+    WriteManagedFile {
+        file_path: String,
+        content: String,
+    },
+}
+
+/// Multi-step conversational agent turn decision constrained by `AgentDecisionMasker`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum AgentDecision {
+    /// Invoke a single schema-valid [`SysAdminTool`] and observe its result on the next step.
+    Tool { tool: SysAdminTool },
+    /// Conclude tool execution and stream a plain-English response to the user.
+    Reply,
+}
+
+impl AgentDecision {
+    pub fn json_schema() -> schemars::schema::RootSchema {
+        schemars::schema_for!(AgentDecision)
+    }
+}
+
+fn is_valid_identifier(s: &str, max_len: usize, allow_dot_plus: bool) -> bool {
+    if s.is_empty() || s.len() > max_len {
+        return false;
+    }
+    s.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || b == b'_'
+            || b == b'-'
+            || (allow_dot_plus && (b == b'.' || b == b'+'))
+    })
+}
+
+fn is_valid_managed_file_path(p: &str) -> bool {
+    if p.is_empty()
+        || p.len() > 512
+        || p.contains("..")
+        || p.contains('\0')
+        || p.ends_with('/')
+        || !ALLOWED_MANAGED_FILE_PREFIXES
+            .iter()
+            .any(|prefix| p.starts_with(prefix))
+    {
+        return false;
+    }
+    if PROTECTED_FILE_PATHS.contains(&p) || p.starts_with("/etc/apk/keys") {
+        return false;
+    }
+    p.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-'))
+}
+
+/// Heuristic classifying pure version/help/read-only diagnostic CLI invocations as `ReadOnly`
+/// while keeping arbitrary or mutating invocations `Destructive` (`[y/N]`).
+pub fn is_readonly_binary_invocation(binary: &str, args: &[String]) -> bool {
+    if args.len() == 1 && matches!(args[0].as_str(), "--version" | "-V" | "--help" | "-h") {
+        return true;
+    }
+    match binary {
+        "uname" | "whoami" | "id" | "date" | "uptime" | "ls" | "cat" | "head" | "tail" => {
+            args.iter().all(|a| !a.contains("..") && !a.starts_with("/etc/shadow"))
+        }
+        "git" => matches!(
+            args.first().map(String::as_str),
+            Some("status" | "log" | "diff" | "branch" | "--version")
+        ),
+        "curl" => !args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-o" | "-O" | "-d" | "--data" | "-F" | "-T" | "-X" | "--request" | "--upload-file"
+            ) || a.starts_with("-o")
+                || a.starts_with("-d")
+                || a.starts_with("--output")
+        }),
+        _ => false,
+    }
 }
 
 impl SysAdminTool {
@@ -138,6 +297,17 @@ impl SysAdminTool {
             Self::WriteSysctl { .. } => "write_sysctl",
             Self::KillProcess { .. } => "kill_process",
             Self::SystemReboot { .. } => "system_reboot",
+            Self::SearchPackages { .. } => "search_packages",
+            Self::ListInstalledPackages => "list_installed_packages",
+            Self::InstallPackage { .. } => "install_package",
+            Self::RemovePackage { .. } => "remove_package",
+            Self::ListServices => "list_services",
+            Self::ReadServiceLogs { .. } => "read_service_logs",
+            Self::UpsertService { .. } => "upsert_service",
+            Self::ControlService { .. } => "control_service",
+            Self::RunPackageBinary { .. } => "run_package_binary",
+            Self::ReadConfigFile { .. } => "read_config_file",
+            Self::WriteManagedFile { .. } => "write_managed_file",
         }
     }
 
@@ -150,24 +320,54 @@ impl SysAdminTool {
             | Self::ListNetInterfaces
             | Self::GetPsiPressure
             | Self::ReadKernelLogs { .. }
-            | Self::GetHardwareTelemetry => ToolSafetyClass::ReadOnly,
+            | Self::GetHardwareTelemetry
+            | Self::SearchPackages { .. }
+            | Self::ListInstalledPackages
+            | Self::ListServices
+            | Self::ReadServiceLogs { .. }
+            | Self::ReadConfigFile { .. } => ToolSafetyClass::ReadOnly,
 
             Self::SetLinkState { .. }
             | Self::SetCpuGovernor { .. }
-            | Self::WriteSysctl { .. } => ToolSafetyClass::Reversible,
+            | Self::WriteSysctl { .. }
+            | Self::InstallPackage { .. }
+            | Self::UpsertService { .. }
+            | Self::WriteManagedFile { .. } => ToolSafetyClass::Reversible,
 
-            Self::KillProcess { .. } | Self::SystemReboot { .. } => ToolSafetyClass::Destructive,
+            Self::ControlService { action, .. } => match action {
+                ServiceAction::Start | ServiceAction::Restart => ToolSafetyClass::Reversible,
+                ServiceAction::Stop => ToolSafetyClass::Destructive,
+            },
+
+            Self::RunPackageBinary { binary, args } => {
+                if is_readonly_binary_invocation(binary, args) {
+                    ToolSafetyClass::ReadOnly
+                } else {
+                    ToolSafetyClass::Destructive
+                }
+            }
+
+            Self::KillProcess { .. }
+            | Self::RemovePackage { .. }
+            | Self::SystemReboot { .. } => ToolSafetyClass::Destructive,
         }
     }
 
-    /// Validate domain invariants before touching kernel syscalls.
+    /// Validate domain invariants before touching kernel syscalls, package DB, or supervisor.
     pub fn validate(&self) -> Result<(), ContractValidationError> {
         match self {
             Self::KillProcess { pid, .. } if *pid <= 1 => {
                 Err(ContractValidationError::ProtectedPid(*pid))
             }
+            Self::GetDiskUsage { path: Some(p) } => {
+                if !p.starts_with('/') || p.contains("..") || p.contains('\0') {
+                    return Err(ContractValidationError::InvalidManagedPath(p.clone()));
+                }
+                Ok(())
+            }
             Self::SetLinkState { iface, mtu, .. } => {
-                if iface.is_empty() || iface.len() > 15 || iface.contains('/') {
+                if iface.is_empty() || iface.len() > 15 || iface.contains('/') || iface.contains("..")
+                {
                     return Err(ContractValidationError::InvalidInterface(iface.clone()));
                 }
                 if let Some(m) = mtu {
@@ -177,9 +377,67 @@ impl SysAdminTool {
                 }
                 Ok(())
             }
-            Self::WriteSysctl { key, .. } => {
+            Self::WriteSysctl { key, value } => {
                 if key.is_empty() || key.contains("..") || key.starts_with('/') {
                     return Err(ContractValidationError::DisallowedSysctl(key.clone()));
+                }
+                if value.is_empty() || value.contains('\0') {
+                    return Err(ContractValidationError::DisallowedSysctl(key.clone()));
+                }
+                Ok(())
+            }
+            Self::SearchPackages { query } => {
+                if !is_valid_identifier(query, 48, true) {
+                    return Err(ContractValidationError::InvalidPackageName(query.clone()));
+                }
+                Ok(())
+            }
+            Self::InstallPackage { name } | Self::RemovePackage { name } => {
+                if !is_valid_identifier(name, 48, true) || name.starts_with('.') || name.starts_with('-') {
+                    return Err(ContractValidationError::InvalidPackageName(name.clone()));
+                }
+                Ok(())
+            }
+            Self::ReadServiceLogs { service, .. } | Self::ControlService { service, .. } => {
+                if !is_valid_identifier(service, 32, false) {
+                    return Err(ContractValidationError::InvalidServiceName(service.clone()));
+                }
+                Ok(())
+            }
+            Self::UpsertService {
+                service,
+                binary,
+                args,
+                port,
+            } => {
+                if !is_valid_identifier(service, 32, false) {
+                    return Err(ContractValidationError::InvalidServiceName(service.clone()));
+                }
+                validate_binary_and_args(binary, args)?;
+                if let Some(0) = port {
+                    return Err(ContractValidationError::InvalidPort(0));
+                }
+                Ok(())
+            }
+            Self::RunPackageBinary { binary, args } => validate_binary_and_args(binary, args),
+            Self::ReadConfigFile { file_path } => {
+                if !is_valid_managed_file_path(file_path) {
+                    return Err(ContractValidationError::InvalidManagedPath(
+                        file_path.clone(),
+                    ));
+                }
+                Ok(())
+            }
+            Self::WriteManagedFile { file_path, content } => {
+                if !is_valid_managed_file_path(file_path) {
+                    return Err(ContractValidationError::InvalidManagedPath(
+                        file_path.clone(),
+                    ));
+                }
+                if content.len() > MAX_MANAGED_FILE_BYTES || content.contains('\0') {
+                    return Err(ContractValidationError::InvalidFileContent(
+                        "content exceeds 16 KiB or contains NUL bytes".to_string(),
+                    ));
                 }
                 Ok(())
             }
@@ -193,6 +451,37 @@ impl SysAdminTool {
     }
 }
 
+fn validate_binary_and_args(
+    binary: &str,
+    args: &[String],
+) -> Result<(), ContractValidationError> {
+    if !is_valid_identifier(binary, 32, true)
+        || binary.starts_with('.')
+        || binary.starts_with('-')
+        || FORBIDDEN_SHELL_BINARIES
+            .iter()
+            .any(|sh| binary.eq_ignore_ascii_case(sh))
+    {
+        return Err(ContractValidationError::ForbiddenBinary(binary.to_string()));
+    }
+    if args.len() > MAX_BINARY_ARGS {
+        return Err(ContractValidationError::TooManyBinaryArgs(args.len()));
+    }
+    for a in args {
+        if a.is_empty()
+            || a.len() > 512
+            || a.contains('\0')
+            || a.contains("..")
+            || a == "/bin/sh"
+            || a == "/bin/ash"
+            || a == "/bin/bash"
+        {
+            return Err(ContractValidationError::InvalidBinaryArg(a.clone()));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ContractValidationError {
     #[error("refusing to signal protected process pid={0} (PID 0/1 is immutable)")]
@@ -203,10 +492,26 @@ pub enum ContractValidationError {
     InvalidMtu(u32),
     #[error("disallowed sysctl key '{0}'")]
     DisallowedSysctl(String),
+    #[error("invalid package name or query '{0}'")]
+    InvalidPackageName(String),
+    #[error("invalid service identifier '{0}'")]
+    InvalidServiceName(String),
+    #[error("forbidden or invalid binary '{0}' (shells and path traversal are banned)")]
+    ForbiddenBinary(String),
+    #[error("too many binary arguments ({0} > {MAX_BINARY_ARGS})")]
+    TooManyBinaryArgs(usize),
+    #[error("invalid or unsafe binary argument '{0}'")]
+    InvalidBinaryArg(String),
+    #[error("invalid TCP health-probe port {0}")]
+    InvalidPort(u16),
+    #[error("disallowed managed file path '{0}' (must reside under /etc/, /var/www/, or /data/ and avoid protected files)")]
+    InvalidManagedPath(String),
+    #[error("invalid managed file content: {0}")]
+    InvalidFileContent(String),
 }
 
 // ---------------------------------------------------------------------------
-// Bounded Telemetry Output Types
+// Bounded Telemetry, Package, Service & File Output Types
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -285,6 +590,50 @@ pub struct HardwareTelemetry {
     pub rail_millivolts: Vec<(String, i32)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageSummary {
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub installed_bytes: u64,
+    pub installed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceSummary {
+    pub name: String,
+    pub state: String,
+    pub pid: Option<u32>,
+    pub binary: String,
+    pub args: Vec<String>,
+    pub port: Option<u16>,
+    pub memory_kib: u64,
+    pub restart_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceLogOutput {
+    pub service: String,
+    pub lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandExecOutput {
+    pub binary: String,
+    pub args: Vec<String>,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedFileContent {
+    pub path: String,
+    pub bytes: usize,
+    pub content: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum ToolOutput {
@@ -295,6 +644,11 @@ pub enum ToolOutput {
     Psi(PsiReport),
     KernelLogs(Vec<KmsgEntry>),
     Hardware(HardwareTelemetry),
+    Packages(Vec<PackageSummary>),
+    Services(Vec<ServiceSummary>),
+    ServiceLogs(ServiceLogOutput),
+    CommandExec(CommandExecOutput),
+    FileContent(ManagedFileContent),
     Mutated { summary: String },
 }
 
@@ -309,11 +663,7 @@ pub struct ToolResult {
 }
 
 impl ToolResult {
-    pub fn success(
-        tool: &SysAdminTool,
-        latency_us: u64,
-        output: ToolOutput,
-    ) -> Self {
+    pub fn success(tool: &SysAdminTool, latency_us: u64, output: ToolOutput) -> Self {
         Self {
             ok: true,
             tool_name: tool.name().to_string(),
@@ -324,11 +674,7 @@ impl ToolResult {
         }
     }
 
-    pub fn failure(
-        tool: &SysAdminTool,
-        latency_us: u64,
-        err: impl Into<String>,
-    ) -> Self {
+    pub fn failure(tool: &SysAdminTool, latency_us: u64, err: impl Into<String>) -> Self {
         Self {
             ok: false,
             tool_name: tool.name().to_string(),
@@ -336,6 +682,126 @@ impl ToolResult {
             latency_us,
             output: None,
             error: Some(err.into()),
+        }
+    }
+
+    /// Compact single-paragraph summary injected into multi-turn LLM context and English fallback.
+    pub fn concise_summary(&self) -> String {
+        if !self.ok {
+            return format!(
+                "{} failed: {}",
+                self.tool_name,
+                self.error.as_deref().unwrap_or("unknown error")
+            );
+        }
+        match &self.output {
+            Some(ToolOutput::Processes(rows)) => {
+                let top: Vec<String> = rows
+                    .iter()
+                    .take(5)
+                    .map(|p| format!("{}(pid={},{}KiB)", p.name, p.pid, p.rss_kib))
+                    .collect();
+                format!("{} processes; top RSS: {}", rows.len(), top.join(", "))
+            }
+            Some(ToolOutput::Memory(m)) => format!(
+                "RAM {:.1} MiB available of {:.1} MiB total (anon {:.1} MiB, cached {:.1} MiB)",
+                m.available_kib as f64 / 1024.0,
+                m.total_kib as f64 / 1024.0,
+                m.anon_pages_kib as f64 / 1024.0,
+                m.cached_kib as f64 / 1024.0,
+            ),
+            Some(ToolOutput::Disks(disks)) => {
+                let parts: Vec<String> = disks
+                    .iter()
+                    .map(|d| {
+                        format!(
+                            "{} ({}, {}): {} MiB free / {} MiB",
+                            d.mount_point,
+                            d.fs_type,
+                            if d.read_only { "ro" } else { "rw" },
+                            d.available_bytes / (1024 * 1024),
+                            d.total_bytes / (1024 * 1024),
+                        )
+                    })
+                    .collect();
+                parts.join("; ")
+            }
+            Some(ToolOutput::Network(links)) => {
+                let parts: Vec<String> = links
+                    .iter()
+                    .map(|n| {
+                        format!(
+                            "{}={} addrs={:?}",
+                            n.name,
+                            if n.is_up { "UP" } else { "DOWN" },
+                            n.ipv4_addrs
+                        )
+                    })
+                    .collect();
+                parts.join(", ")
+            }
+            Some(ToolOutput::Psi(psi)) => format!(
+                "PSI avg10: cpu={:.2}% mem={:.2}% io={:.2}%",
+                psi.cpu.some_avg10, psi.memory.some_avg10, psi.io.some_avg10
+            ),
+            Some(ToolOutput::KernelLogs(entries)) => {
+                format!("read {} kernel log entries", entries.len())
+            }
+            Some(ToolOutput::Hardware(hw)) => format!(
+                "arch={} cpus={} governor={}",
+                hw.arch,
+                hw.online_cpus,
+                hw.scaling_governor.as_deref().unwrap_or("n/a")
+            ),
+            Some(ToolOutput::Packages(pkgs)) => {
+                if pkgs.is_empty() {
+                    "no matching packages".to_string()
+                } else {
+                    let names: Vec<String> = pkgs
+                        .iter()
+                        .take(8)
+                        .map(|p| {
+                            format!(
+                                "{}-{}{}",
+                                p.name,
+                                p.version,
+                                if p.installed { " [installed]" } else { "" }
+                            )
+                        })
+                        .collect();
+                    format!("{} package(s): {}", pkgs.len(), names.join(", "))
+                }
+            }
+            Some(ToolOutput::Services(svcs)) => {
+                if svcs.is_empty() {
+                    "no supervised services registered".to_string()
+                } else {
+                    let items: Vec<String> = svcs
+                        .iter()
+                        .map(|s| format!("{}({}, pid={:?}, port={:?})", s.name, s.state, s.pid, s.port))
+                        .collect();
+                    items.join(", ")
+                }
+            }
+            Some(ToolOutput::ServiceLogs(logs)) => {
+                let tail: Vec<&str> = logs.lines.iter().rev().take(3).rev().map(String::as_str).collect();
+                format!("{} ({} lines): {}", logs.service, logs.lines.len(), tail.join(" | "))
+            }
+            Some(ToolOutput::CommandExec(cmd)) => {
+                let snippet = if !cmd.stdout.trim().is_empty() {
+                    cmd.stdout.trim()
+                } else {
+                    cmd.stderr.trim()
+                };
+                let clipped: String = snippet.chars().take(160).collect();
+                format!("{} {:?} -> exit={}: {}", cmd.binary, cmd.args, cmd.exit_code, clipped)
+            }
+            Some(ToolOutput::FileContent(fc)) => {
+                let clipped: String = fc.content.chars().take(160).collect();
+                format!("{} ({} B): {}", fc.path, fc.bytes, clipped)
+            }
+            Some(ToolOutput::Mutated { summary }) => summary.clone(),
+            None => format!("{} succeeded", self.tool_name),
         }
     }
 }
@@ -358,7 +824,11 @@ impl fmt::Display for ToolResult {
         )?;
         match &self.output {
             Some(ToolOutput::Processes(rows)) => {
-                writeln!(f, "  {:>6} {:>6} {:>3} {:>10} {:>4}  NAME", "PID", "PPID", "ST", "RSS(KiB)", "THR")?;
+                writeln!(
+                    f,
+                    "  {:>6} {:>6} {:>3} {:>10} {:>4}  NAME",
+                    "PID", "PPID", "ST", "RSS(KiB)", "THR"
+                )?;
                 for p in rows {
                     writeln!(
                         f,
@@ -380,7 +850,11 @@ impl fmt::Display for ToolResult {
                 )?;
             }
             Some(ToolOutput::Disks(disks)) => {
-                writeln!(f, "  {:<12} {:<8} {:>10} {:>10} {:>5}", "MOUNT", "FSTYPE", "USED(KiB)", "AVAIL(KiB)", "MODE")?;
+                writeln!(
+                    f,
+                    "  {:<12} {:<8} {:>10} {:>10} {:>5}",
+                    "MOUNT", "FSTYPE", "USED(KiB)", "AVAIL(KiB)", "MODE"
+                )?;
                 for d in disks {
                     writeln!(
                         f,
@@ -439,8 +913,88 @@ impl fmt::Display for ToolResult {
                     hw.scaling_governor.as_deref().unwrap_or("n/a")
                 )?;
             }
+            Some(ToolOutput::Packages(pkgs)) => {
+                if pkgs.is_empty() {
+                    writeln!(f, "  (no packages)")?;
+                } else {
+                    writeln!(
+                        f,
+                        "  {:<22} {:<14} {:>10} {:<5}  DESCRIPTION",
+                        "PACKAGE", "VERSION", "SIZE(KiB)", "INST"
+                    )?;
+                    for p in pkgs {
+                        writeln!(
+                            f,
+                            "  {:<22} {:<14} {:>10} {:<5}  {}",
+                            p.name,
+                            p.version,
+                            p.installed_bytes / 1024,
+                            if p.installed { "yes" } else { "no" },
+                            p.description
+                        )?;
+                    }
+                }
+            }
+            Some(ToolOutput::Services(svcs)) => {
+                if svcs.is_empty() {
+                    writeln!(f, "  (no supervised services)")?;
+                } else {
+                    writeln!(
+                        f,
+                        "  {:<16} {:<10} {:>7} {:>9} {:>6}  COMMAND",
+                        "SERVICE", "STATE", "PID", "RSS(KiB)", "PORT"
+                    )?;
+                    for s in svcs {
+                        let pid_s = s.pid.map(|v| v.to_string()).unwrap_or_else(|| "-".into());
+                        let port_s = s.port.map(|v| v.to_string()).unwrap_or_else(|| "-".into());
+                        writeln!(
+                            f,
+                            "  {:<16} {:<10} {:>7} {:>9} {:>6}  {} {}",
+                            s.name,
+                            s.state,
+                            pid_s,
+                            s.memory_kib,
+                            port_s,
+                            s.binary,
+                            s.args.join(" ")
+                        )?;
+                    }
+                }
+            }
+            Some(ToolOutput::ServiceLogs(logs)) => {
+                writeln!(f, "  --- logs: {} ({} lines) ---", logs.service, logs.lines.len())?;
+                for l in &logs.lines {
+                    writeln!(f, "  {l}")?;
+                }
+            }
+            Some(ToolOutput::CommandExec(cmd)) => {
+                writeln!(
+                    f,
+                    "  exec: {} {:?} -> exit={}{}",
+                    cmd.binary,
+                    cmd.args,
+                    cmd.exit_code,
+                    if cmd.timed_out { " [TIMED OUT]" } else { "" }
+                )?;
+                if !cmd.stdout.is_empty() {
+                    for line in cmd.stdout.lines() {
+                        writeln!(f, "  stdout: {line}")?;
+                    }
+                }
+                if !cmd.stderr.is_empty() {
+                    for line in cmd.stderr.lines() {
+                        writeln!(f, "  stderr: {line}")?;
+                    }
+                }
+            }
+            Some(ToolOutput::FileContent(fc)) => {
+                writeln!(f, "  --- {} ({} bytes) ---", fc.path, fc.bytes)?;
+                for line in fc.content.lines() {
+                    writeln!(f, "  {line}")?;
+                }
+            }
             Some(ToolOutput::Mutated { summary }) => {
-                writeln!(f, "  {}", summary)?;
+                writeln!(f, "  {summary}")?;
             }
             None => {}
         }
@@ -518,7 +1072,7 @@ impl fmt::Display for KernelEvent {
     }
 }
 
-/// Pre-mutation kernel state captured prior to executing a `Reversible` tool.
+/// Pre-mutation state captured prior to executing any `Reversible` tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StateSnapshot {
     NetInterface {
@@ -533,6 +1087,23 @@ pub enum StateSnapshot {
     Sysctl {
         key: String,
         previous_value: String,
+    },
+    PackageTransaction {
+        package_name: String,
+        previous_pkgdb_json: String,
+        preexisting_files: Vec<(String, Vec<u8>, u32)>,
+    },
+    ServiceSpec {
+        service: String,
+        previous_spec_json: Option<String>,
+        was_running: bool,
+        expected_port: Option<u16>,
+    },
+    ManagedFile {
+        path: String,
+        existed: bool,
+        previous_bytes: Vec<u8>,
+        previous_mode: u32,
     },
 }
 
@@ -576,6 +1147,33 @@ pub struct LlmInferenceOutcome {
     pub tokens_per_sec: f32,
 }
 
+/// Multi-turn conversational agent step result returned by [`LlmConstrainedEngine::infer_agent_step`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentStepOutcome {
+    pub raw_json: String,
+    pub decision: AgentDecision,
+    pub generated_tokens: usize,
+    pub elapsed_ms: u64,
+    pub tokens_per_sec: f32,
+}
+
+/// Role in a per-session rolling [`ConversationTurn`] buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnRole {
+    User,
+    ToolCall,
+    ToolResult,
+    Assistant,
+}
+
+/// Single entry in the bounded per-session conversation transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationTurn {
+    pub role: TurnRole,
+    pub content: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum GuardedExecutionOutcome {
     Executed(ToolResult),
@@ -609,7 +1207,70 @@ pub trait LlmConstrainedEngine: Send + Sync {
         user_prompt: &str,
         recent_events: &[KernelEvent],
     ) -> Result<LlmInferenceOutcome, String>;
+
     fn model_info(&self) -> ModelRuntimeInfo;
+
+    /// Multi-step conversational decision (`Tool` vs `Reply`).
+    ///
+    /// Default implementation preserves full backwards compatibility for single-turn mocks
+    /// and router-only models by invoking [`Self::infer_tool`] on `step_index == 0` and
+    /// returning [`AgentDecision::Reply`] once at least one tool step has run.
+    fn infer_agent_step(
+        &self,
+        history: &[ConversationTurn],
+        recent_events: &[KernelEvent],
+        step_index: usize,
+    ) -> Result<AgentStepOutcome, String> {
+        if step_index > 0 {
+            return Ok(AgentStepOutcome {
+                raw_json: r#"{"action":"reply"}"#.to_string(),
+                decision: AgentDecision::Reply,
+                generated_tokens: 1,
+                elapsed_ms: 0,
+                tokens_per_sec: 0.0,
+            });
+        }
+        let prompt = history
+            .iter()
+            .rev()
+            .find(|t| t.role == TurnRole::User)
+            .map(|t| t.content.as_str())
+            .unwrap_or("");
+        let out = self.infer_tool(prompt, recent_events)?;
+        Ok(AgentStepOutcome {
+            raw_json: out.raw_json,
+            decision: AgentDecision::Tool { tool: out.tool },
+            generated_tokens: out.generated_tokens,
+            elapsed_ms: out.elapsed_ms,
+            tokens_per_sec: out.tokens_per_sec,
+        })
+    }
+
+    /// Stream or synthesize a plain-English reply grounded in `history` and `recent_events`,
+    /// invoking `on_token` with each incremental text chunk.
+    fn stream_english_reply(
+        &self,
+        history: &[ConversationTurn],
+        _recent_events: &[KernelEvent],
+        on_token: &mut dyn FnMut(&str),
+    ) -> Result<String, String> {
+        let mut summaries = Vec::new();
+        for turn in history.iter().rev() {
+            match turn.role {
+                TurnRole::ToolResult => summaries.push(turn.content.as_str()),
+                TurnRole::User => break,
+                _ => {}
+            }
+        }
+        summaries.reverse();
+        let reply = if summaries.is_empty() {
+            "Ready.".to_string()
+        } else {
+            format!("Done — {}.", summaries.join("; "))
+        };
+        on_token(&reply);
+        Ok(reply)
+    }
 }
 
 pub trait ReflexController: Send + Sync {
@@ -635,20 +1296,59 @@ mod tests {
 
     #[test]
     fn safety_classes_match_contract() {
-        assert_eq!(SysAdminTool::GetMemoryStats.safety_class(), ToolSafetyClass::ReadOnly);
         assert_eq!(
-            SysAdminTool::SetLinkState {
-                iface: "eth0".into(),
-                up: false,
-                mtu: None
+            SysAdminTool::GetMemoryStats.safety_class(),
+            ToolSafetyClass::ReadOnly
+        );
+        assert_eq!(
+            SysAdminTool::SearchPackages {
+                query: "caddy".into()
+            }
+            .safety_class(),
+            ToolSafetyClass::ReadOnly
+        );
+        assert_eq!(
+            SysAdminTool::InstallPackage {
+                name: "caddy".into()
             }
             .safety_class(),
             ToolSafetyClass::Reversible
         );
         assert_eq!(
-            SysAdminTool::KillProcess {
-                pid: 42,
-                signal: SignalKind::SIGKILL
+            SysAdminTool::RemovePackage {
+                name: "caddy".into()
+            }
+            .safety_class(),
+            ToolSafetyClass::Destructive
+        );
+        assert_eq!(
+            SysAdminTool::ControlService {
+                service: "web".into(),
+                action: ServiceAction::Restart,
+            }
+            .safety_class(),
+            ToolSafetyClass::Reversible
+        );
+        assert_eq!(
+            SysAdminTool::ControlService {
+                service: "web".into(),
+                action: ServiceAction::Stop,
+            }
+            .safety_class(),
+            ToolSafetyClass::Destructive
+        );
+        assert_eq!(
+            SysAdminTool::RunPackageBinary {
+                binary: "git".into(),
+                args: vec!["--version".into()],
+            }
+            .safety_class(),
+            ToolSafetyClass::ReadOnly
+        );
+        assert_eq!(
+            SysAdminTool::RunPackageBinary {
+                binary: "python3".into(),
+                args: vec!["-c".into(), "print(1)".into()],
             }
             .safety_class(),
             ToolSafetyClass::Destructive
@@ -656,7 +1356,7 @@ mod tests {
     }
 
     #[test]
-    fn pid_one_and_zero_are_unconditionally_protected() {
+    fn pid_one_and_zero_and_shells_are_unconditionally_protected() {
         for pid in [0, 1] {
             let tool = SysAdminTool::KillProcess {
                 pid,
@@ -667,28 +1367,51 @@ mod tests {
                 Err(ContractValidationError::ProtectedPid(pid))
             );
         }
-        let valid = SysAdminTool::KillProcess {
-            pid: 2,
-            signal: SignalKind::SIGTERM,
+        for sh in ["sh", "bash", "ash", "busybox", "/bin/sh", "../sh"] {
+            let run = SysAdminTool::RunPackageBinary {
+                binary: sh.into(),
+                args: vec![],
+            };
+            assert!(run.validate().is_err(), "expected {sh} to be rejected");
+        }
+        let shadow = SysAdminTool::ReadConfigFile {
+            file_path: "/etc/shadow".into(),
         };
-        assert!(valid.validate().is_ok());
+        assert!(shadow.validate().is_err());
+
+        let traversal = SysAdminTool::WriteManagedFile {
+            file_path: "/etc/../bin/pwn".into(),
+            content: "x".into(),
+        };
+        assert!(traversal.validate().is_err());
+
+        let valid_file = SysAdminTool::WriteManagedFile {
+            file_path: "/var/www/index.html".into(),
+            content: "hello".into(),
+        };
+        assert!(valid_file.validate().is_ok());
     }
 
     #[test]
     fn serde_roundtrip_and_schema_generation_succeed() {
-        let call = SysAdminTool::SetLinkState {
-            iface: "eth0".into(),
-            up: true,
-            mtu: Some(1500),
+        let call = SysAdminTool::UpsertService {
+            service: "web".into(),
+            binary: "darkhttpd".into(),
+            args: vec!["/var/www".into(), "--port".into(), "8080".into()],
+            port: Some(8080),
         };
         let json = serde_json::to_string(&call).expect("serialize");
-        assert!(json.contains(r#""tool":"set_link_state""#));
+        assert!(json.contains(r#""tool":"upsert_service""#));
         let decoded: SysAdminTool = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, call);
 
         let schema = SysAdminTool::json_schema();
         let schema_json = serde_json::to_string(&schema).expect("schema json");
-        assert!(schema_json.contains("kill_process"));
-        assert!(schema_json.contains("set_link_state"));
+        assert!(schema_json.contains("install_package"));
+        assert!(schema_json.contains("upsert_service"));
+
+        let agent_schema = AgentDecision::json_schema();
+        let agent_json = serde_json::to_string(&agent_schema).expect("agent schema json");
+        assert!(agent_json.contains("reply"));
     }
 }

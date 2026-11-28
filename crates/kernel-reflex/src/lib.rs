@@ -157,6 +157,15 @@ impl EpollReflexController {
             SysAdminTool::SystemReboot { mode } => {
                 format!("Confirm system reboot ({:?})? [y/N]", mode)
             }
+            SysAdminTool::RemovePackage { name } => {
+                format!("Confirm removing package '{name}'? [y/N]")
+            }
+            SysAdminTool::ControlService { service, action } => {
+                format!("Confirm {action:?} on supervised service '{service}'? [y/N]")
+            }
+            SysAdminTool::RunPackageBinary { binary, args } => {
+                format!("Confirm executing '{binary}' with args {args:?}? [y/N]")
+            }
             _ => format!("Confirm destructive {}? [y/N]", tool.name()),
         }
     }

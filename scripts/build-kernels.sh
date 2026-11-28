@@ -77,6 +77,7 @@ apply_common_strip_and_enable() {
         --enable PROC_SYSCTL \
         --enable SYSFS \
         --enable EXT4_FS \
+        --enable OVERLAY_FS \
         --enable SQUASHFS \
         --enable SQUASHFS_ZSTD \
         --enable CGROUPS \

@@ -66,6 +66,19 @@ impl KernelSyscallExecutor {
                 let summary = system_stats::system_reboot(*mode)?;
                 Ok(ToolOutput::Mutated { summary })
             }
+            SysAdminTool::SearchPackages { .. }
+            | SysAdminTool::ListInstalledPackages
+            | SysAdminTool::InstallPackage { .. }
+            | SysAdminTool::RemovePackage { .. }
+            | SysAdminTool::ListServices
+            | SysAdminTool::ReadServiceLogs { .. }
+            | SysAdminTool::UpsertService { .. }
+            | SysAdminTool::ControlService { .. }
+            | SysAdminTool::RunPackageBinary { .. }
+            | SysAdminTool::ReadConfigFile { .. }
+            | SysAdminTool::WriteManagedFile { .. } => {
+                Err(format!("{} requires v0.2 subsystem wiring", tool.name()))
+            }
         }
     }
 }
@@ -124,6 +137,15 @@ impl SyscallExecutor for KernelSyscallExecutor {
                 key,
                 previous_value,
             } => system_stats::write_sysctl(key, previous_value),
+            StateSnapshot::PackageTransaction { package_name, .. } => {
+                Err(format!("package rollback handler not bound for '{package_name}'"))
+            }
+            StateSnapshot::ServiceSpec { service, .. } => {
+                Err(format!("service rollback handler not bound for '{service}'"))
+            }
+            StateSnapshot::ManagedFile { path, .. } => {
+                Err(format!("managed file rollback handler not bound for '{path}'"))
+            }
         }
     }
 
@@ -134,6 +156,9 @@ impl SyscallExecutor for KernelSyscallExecutor {
             }
             StateSnapshot::CpuGovernor { .. } => system_stats::probe_cpu_governor(),
             StateSnapshot::Sysctl { key, .. } => system_stats::read_sysctl(key).map(|_| ()),
+            StateSnapshot::PackageTransaction { .. }
+            | StateSnapshot::ServiceSpec { .. }
+            | StateSnapshot::ManagedFile { .. } => Ok(()),
         }
     }
 

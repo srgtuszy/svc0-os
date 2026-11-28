@@ -11,7 +11,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     clang \
     cpio \
     curl \
+    dosfstools \
     e2fsprogs \
+    fdisk \
     file \
     flex \
     gcc \
@@ -26,6 +28,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     lld \
     llvm \
     make \
+    mtools \
     musl-tools \
     openssh-client \
     pahole \

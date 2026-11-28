@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/abi-contract",
     "crates/syscall-tools",
+    "crates/pkg-manager",
+    "crates/svc-supervisor",
     "crates/llm-harness",
     "crates/console-io",
     "crates/kernel-reflex",
@@ -10,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["svc0-os contributors"]
@@ -18,6 +20,8 @@ authors = ["svc0-os contributors"]
 [workspace.dependencies]
 abi-contract = { path = "crates/abi-contract" }
 syscall-tools = { path = "crates/syscall-tools" }
+pkg-manager = { path = "crates/pkg-manager" }
+svc-supervisor = { path = "crates/svc-supervisor" }
 llm-harness = { path = "crates/llm-harness" }
 console-io = { path = "crates/console-io" }
 kernel-reflex = { path = "crates/kernel-reflex" }
@@ -41,6 +45,14 @@ sunset = { version = "0.6", features = ["std", "openssh-key"] }
 sunset-async = { version = "0.6", features = ["std", "tokio", "multi-thread"] }
 critical-section = { version = "1.2", features = ["std"] }
 rand = { version = "0.10", default-features = false, features = ["std", "thread_rng"] }
+
+# 100% Pure-Rust Alpine APK Archive & Cryptographic Verification (zero ring/openssl/cc)
+flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
+tar = { version = "0.4", default-features = false }
+sha1 = "0.10"
+sha2 = "0.10"
+rsa = { version = "0.9", features = ["sha2"] }
+base64 = "0.22"
 
 # 100% Pure-Rust Quantized ML Inference (zero llama.cpp C++)
 candle-core = { version = "0.11.1", default-features = false }

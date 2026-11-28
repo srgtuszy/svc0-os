@@ -5,9 +5,10 @@ We are building a single-binary, zero-shell, zero-C/C++, 100% offline AI-native 
 - **Dual Target Triples (100% Static `musl`, Zero `glibc`, Zero C/C++ FFI):**
   - `x86_64-unknown-linux-musl` — Hardware KVM + Zen 4 AVX-512 fast path on `gigachad` (`qemu-system-x86_64 -enable-kvm -cpu host`).
   - `aarch64-unknown-linux-musl` — First-class ARM64 parity verified under `qemu-system-aarch64` (`-M virt -cpu cortex-a76`) for Apple Silicon HVF and Stage-2 custom ARM64 SBC hardware.
-- **Zero-Userland & `seccomp` `execve`-Lock Invariant:**
+- **Zero-Shell & Scoped `seccomp` `execve`-Lock Invariant (`v0.2.0`):**
   - `initramfs.cpio` contains **strictly one file: `/init`** (zero `.ko` modules, zero `/bin/sh`, zero BusyBox, zero `systemd`, zero `sshd`, zero shared `.so` libraries).
-  - `PID 1` installs a kernel BPF `seccomp` filter permanently returning `EPERM` on `SYS_execve` and `SYS_execveat`. NEVER invoke `/bin/sh`, `bash`, or `std::process::Command`. In-binary synthetic fault children (`!chaos`) use `fork()` without `execve()`.
+  - The forked `gemma-worker` LLM child installs a kernel BPF `seccomp` filter permanently returning `EPERM` on `SYS_execve` and `SYS_execveat` (`Seccomp: 2`). NEVER invoke `/bin/sh`, `bash`, or `std::process::Command` anywhere in the workspace.
+  - `PID 1` supervises cryptographically verified Alpine `musl` packages unpacked onto persistent `/data` `overlayfs` exclusively via `svc-supervisor`'s single audited `execve_verified` `argv` boundary inside `cgroup v2` slices, while `/tmp`, `/var`, and `/models` remain mounted `MS_NOEXEC`.
 - **Zero-C/C++ Dependency Invariant:**
   - Do NOT introduce `llama-cpp-2`, `cc`, `cmake`, `ring`, `aws-lc-rs`, `russh` (which requires `ring`/`aws-lc-rs`), `openssl-sys`, `onig_sys`, or `esaxx-rs` C++ features. All crypto (`rustcrypto`), embedded SSH2 (`sunset` / `sunset-async`), networking (`rtnetlink`), syscalls (`rustix`), and quantized ML inference (`candle-core`, `candle-transformers`) MUST compile in 100% pure Rust.
 - **100% Rootless `podman` Host Execution:**

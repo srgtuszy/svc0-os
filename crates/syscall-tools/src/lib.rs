@@ -3,6 +3,7 @@
 //! Implements every [`abi_contract::SysAdminTool`] purely in-process using Linux syscalls
 //! (`rustix`, `procfs`, `rtnetlink`, `libc` `ioctl`/`getifaddrs`) with zero subprocesses.
 
+pub mod bench;
 pub mod dhcp;
 pub mod managed_files;
 pub mod net;

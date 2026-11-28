@@ -137,8 +137,8 @@ def main():
     # Plugin registry (both base and full modes): >= 34 core plugins listed, info renders signature.
     mark = len(vm.text)
     vm.expect("!plugin list", r"\[ok\] plugin_list \(ReadOnly, \d+ us\)", 20, "!plugin list [ok]")
-    # `run_script` is the last core spec row; wait for the full table before checking rows.
-    vm.wait_for(r"\brun_script\s+core/scripts\b", 20, mark, "!plugin list table complete")
+    # `run_script` is the last core spec row; wait for its full row over serial before checking rows.
+    vm.wait_for(r"\brun_script\s+core/scripts\s+ReadOnly\s+yes\b", 20, mark, "!plugin list table complete")
     listed = vm.text[mark:]
     core_rows = re.findall(r"^\s+([a-z][a-z0-9_]*)\s+core/[a-z]+\s+(?:ReadOnly|Reversible|Destructive)\s+yes\b",
                            listed, re.M)

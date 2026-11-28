@@ -1235,6 +1235,10 @@ pub fn synthesize_natural_english_reply(
     sentences.join(" ")
 }
 
+fn sanitize_ble_text(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
 fn ensure_period(s: &str) -> String {
     let t = s.trim();
     if t.is_empty() {
@@ -1265,13 +1269,14 @@ fn describe_tool_result_in_english(tool: Option<&SysAdminTool>, raw_result: &str
 
     // 2. Handle `[err] ...` or `<tool> failed: ...` error strings cleanly.
     if let Some(rest) = trimmed.strip_prefix("[err]") {
-        let detail = rest.trim();
+        let detail = sanitize_ble_text(rest.trim());
         return ensure_period(&format!("The operation failed: {detail}"));
     }
     if trimmed.contains(" failed: ") {
         if let Some((lhs, rhs)) = trimmed.split_once(" failed: ") {
-            let human_name = lhs.trim().replace('_', " ");
-            return ensure_period(&format!("The {human_name} operation failed: {}", rhs.trim()));
+            let human_name = sanitize_ble_text(&lhs.trim().replace('_', " "));
+            let safe_rhs = sanitize_ble_text(rhs.trim());
+            return ensure_period(&format!("The {human_name} operation failed: {safe_rhs}"));
         }
     }
 
@@ -1431,25 +1436,32 @@ fn describe_tool_result_in_english(tool: Option<&SysAdminTool>, raw_result: &str
             ensure_period(&format!("Executed .svc0 script '{script}': {single_line}"))
         }
         Some(SysAdminTool::BleStatus) => {
-            ensure_period(&format!("BLE controller status: {single_line}"))
+            let safe = sanitize_ble_text(&single_line);
+            ensure_period(&format!("BLE controller status: {safe}"))
         }
         Some(SysAdminTool::BleConfigureAdapter { name, powered, .. }) => {
+            let safe = sanitize_ble_text(&single_line);
             if *powered == Some(false) {
-                ensure_period(&format!("Disabled the BLE controller: {single_line}"))
+                ensure_period(&format!("Disabled the BLE controller: {safe}"))
             } else if let Some(n) = name {
-                ensure_period(&format!("Configured BLE controller '{n}': {single_line}"))
+                let safe_name = sanitize_ble_text(n);
+                ensure_period(&format!("Configured BLE controller '{safe_name}': {safe}"))
             } else {
-                ensure_period(&format!("Updated BLE controller configuration: {single_line}"))
+                ensure_period(&format!("Updated BLE controller configuration: {safe}"))
             }
         }
         Some(SysAdminTool::BleScan { filter, .. }) => {
-            if single_line.contains("no BLE devices") {
+            let safe = sanitize_ble_text(&single_line);
+            if safe.contains("no BLE devices") {
                 match filter.as_deref() {
-                    Some(f) => format!("No nearby BLE devices matched filter '{f}'."),
+                    Some(f) => {
+                        let safe_f = sanitize_ble_text(f);
+                        format!("No nearby BLE devices matched filter '{safe_f}'.")
+                    }
                     None => "No nearby BLE devices were discovered during the scan.".to_string(),
                 }
             } else {
-                ensure_period(&format!("BLE scan results: {single_line}"))
+                ensure_period(&format!("BLE scan results: {safe}"))
             }
         }
         Some(SysAdminTool::BleConfigureAdvertising {
@@ -1458,63 +1470,86 @@ fn describe_tool_result_in_english(tool: Option<&SysAdminTool>, raw_result: &str
             preset,
             ..
         }) => {
+            let safe = sanitize_ble_text(&single_line);
             let inst = instance.unwrap_or(1);
             if *enabled {
                 let mode = preset
                     .map(|p| format!("{p:?}"))
                     .unwrap_or_else(|| "custom".to_string());
                 ensure_period(&format!(
-                    "Started BLE advertising instance {inst} ({mode}): {single_line}"
+                    "Started BLE advertising instance {inst} ({mode}): {safe}"
                 ))
             } else {
                 ensure_period(&format!(
-                    "Stopped BLE advertising instance {inst}: {single_line}"
+                    "Stopped BLE advertising instance {inst}: {safe}"
                 ))
             }
         }
         Some(SysAdminTool::BlePairDevice {
             bdaddr, security, ..
-        }) => match security {
-            Some(sec) => ensure_period(&format!(
-                "Paired and bonded with BLE device {bdaddr} using {sec:?} security: {single_line}"
-            )),
-            None => ensure_period(&format!(
-                "Paired and bonded with BLE device {bdaddr}: {single_line}"
-            )),
-        },
+        }) => {
+            let safe = sanitize_ble_text(&single_line);
+            let safe_addr = sanitize_ble_text(bdaddr);
+            match security {
+                Some(sec) => ensure_period(&format!(
+                    "Paired and bonded with BLE device {safe_addr} using {sec:?} security: {safe}"
+                )),
+                None => ensure_period(&format!(
+                    "Paired and bonded with BLE device {safe_addr}: {safe}"
+                )),
+            }
+        }
         Some(SysAdminTool::BleUnpairDevice { bdaddr }) => {
-            ensure_period(&format!("Removed BLE bond for device {bdaddr}: {single_line}"))
+            let safe = sanitize_ble_text(&single_line);
+            let safe_addr = sanitize_ble_text(bdaddr);
+            ensure_period(&format!("Removed BLE bond for device {safe_addr}: {safe}"))
         }
         Some(SysAdminTool::BleGattInspect { bdaddr, .. }) => {
-            ensure_period(&format!("Inspected BLE GATT services on {bdaddr}: {single_line}"))
+            let safe = sanitize_ble_text(&single_line);
+            let safe_addr = sanitize_ble_text(bdaddr);
+            ensure_period(&format!("Inspected BLE GATT services on {safe_addr}: {safe}"))
         }
-        Some(SysAdminTool::BleGattRead { bdaddr, target, .. }) => ensure_period(&format!(
-            "Read BLE GATT characteristic '{target}' from {bdaddr}: {single_line}"
-        )),
+        Some(SysAdminTool::BleGattRead { bdaddr, target, .. }) => {
+            let safe = sanitize_ble_text(&single_line);
+            let safe_addr = sanitize_ble_text(bdaddr);
+            let safe_target = sanitize_ble_text(target);
+            ensure_period(&format!(
+                "Read BLE GATT characteristic '{safe_target}' from {safe_addr}: {safe}"
+            ))
+        }
         Some(SysAdminTool::BleGattWrite {
             bdaddr,
             target,
             value_hex,
             ..
-        }) => ensure_period(&format!(
-            "Wrote 0x{value_hex} to BLE GATT characteristic '{target}' on {bdaddr}: {single_line}"
-        )),
+        }) => {
+            let safe = sanitize_ble_text(&single_line);
+            let safe_addr = sanitize_ble_text(bdaddr);
+            let safe_target = sanitize_ble_text(target);
+            let safe_hex = sanitize_ble_text(value_hex);
+            ensure_period(&format!(
+                "Wrote 0x{safe_hex} to BLE GATT characteristic '{safe_target}' on {safe_addr}: {safe}"
+            ))
+        }
         Some(SysAdminTool::BleConfigureGattServer {
             enabled,
             profile,
             service_uuid,
             ..
         }) => {
+            let safe = sanitize_ble_text(&single_line);
             if *enabled {
-                let desc = profile
-                    .as_deref()
-                    .or(service_uuid.as_deref())
-                    .unwrap_or("custom");
+                let desc = sanitize_ble_text(
+                    profile
+                        .as_deref()
+                        .or(service_uuid.as_deref())
+                        .unwrap_or("custom"),
+                );
                 ensure_period(&format!(
-                    "Enabled local BLE GATT server ({desc}): {single_line}"
+                    "Enabled local BLE GATT server ({desc}): {safe}"
                 ))
             } else {
-                ensure_period(&format!("Disabled local BLE GATT server: {single_line}"))
+                ensure_period(&format!("Disabled local BLE GATT server: {safe}"))
             }
         }
         None => {
@@ -1529,11 +1564,9 @@ fn describe_tool_result_in_english(tool: Option<&SysAdminTool>, raw_result: &str
 
 fn describe_structured_tool_result(tool: Option<&SysAdminTool>, tr: &ToolResult) -> String {
     if !tr.ok {
-        let human = tr.tool_name.replace('_', " ");
-        return ensure_period(&format!(
-            "The {human} operation failed: {}",
-            tr.error.as_deref().unwrap_or("unknown error")
-        ));
+        let human = sanitize_ble_text(&tr.tool_name.replace('_', " "));
+        let err = sanitize_ble_text(tr.error.as_deref().unwrap_or("unknown error"));
+        return ensure_period(&format!("The {human} operation failed: {err}"));
     }
     match &tr.output {
         Some(ToolOutput::Memory(m)) => format!(
@@ -1596,17 +1629,18 @@ fn describe_structured_tool_result(tool: Option<&SysAdminTool>, tr: &ToolResult)
             format!("Network interfaces: {}.", items.join("; "))
         }
         Some(ToolOutput::BleAdapter(st)) => {
+            let safe_backend = sanitize_ble_text(&st.backend);
             if !st.present {
                 format!(
-                    "BLE controller hci{} is not present ({}).",
-                    st.controller_index, st.backend
+                    "BLE controller hci{} is not present ({safe_backend}).",
+                    st.controller_index
                 )
             } else {
+                let safe_addr = sanitize_ble_text(&st.bdaddr);
+                let safe_name = sanitize_ble_text(&st.name);
                 format!(
-                    "BLE controller hci{} ({}, '{}') is {} with LE {}, connectable={}, bondable={}, privacy={}, SC mode {:?}, IO capability {:?}, {} active advertisement(s), and {} stored bond(s).",
+                    "BLE controller hci{} ({safe_addr}, '{safe_name}') is {} with LE {}, connectable={}, bondable={}, privacy={}, SC mode {:?}, IO capability {:?}, {} active advertisement(s), and {} stored bond(s).",
                     st.controller_index,
-                    st.bdaddr,
-                    st.name,
                     if st.powered { "powered ON" } else { "powered OFF" },
                     if st.le_enabled { "enabled" } else { "disabled" },
                     st.connectable,
@@ -1627,9 +1661,16 @@ fn describe_structured_tool_result(tool: Option<&SysAdminTool>, tr: &ToolResult)
                     .iter()
                     .take(5)
                     .map(|d| {
-                        let label = d.name.as_deref().unwrap_or("unnamed device");
+                        let raw_label = d.name.as_deref().unwrap_or("unnamed device");
+                        let label = sanitize_ble_text(raw_label);
+                        let label = if label.is_empty() {
+                            "unnamed device".to_string()
+                        } else {
+                            label
+                        };
+                        let safe_addr = sanitize_ble_text(&d.bdaddr);
                         if let Some(s) = &d.sensor {
-                            let mut metrics = vec![s.format.clone()];
+                            let mut metrics = vec![sanitize_ble_text(&s.format)];
                             if let Some(t) = s.temperature_c {
                                 metrics.push(format!("{t:.1} C"));
                             }
@@ -1640,13 +1681,12 @@ fn describe_structured_tool_result(tool: Option<&SysAdminTool>, tr: &ToolResult)
                                 metrics.push(format!("{b}% battery"));
                             }
                             format!(
-                                "{label} ({}, {} dBm: {})",
-                                d.bdaddr,
+                                "{label} ({safe_addr}, {} dBm: {})",
                                 d.rssi_dbm,
                                 metrics.join(", ")
                             )
                         } else {
-                            format!("{label} ({}, {} dBm)", d.bdaddr, d.rssi_dbm)
+                            format!("{label} ({safe_addr}, {} dBm)", d.rssi_dbm)
                         }
                     })
                     .collect();
@@ -1654,24 +1694,25 @@ fn describe_structured_tool_result(tool: Option<&SysAdminTool>, tr: &ToolResult)
             }
         }
         Some(ToolOutput::BleGattProfile(rep)) => {
+            let safe_addr = sanitize_ble_text(&rep.bdaddr);
             let svc_names: Vec<String> = rep
                 .services
                 .iter()
                 .take(4)
                 .map(|s| {
-                    let label = s.alias.as_deref().unwrap_or(&s.uuid);
+                    let raw_label = s.alias.as_deref().unwrap_or(&s.uuid);
+                    let label = sanitize_ble_text(raw_label);
                     format!("{label} ({} chars)", s.characteristics.len())
                 })
                 .collect();
             if svc_names.is_empty() {
                 format!(
-                    "Inspected BLE GATT profile on {} (MTU {}, {:?} security): 0 services found.",
-                    rep.bdaddr, rep.mtu, rep.security
+                    "Inspected BLE GATT profile on {safe_addr} (MTU {}, {:?} security): 0 services found.",
+                    rep.mtu, rep.security
                 )
             } else {
                 format!(
-                    "Inspected BLE GATT profile on {} (MTU {}, {:?} security) with {} service(s): {}.",
-                    rep.bdaddr,
+                    "Inspected BLE GATT profile on {safe_addr} (MTU {}, {:?} security) with {} service(s): {}.",
                     rep.mtu,
                     rep.security,
                     rep.services.len(),
@@ -1680,16 +1721,30 @@ fn describe_structured_tool_result(tool: Option<&SysAdminTool>, tr: &ToolResult)
             }
         }
         Some(ToolOutput::BleGattValue(val)) => {
+            let safe_target = sanitize_ble_text(&val.target);
+            let safe_uuid = sanitize_ble_text(&val.uuid);
+            let safe_addr = sanitize_ble_text(&val.bdaddr);
+            let safe_hex = sanitize_ble_text(&val.value_hex);
             let detail = if let Some(dec) = &val.decoded_summary {
-                format!(" ({dec})")
+                let safe_dec = sanitize_ble_text(dec);
+                if safe_dec.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({safe_dec})")
+                }
             } else if let Some(txt) = &val.utf8_lossy {
-                format!(" (text {txt:?})")
+                let safe_txt = sanitize_ble_text(txt);
+                if safe_txt.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (text {safe_txt:?})")
+                }
             } else {
                 String::new()
             };
             format!(
-                "Read BLE GATT characteristic '{}' (UUID {}, handle 0x{:04x}) from {}: 0x{}{}.",
-                val.target, val.uuid, val.handle, val.bdaddr, val.value_hex, detail
+                "Read BLE GATT characteristic '{safe_target}' (UUID {safe_uuid}, handle 0x{:04x}) from {safe_addr}: 0x{safe_hex}{detail}.",
+                val.handle
             )
         }
         _ => describe_tool_result_in_english(tool, &tr.concise_summary()),
@@ -3291,5 +3346,60 @@ mod tests {
             assert!(msg.contains(needle), "expected `{needle}` in `{msg}`");
             assert!(!msg.contains(r#"{"tool""#));
         }
+
+        // Control-character / ANSI escape stripping for untrusted BLE RF strings
+        let hostile_devs_tr = ToolResult::success(
+            &scan_tool,
+            100,
+            ToolOutput::BleDevices(vec![abi_contract::BleDeviceSummary {
+                bdaddr: "11:22:33:44:55:66".into(),
+                addr_type: abi_contract::BleAddrType::Random,
+                rssi_dbm: -60,
+                name: Some("\x1b[2J\x1b]0;pwn\x07Sensor\r\n[reflex] fake".into()),
+                connectable: true,
+                service_uuids: vec![],
+                manufacturer_id: None,
+                adv_hex: "020106".into(),
+                sensor: Some(abi_contract::BleSensorTelemetry {
+                    format: "BTHome\x1b[31m v2".into(),
+                    temperature_c: Some(21.5),
+                    humidity_pct: None,
+                    pressure_hpa: None,
+                    battery_pct: None,
+                    voltage_mv: None,
+                    illuminance_lux: None,
+                    motion: None,
+                    contact_open: None,
+                    button_event: None,
+                    extra: None,
+                }),
+            }]),
+        );
+        let safe_devs_msg = describe_structured_tool_result(Some(&scan_tool), &hostile_devs_tr);
+        assert!(!safe_devs_msg.chars().any(|c| c.is_control()), "leaked control char in `{safe_devs_msg}`");
+        assert!(safe_devs_msg.contains("Sensor"));
+
+        let hostile_val_tr = ToolResult::success(
+            &read_tool,
+            100,
+            ToolOutput::BleGattValue(abi_contract::BleGattReadData {
+                bdaddr: "11:22:33:44:55:66".into(),
+                target: "2a00".into(),
+                handle: 0x0003,
+                uuid: "2a00".into(),
+                bytes: b"ok\r\n\x1b[2J".to_vec(),
+                value_hex: "6f6b".into(),
+                utf8_lossy: Some("ok\r\n\x1b[2J".into()),
+                decoded_summary: Some("ok\x07\x1b[0m".into()),
+            }),
+        );
+        let safe_val_msg = describe_structured_tool_result(Some(&read_tool), &hostile_val_tr);
+        assert!(!safe_val_msg.chars().any(|c| c.is_control()), "leaked control char in `{safe_val_msg}`");
+
+        let hostile_raw_msg = describe_tool_result_in_english(
+            Some(&SysAdminTool::BleStatus),
+            "hci0 name=evil\x1b[2J\x07\rok",
+        );
+        assert!(!hostile_raw_msg.chars().any(|c| c.is_control()), "leaked control char in `{hostile_raw_msg}`");
     }
 }

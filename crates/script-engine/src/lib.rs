@@ -13,8 +13,8 @@ pub mod scheduler;
 pub mod tier0_exec;
 
 pub use ast::{
-    ConfirmPolicy, GpioEdge, OnErrorPolicy, ParamSpec, ParsedScript, ReplyPolicy, ScriptLockfile,
-    ScriptStmt, TriggerSpec, WhenPredicate, MAX_SCRIPT_BYTES,
+    BleSensorMetric, ConfirmPolicy, GpioEdge, OnErrorPolicy, ParamSpec, ParsedScript, ReplyPolicy,
+    ScriptLockfile, ScriptStmt, ThresholdOp, TriggerSpec, WhenPredicate, MAX_SCRIPT_BYTES,
 };
 pub use interp::{
     bind_params, execute_script_tool, RunOptions, ScriptEngine, ScriptEngineConfig,
@@ -22,7 +22,8 @@ pub use interp::{
 };
 pub use parser::{expand_multiline_vars, expand_vars, parse_duration_ms, parse_script, sha256_hex};
 pub use scheduler::{
-    kernel_event_matches, run_firstboot_if_needed, spawn_script_scheduler, ScriptSchedulerHandle,
+    extract_event_script_args, kernel_event_matches, run_firstboot_if_needed,
+    spawn_script_scheduler, ScriptSchedulerHandle,
 };
 pub use tier0_exec::{
     parse_ble_cli, parse_gpio_cli, parse_i2c_cli, parse_script_tier0_line, ScriptTier0Action,
@@ -57,6 +58,13 @@ mod tests {
     struct TestEnv {
         files: Mutex<BTreeMap<String, String>>,
         gpio: Mutex<BTreeMap<u8, bool>>,
+        ble_powered: Mutex<bool>,
+        ble_adv_instances: Mutex<Vec<u8>>,
+        ble_bonds: Mutex<Vec<abi_contract::BleBondSummary>>,
+        ble_scan_devices: Mutex<Vec<abi_contract::BleDeviceSummary>>,
+        ble_adapter_cfg: Mutex<String>,
+        ble_gatt_srv_cfg: Mutex<String>,
+        fail_on_ble_serve: bool,
         fail_on_path: Option<String>,
         llm_calls: AtomicU64,
     }
@@ -66,6 +74,13 @@ mod tests {
             Self {
                 files: Mutex::new(BTreeMap::new()),
                 gpio: Mutex::new(BTreeMap::new()),
+                ble_powered: Mutex::new(true),
+                ble_adv_instances: Mutex::new(Vec::new()),
+                ble_bonds: Mutex::new(Vec::new()),
+                ble_scan_devices: Mutex::new(Vec::new()),
+                ble_adapter_cfg: Mutex::new("initial-adapter".into()),
+                ble_gatt_srv_cfg: Mutex::new("initial-gatt-srv".into()),
+                fail_on_ble_serve: false,
                 fail_on_path: fail_on_path.map(str::to_string),
                 llm_calls: AtomicU64::new(0),
             }
@@ -140,6 +155,134 @@ mod tests {
                         }),
                     )
                 }
+                SysAdminTool::BleStatus => {
+                    let powered = *self.ble_powered.lock().unwrap();
+                    let active_adv_instances = self.ble_adv_instances.lock().unwrap().clone();
+                    let bonds = self.ble_bonds.lock().unwrap().clone();
+                    ToolResult::success(
+                        tool,
+                        5,
+                        ToolOutput::BleAdapter(abi_contract::BleAdapterStatus {
+                            controller_index: 0,
+                            present: true,
+                            bdaddr: "DC:A6:32:00:11:22".into(),
+                            name: "svc0-ble".into(),
+                            powered,
+                            le_enabled: powered,
+                            connectable: true,
+                            bondable: true,
+                            sc_mode: abi_contract::BleScMode::On,
+                            io_cap: abi_contract::BleIoCapability::DisplayOnly,
+                            privacy: true,
+                            passkey_armed: false,
+                            active_adv_instances,
+                            connected_peers: Vec::new(),
+                            bonds,
+                            gatt_server_active: false,
+                            backend: "test-mock".into(),
+                        }),
+                    )
+                }
+                SysAdminTool::BleScan { filter, .. } => {
+                    let devs: Vec<_> = self
+                        .ble_scan_devices
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|d| {
+                            filter.as_ref().map_or(true, |f| {
+                                let fl = f.to_ascii_lowercase();
+                                d.bdaddr.to_ascii_lowercase().contains(&fl)
+                                    || d.name
+                                        .as_deref()
+                                        .is_some_and(|n| n.to_ascii_lowercase().contains(&fl))
+                            })
+                        })
+                        .cloned()
+                        .collect();
+                    ToolResult::success(tool, 10, ToolOutput::BleDevices(devs))
+                }
+                SysAdminTool::BleConfigureAdapter { powered, name, .. } => {
+                    if let Some(p) = powered {
+                        *self.ble_powered.lock().unwrap() = *p;
+                    }
+                    *self.ble_adapter_cfg.lock().unwrap() =
+                        format!("configured:{name:?}:{powered:?}");
+                    ToolResult::success(
+                        tool,
+                        8,
+                        ToolOutput::Mutated {
+                            summary: "ble adapter updated".into(),
+                        },
+                    )
+                }
+                SysAdminTool::BleConfigureAdvertising {
+                    enabled, instance, ..
+                } => {
+                    let inst = instance.unwrap_or(1);
+                    let mut advs = self.ble_adv_instances.lock().unwrap();
+                    if *enabled {
+                        if !advs.contains(&inst) {
+                            advs.push(inst);
+                        }
+                    } else {
+                        advs.retain(|&x| x != inst);
+                    }
+                    ToolResult::success(
+                        tool,
+                        8,
+                        ToolOutput::Mutated {
+                            summary: format!("ble adv {inst} enabled={enabled}"),
+                        },
+                    )
+                }
+                SysAdminTool::BleConfigureGattServer { enabled, profile, .. } => {
+                    if self.fail_on_ble_serve {
+                        return ToolResult::failure(tool, 9, "simulated gatt server fault");
+                    }
+                    *self.ble_gatt_srv_cfg.lock().unwrap() =
+                        format!("srv:{enabled}:{profile:?}");
+                    ToolResult::success(
+                        tool,
+                        9,
+                        ToolOutput::Mutated {
+                            summary: "ble gatt server updated".into(),
+                        },
+                    )
+                }
+                SysAdminTool::BlePairDevice {
+                    bdaddr,
+                    addr_type,
+                    security,
+                    ..
+                } => {
+                    self.ble_bonds.lock().unwrap().push(abi_contract::BleBondSummary {
+                        bdaddr: bdaddr.clone(),
+                        addr_type: addr_type.unwrap_or(abi_contract::BleAddrType::Public),
+                        security: security.unwrap_or(abi_contract::BleSecurityLevel::Medium),
+                        authenticated: true,
+                        has_irk: true,
+                    });
+                    ToolResult::success(
+                        tool,
+                        12,
+                        ToolOutput::Mutated {
+                            summary: format!("paired {bdaddr}"),
+                        },
+                    )
+                }
+                SysAdminTool::BleGattWrite {
+                    bdaddr,
+                    target,
+                    value_hex,
+                    ..
+                } => ToolResult::success(
+                    tool,
+                    7,
+                    ToolOutput::Mutated {
+                        summary: format!("wrote {bdaddr} {target}={value_hex}"),
+                    },
+                ),
                 SysAdminTool::KillProcess { pid, .. } => ToolResult::success(
                     tool,
                     6,
@@ -168,6 +311,45 @@ mod tests {
                         chip: 4,
                         pin: *pin,
                         previous_high: prev,
+                    }))
+                }
+                SysAdminTool::BleConfigureAdapter { .. } => Ok(Some(StateSnapshot::BleAdapterConfig {
+                    previous_json: self.ble_adapter_cfg.lock().unwrap().clone(),
+                })),
+                SysAdminTool::BleConfigureAdvertising { instance, .. } => {
+                    let inst = instance.unwrap_or(1);
+                    let active = self.ble_adv_instances.lock().unwrap().contains(&inst);
+                    Ok(Some(StateSnapshot::BleAdvertising {
+                        instance: inst,
+                        previous_json: active.then(|| format!("active:{inst}")),
+                    }))
+                }
+                SysAdminTool::BlePairDevice { bdaddr, .. } => {
+                    let bonds = self.ble_bonds.lock().unwrap();
+                    let had_bond = bonds.iter().any(|b| b.bdaddr.eq_ignore_ascii_case(bdaddr));
+                    let prev_json = serde_json::to_vec(&*bonds).ok();
+                    Ok(Some(StateSnapshot::BleBond {
+                        bdaddr: bdaddr.clone(),
+                        previous_bonds_json: prev_json,
+                        had_bond,
+                    }))
+                }
+                SysAdminTool::BleGattWrite {
+                    bdaddr,
+                    target,
+                    addr_type,
+                    security,
+                    ..
+                } => Ok(Some(StateSnapshot::BleGattCharacteristic {
+                    bdaddr: bdaddr.clone(),
+                    addr_type: addr_type.unwrap_or(abi_contract::BleAddrType::Public),
+                    security: security.unwrap_or(abi_contract::BleSecurityLevel::Low),
+                    target: target.clone(),
+                    previous_value_hex: Some("00".into()),
+                })),
+                SysAdminTool::BleConfigureGattServer { .. } => {
+                    Ok(Some(StateSnapshot::BleLocalGattTable {
+                        previous_json: self.ble_gatt_srv_cfg.lock().unwrap().clone(),
                     }))
                 }
                 _ => Ok(None),
@@ -204,6 +386,41 @@ mod tests {
                         g.remove(pin);
                     }
                     Ok(format!("reverted gpio {pin}"))
+                }
+                StateSnapshot::BleAdapterConfig { previous_json } => {
+                    *self.ble_adapter_cfg.lock().unwrap() = previous_json.clone();
+                    Ok(format!("restored ble adapter ({previous_json})"))
+                }
+                StateSnapshot::BleAdvertising {
+                    instance,
+                    previous_json,
+                } => {
+                    let mut advs = self.ble_adv_instances.lock().unwrap();
+                    if previous_json.is_some() {
+                        if !advs.contains(instance) {
+                            advs.push(*instance);
+                        }
+                    } else {
+                        advs.retain(|&x| x != *instance);
+                    }
+                    Ok(format!("restored ble adv {instance}"))
+                }
+                StateSnapshot::BleBond {
+                    bdaddr,
+                    previous_bonds_json,
+                    ..
+                } => {
+                    let mut bonds = self.ble_bonds.lock().unwrap();
+                    if let Some(raw) = previous_bonds_json {
+                        *bonds = serde_json::from_slice(raw).unwrap_or_default();
+                    } else {
+                        bonds.clear();
+                    }
+                    Ok(format!("restored ble bond {bdaddr}"))
+                }
+                StateSnapshot::BleLocalGattTable { previous_json } => {
+                    *self.ble_gatt_srv_cfg.lock().unwrap() = previous_json.clone();
+                    Ok(format!("restored ble gatt table ({previous_json})"))
                 }
                 _ => Ok("noop".into()),
             }
@@ -468,6 +685,601 @@ Turn gpio 4 high now.
                 full_avg10: 5.0,
             }
         ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_all_ble_cli_subcommands_and_payload_encodings() {
+        use abi_contract::{
+            BleAddrType, BleAdvPreset, BleGattPermission, BleIoCapability, BleScMode,
+            BleSecurityLevel,
+        };
+
+        // status / bonds / wired !ble
+        assert_eq!(parse_ble_cli("").unwrap(), SysAdminTool::BleStatus);
+        assert_eq!(parse_ble_cli("status").unwrap(), SysAdminTool::BleStatus);
+        assert_eq!(parse_ble_cli("bonds").unwrap(), SysAdminTool::BleStatus);
+        assert_eq!(
+            parse_script_tier0_line("!ble status").unwrap(),
+            ScriptTier0Action::Tool(SysAdminTool::BleStatus)
+        );
+
+        // config & auth (including sc-only shorthand)
+        assert_eq!(
+            parse_ble_cli(
+                "config --power on --name \"svc0 edge\" --connectable on --bondable off --sc only --io kb-display --privacy on --passkey 246810"
+            )
+            .unwrap(),
+            SysAdminTool::BleConfigureAdapter {
+                powered: Some(true),
+                name: Some("svc0 edge".into()),
+                connectable: Some(true),
+                bondable: Some(false),
+                sc_mode: Some(BleScMode::Only),
+                io_cap: Some(BleIoCapability::KeyboardDisplay),
+                privacy: Some(true),
+                passkey: Some(246810),
+            }
+        );
+        assert_eq!(
+            parse_ble_cli("auth sc-only --io yesno --passkey 000123").unwrap(),
+            SysAdminTool::BleConfigureAdapter {
+                powered: None,
+                name: None,
+                connectable: None,
+                bondable: None,
+                sc_mode: Some(BleScMode::Only),
+                io_cap: Some(BleIoCapability::DisplayYesNo),
+                privacy: None,
+                passkey: Some(123),
+            }
+        );
+
+        // scan
+        assert_eq!(
+            parse_ble_cli("scan 2500 --iot --filter ATC").unwrap(),
+            SysAdminTool::BleScan {
+                duration_ms: Some(2500),
+                filter: Some("ATC".into()),
+                decode_iot: Some(true),
+            }
+        );
+
+        // adv: raw / bthome / ibeacon / eddystone / peripheral / off
+        assert_eq!(
+            parse_ble_cli(
+                "adv raw 020106050973766330 --scan-rsp 03031a18 --interval-ms 250 --tx-power 4 --connectable on --instance 2"
+            )
+            .unwrap(),
+            SysAdminTool::BleConfigureAdvertising {
+                enabled: true,
+                instance: Some(2),
+                preset: Some(BleAdvPreset::Custom),
+                raw_adv_hex: Some("020106050973766330".into()),
+                raw_scan_rsp_hex: Some("03031a18".into()),
+                beacon_target: None,
+                interval_ms: Some(250),
+                tx_power_dbm: Some(4),
+                connectable: Some(true),
+                raw_unchecked: None,
+            }
+        );
+        // Invalid LTV rejected unless --raw-unchecked is supplied
+        assert!(parse_ble_cli("adv raw 09097376").is_err());
+        assert!(parse_ble_cli("adv raw 09097376 --raw-unchecked").is_ok());
+
+        assert_eq!(
+            parse_ble_cli("adv bthome --interval-ms 1000 --tx-power -4 --instance 1").unwrap(),
+            SysAdminTool::BleConfigureAdvertising {
+                enabled: true,
+                instance: Some(1),
+                preset: Some(BleAdvPreset::BthomeTelemetry),
+                raw_adv_hex: None,
+                raw_scan_rsp_hex: None,
+                beacon_target: None,
+                interval_ms: Some(1000),
+                tx_power_dbm: Some(-4),
+                connectable: None,
+                raw_unchecked: None,
+            }
+        );
+
+        assert_eq!(
+            parse_ble_cli(
+                "adv ibeacon 74278bda-b644-4520-8f0c-720eaf059935:1:42 --tx-power -10 --interval-ms 500"
+            )
+            .unwrap(),
+            SysAdminTool::BleConfigureAdvertising {
+                enabled: true,
+                instance: None,
+                preset: Some(BleAdvPreset::Ibeacon),
+                raw_adv_hex: None,
+                raw_scan_rsp_hex: None,
+                beacon_target: Some("74278bda-b644-4520-8f0c-720eaf059935:1:42".into()),
+                interval_ms: Some(500),
+                tx_power_dbm: Some(-10),
+                connectable: None,
+                raw_unchecked: None,
+            }
+        );
+        assert!(parse_ble_cli("adv ibeacon --tx-power -59").is_err());
+        assert_eq!(
+            parse_ble_cli("adv ibeacon 74278bda-b644-4520-8f0c-720eaf059935 7 9").unwrap(),
+            SysAdminTool::BleConfigureAdvertising {
+                enabled: true,
+                instance: None,
+                preset: Some(BleAdvPreset::Ibeacon),
+                raw_adv_hex: None,
+                raw_scan_rsp_hex: None,
+                beacon_target: Some("74278bda-b644-4520-8f0c-720eaf059935:7:9".into()),
+                interval_ms: None,
+                tx_power_dbm: None,
+                connectable: None,
+                raw_unchecked: None,
+            }
+        );
+
+        assert_eq!(
+            parse_ble_cli("adv eddystone https://svc0.local --instance 3").unwrap(),
+            SysAdminTool::BleConfigureAdvertising {
+                enabled: true,
+                instance: Some(3),
+                preset: Some(BleAdvPreset::EddystoneUrl),
+                raw_adv_hex: None,
+                raw_scan_rsp_hex: None,
+                beacon_target: Some("https://svc0.local".into()),
+                interval_ms: None,
+                tx_power_dbm: None,
+                connectable: None,
+                raw_unchecked: None,
+            }
+        );
+
+        assert_eq!(
+            parse_ble_cli("adv peripheral --interval-ms 200").unwrap(),
+            SysAdminTool::BleConfigureAdvertising {
+                enabled: true,
+                instance: None,
+                preset: Some(BleAdvPreset::GattPeripheral),
+                raw_adv_hex: None,
+                raw_scan_rsp_hex: None,
+                beacon_target: None,
+                interval_ms: Some(200),
+                tx_power_dbm: None,
+                connectable: Some(true),
+                raw_unchecked: None,
+            }
+        );
+
+        assert_eq!(
+            parse_ble_cli("adv off --instance 2").unwrap(),
+            SysAdminTool::BleConfigureAdvertising {
+                enabled: false,
+                instance: Some(2),
+                preset: None,
+                raw_adv_hex: None,
+                raw_scan_rsp_hex: None,
+                beacon_target: None,
+                interval_ms: None,
+                tx_power_dbm: None,
+                connectable: None,
+                raw_unchecked: None,
+            }
+        );
+
+        // pair / unpair / gatt / read
+        assert_eq!(
+            parse_ble_cli("pair AA:BB:CC:11:22:33 random --sec fips --passkey 654321").unwrap(),
+            SysAdminTool::BlePairDevice {
+                bdaddr: "AA:BB:CC:11:22:33".into(),
+                addr_type: Some(BleAddrType::Random),
+                security: Some(BleSecurityLevel::Fips),
+                passkey: Some(654321),
+            }
+        );
+        assert_eq!(
+            parse_ble_cli("unpair AA:BB:CC:11:22:33").unwrap(),
+            SysAdminTool::BleUnpairDevice {
+                bdaddr: "AA:BB:CC:11:22:33".into(),
+            }
+        );
+        assert_eq!(
+            parse_ble_cli("gatt AA:BB:CC:11:22:33 public --sec high").unwrap(),
+            SysAdminTool::BleGattInspect {
+                bdaddr: "AA:BB:CC:11:22:33".into(),
+                addr_type: Some(BleAddrType::Public),
+                security: Some(BleSecurityLevel::High),
+            }
+        );
+        assert_eq!(
+            parse_ble_cli("read AA:BB:CC:11:22:33 2a6e random --sec medium").unwrap(),
+            SysAdminTool::BleGattRead {
+                bdaddr: "AA:BB:CC:11:22:33".into(),
+                target: "2a6e".into(),
+                addr_type: Some(BleAddrType::Random),
+                security: Some(BleSecurityLevel::Medium),
+            }
+        );
+
+        // write payload encodings: hex, utf8:, u8:, u16le:, i16le:
+        assert_eq!(
+            parse_ble_cli("write AA:BB:CC:11:22:33 2a6e 0x01FF --no-rsp random --sec high").unwrap(),
+            SysAdminTool::BleGattWrite {
+                bdaddr: "AA:BB:CC:11:22:33".into(),
+                target: "2a6e".into(),
+                value_hex: "01ff".into(),
+                with_response: Some(false),
+                addr_type: Some(BleAddrType::Random),
+                security: Some(BleSecurityLevel::High),
+            }
+        );
+        assert_eq!(
+            parse_ble_cli("write AA:BB:CC:11:22:33 handle:0x0012 utf8:\"hi!\"").unwrap(),
+            SysAdminTool::BleGattWrite {
+                bdaddr: "AA:BB:CC:11:22:33".into(),
+                target: "handle:0x0012".into(),
+                value_hex: "686921".into(),
+                with_response: None,
+                addr_type: None,
+                security: None,
+            }
+        );
+        assert_eq!(
+            parse_ble_cli("write AA:BB:CC:11:22:33 led u8:255").unwrap(),
+            SysAdminTool::BleGattWrite {
+                bdaddr: "AA:BB:CC:11:22:33".into(),
+                target: "led".into(),
+                value_hex: "ff".into(),
+                with_response: None,
+                addr_type: None,
+                security: None,
+            }
+        );
+        assert_eq!(
+            parse_ble_cli("write AA:BB:CC:11:22:33 temp u16le:2580").unwrap(),
+            SysAdminTool::BleGattWrite {
+                bdaddr: "AA:BB:CC:11:22:33".into(),
+                target: "temp".into(),
+                value_hex: "140a".into(),
+                with_response: None,
+                addr_type: None,
+                security: None,
+            }
+        );
+        assert_eq!(
+            parse_ble_cli("write AA:BB:CC:11:22:33 temp i16le:-500").unwrap(),
+            SysAdminTool::BleGattWrite {
+                bdaddr: "AA:BB:CC:11:22:33".into(),
+                target: "temp".into(),
+                value_hex: "0cfe".into(),
+                with_response: None,
+                addr_type: None,
+                security: None,
+            }
+        );
+
+        // serve: off / env-telemetry / nordic-uart / custom
+        assert_eq!(
+            parse_ble_cli("serve off").unwrap(),
+            SysAdminTool::BleConfigureGattServer {
+                enabled: false,
+                profile: None,
+                service_uuid: None,
+                char_uuid: None,
+                value_hex: None,
+                permissions: None,
+                security: None,
+            }
+        );
+        assert_eq!(
+            parse_ble_cli("serve env-telemetry --sec high").unwrap(),
+            SysAdminTool::BleConfigureGattServer {
+                enabled: true,
+                profile: Some("env_telemetry".into()),
+                service_uuid: None,
+                char_uuid: None,
+                value_hex: None,
+                permissions: None,
+                security: Some(BleSecurityLevel::High),
+            }
+        );
+        assert_eq!(
+            parse_ble_cli("serve nordic-uart --sec fips").unwrap(),
+            SysAdminTool::BleConfigureGattServer {
+                enabled: true,
+                profile: Some("nordic_uart".into()),
+                service_uuid: None,
+                char_uuid: None,
+                value_hex: None,
+                permissions: None,
+                security: Some(BleSecurityLevel::Fips),
+            }
+        );
+        assert_eq!(
+            parse_ble_cli("serve custom 181a 2a6e u16le:2350 --perm rwn --sec medium").unwrap(),
+            SysAdminTool::BleConfigureGattServer {
+                enabled: true,
+                profile: Some("custom".into()),
+                service_uuid: Some("181a".into()),
+                char_uuid: Some("2a6e".into()),
+                value_hex: Some("2e09".into()),
+                permissions: Some(BleGattPermission::ReadWriteNotify),
+                security: Some(BleSecurityLevel::Medium),
+            }
+        );
+
+        // Validation enforced inside parse_ble_cli
+        assert!(parse_ble_cli("pair invalid-mac").is_err());
+        assert!(parse_ble_cli("config --passkey 1000000").is_err());
+        assert!(parse_ble_cli("adv off --instance 9").is_err());
+        assert!(parse_ble_cli("write AA:BB:CC:11:22:33 2a6e utf8:").is_err());
+        assert!(parse_ble_cli("scan 50").is_err());
+    }
+
+    #[test]
+    fn parses_seeded_ble_svc0_templates_cleanly() {
+        let thermostat = r#"# Passive BTHome/MiThermometer/RuuviTag BLE thermal guard driving RP1 GPIO relay
+@param relay_pin = "17" "RP1 GPIO output pin for cooling relay"
+@trigger on ble-sensor * temp >= 28C
+@cooldown 30s
+@on-error rollback
+
+!gpio set ${relay_pin} high
+!write /var/www/ble-last-alert.txt sensor=${ble_addr} rssi=${ble_rssi} temp_c=${ble_temp_c}
+"#;
+        let p_therm = parse_script(thermostat).expect("thermostat script");
+        assert_eq!(
+            p_therm.trigger,
+            Some(TriggerSpec::OnBleSensor {
+                filter: None,
+                metric: BleSensorMetric::Temperature,
+                op: ThresholdOp::Ge,
+                threshold: 28.0,
+            })
+        );
+        assert_eq!(p_therm.on_error, OnErrorPolicy::Rollback);
+
+        let beacon = r#"# Periodic BTHome v2 node health advertisement broadcaster (disabled until enabled via !script enable)
+@trigger every 30s
+@on-error continue
+
+@when ble-powered
+  !ble adv bthome --interval-ms 1000
+@end
+"#;
+        let p_beacon = parse_script(beacon).expect("beacon script");
+        assert_eq!(
+            p_beacon.trigger,
+            Some(TriggerSpec::Every { interval_ms: 30_000 })
+        );
+
+        let secure_gatt = r#"# Harden BLE controller with LE Secure Connections + RPA privacy + Environmental GATT server
+@param passkey = "246810" "6-digit MITM passkey for BLE Secure Connections"
+@on-error rollback
+
+!ble config --power on --connectable on --bondable on --sc only --io display --privacy on --passkey ${passkey}
+!ble serve env-telemetry --sec high
+"#;
+        let p_gatt = parse_script(secure_gatt).expect("secure gatt script");
+        assert_eq!(p_gatt.params.len(), 1);
+        assert_eq!(p_gatt.on_error, OnErrorPolicy::Rollback);
+        assert_eq!(p_gatt.count_executable_steps(), 2);
+    }
+
+    #[test]
+    fn executes_ble_when_predicates_triggers_event_args_and_rollback() {
+        let root = temp_root();
+        let engine = Arc::new(ScriptEngine::new(ScriptEngineConfig {
+            root_dir: root.clone(),
+        }));
+        let env = TestEnv::new(None);
+
+        // Seed a bonded peer and scanned device
+        env.ble_bonds.lock().unwrap().push(abi_contract::BleBondSummary {
+            bdaddr: "11:22:33:44:55:66".into(),
+            addr_type: abi_contract::BleAddrType::Public,
+            security: abi_contract::BleSecurityLevel::Fips,
+            authenticated: true,
+            has_irk: true,
+        });
+        env.ble_scan_devices
+            .lock()
+            .unwrap()
+            .push(abi_contract::BleDeviceSummary {
+                bdaddr: "A4:C1:38:01:02:03".into(),
+                addr_type: abi_contract::BleAddrType::Public,
+                rssi_dbm: -62,
+                name: Some("ATC_Thermo".into()),
+                connectable: false,
+                service_uuids: vec!["fcd2".into()],
+                manufacturer_id: None,
+                adv_hex: "020106".into(),
+                sensor: None,
+            });
+
+        // 1. @when ble-powered, ble-bonded, ble-present, ble-advertising
+        let when_script = r#"# BLE @when predicates
+@param peer = "11:22:33:44:55:66"
+@when ble-powered
+  !write /var/www/ble-pwr.txt on
+@end
+@when ble-bonded ${peer}
+  !write /var/www/ble-bond.txt yes
+@end
+@when ble-present ATC_Thermo rssi >= -70
+  !ble adv bthome --interval-ms 500
+@end
+@when ble-advertising
+  !write /var/www/ble-adv.txt active
+@end
+"#;
+        engine.save_script("ble-when", when_script).unwrap();
+        let when_out = engine.run_script_streaming(
+            "ble-when",
+            &RunOptions::default(),
+            &env,
+            &env,
+            &env,
+            None,
+            |_| {},
+        );
+        assert!(matches!(when_out, ScriptRunOutcome::Completed(_)));
+        assert_eq!(
+            env.files.lock().unwrap().get("/var/www/ble-pwr.txt").map(String::as_str),
+            Some("on")
+        );
+        assert_eq!(
+            env.files.lock().unwrap().get("/var/www/ble-bond.txt").map(String::as_str),
+            Some("yes")
+        );
+        assert_eq!(
+            env.files.lock().unwrap().get("/var/www/ble-adv.txt").map(String::as_str),
+            Some("active")
+        );
+
+        // 2. Reactive @trigger on ble-sensor + extract_event_script_args + interpolation
+        let thermostat = r#"# BLE thermal guard
+@param relay_pin = "17"
+@trigger on ble-sensor * temp >= 28C
+@cooldown 30s
+@on-error rollback
+
+!gpio set ${relay_pin} high
+!write /var/www/ble-last-alert.txt sensor=${ble_addr} rssi=${ble_rssi} temp_c=${ble_temp_c}
+"#;
+        engine.save_script("ble-thermostat", thermostat).unwrap();
+        let parsed_therm = parse_script(thermostat).unwrap();
+
+        let ble_ev = KernelEvent::BleAdvertisement {
+            bdaddr: "A4:C1:38:01:02:03\n!reboot".into(),
+            rssi_dbm: -58,
+            name: Some("ATC..Thermo".into()),
+            adv_hex: "020106".into(),
+            sensor: Some(abi_contract::BleSensorTelemetry {
+                format: "BTHome v2".into(),
+                temperature_c: Some(29.5),
+                humidity_pct: Some(52.0),
+                pressure_hpa: Some(1013.2),
+                battery_pct: Some(88),
+                voltage_mv: Some(2950),
+                illuminance_lux: Some(120.0),
+                motion: Some(true),
+                contact_open: Some(false),
+                button_event: None,
+                extra: None,
+            }),
+        };
+        assert!(kernel_event_matches(
+            parsed_therm.trigger.as_ref().unwrap(),
+            &ble_ev
+        ));
+
+        let ev_args = extract_event_script_args(&ble_ev);
+        let run_ev = engine.run_script_streaming(
+            "ble-thermostat",
+            &RunOptions {
+                args: ev_args,
+                ..RunOptions::default()
+            },
+            &env,
+            &env,
+            &env,
+            None,
+            |_| {},
+        );
+        assert!(matches!(run_ev, ScriptRunOutcome::Completed(_)));
+        assert_eq!(env.gpio.lock().unwrap().get(&17), Some(&true));
+        assert_eq!(
+            env.files
+                .lock()
+                .unwrap()
+                .get("/var/www/ble-last-alert.txt")
+                .map(String::as_str),
+            Some("sensor=A4:C1:38:01:02:03!reboot rssi=-58 temp_c=29.5")
+        );
+
+        // 3. @trigger on ble-adv / ble-notify / ble-write + boolean/unit sensor triggers
+        let trig_adv = parse_script("@trigger on ble-adv ATC rssi >= -70\n!mem\n")
+            .unwrap()
+            .trigger
+            .unwrap();
+        assert!(kernel_event_matches(&trig_adv, &ble_ev));
+
+        let trig_motion = parse_script("@trigger on ble-sensor * motion == true\n!mem\n")
+            .unwrap()
+            .trigger
+            .unwrap();
+        assert!(kernel_event_matches(&trig_motion, &ble_ev));
+
+        let trig_contact = parse_script("@trigger on ble-sensor * contact == closed\n!mem\n")
+            .unwrap()
+            .trigger
+            .unwrap();
+        assert!(kernel_event_matches(&trig_contact, &ble_ev));
+
+        let trig_volt = parse_script("@trigger on ble-sensor * voltage => 2900mV\n!mem\n")
+            .unwrap()
+            .trigger
+            .unwrap();
+        assert!(kernel_event_matches(&trig_volt, &ble_ev));
+
+        let trig_write = parse_script("@trigger on ble-write 2a6e\n!mem\n")
+            .unwrap()
+            .trigger
+            .unwrap();
+        let write_ev = KernelEvent::BleGattWrite {
+            peer_bdaddr: "11:22:33:44:55:66".into(),
+            uuid: "00002a6e-0000-1000-8000-00805f9b34fb".into(),
+            value_hex: "2e09".into(),
+        };
+        assert!(kernel_event_matches(&trig_write, &write_ev));
+        let write_args = extract_event_script_args(&write_ev);
+        assert!(write_args.contains(&"ble_addr=11:22:33:44:55:66".to_string()));
+        assert!(write_args.contains(&"ble_value_hex=2e09".to_string()));
+
+        let trig_notify = parse_script("@trigger on ble-notify * 2a37\n!mem\n")
+            .unwrap()
+            .trigger
+            .unwrap();
+        let notify_ev = KernelEvent::BleGattNotification {
+            bdaddr: "11:22:33:44:55:66".into(),
+            uuid: "2a37".into(),
+            handle: 0x0015,
+            value_hex: "0048".into(),
+        };
+        assert!(kernel_event_matches(&trig_notify, &notify_ev));
+
+        // 4. @on-error rollback unwinds StateSnapshot::Ble* in LIFO order
+        let mut fault_env = TestEnv::new(None);
+        fault_env.fail_on_ble_serve = true;
+        let rb_script = r#"# Atomic BLE harden + rollback
+@on-error rollback
+!ble config --power on --name "broken-node" --sc only --passkey 246810
+!ble adv bthome --instance 3 --interval-ms 500
+!ble pair 22:33:44:55:66:77 random --sec high --passkey 246810
+!ble serve env-telemetry --sec high
+"#;
+        engine.save_script("ble-rollback", rb_script).unwrap();
+        let rb_out = engine.run_script_streaming(
+            "ble-rollback",
+            &RunOptions::default(),
+            &fault_env,
+            &fault_env,
+            &fault_env,
+            None,
+            |_| {},
+        );
+        match rb_out {
+            ScriptRunOutcome::Failed { report, .. } => assert!(report.rolled_back),
+            other => panic!("expected Failed with rollback, got {other:?}"),
+        }
+        assert_eq!(
+            fault_env.ble_adapter_cfg.lock().unwrap().as_str(),
+            "initial-adapter"
+        );
+        assert!(!fault_env.ble_adv_instances.lock().unwrap().contains(&3));
+        assert!(fault_env.ble_bonds.lock().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
     }

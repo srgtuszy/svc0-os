@@ -13,7 +13,7 @@ use abi_contract::{
 };
 use tokio::sync::{broadcast, watch};
 
-use crate::ast::{GpioEdge, TriggerSpec};
+use crate::ast::{BleSensorMetric, GpioEdge, TriggerSpec};
 use crate::interp::{RunOptions, ScriptEngine, ScriptRunOutcome};
 use crate::parser::{parse_script, sha256_hex};
 
@@ -171,6 +171,7 @@ pub fn spawn_script_scheduler(
                         Ok(ev) => {
                             let candidates = collect_enabled_triggered_scripts(&engine);
                             let now = Instant::now();
+                            let event_args = extract_event_script_args(&ev);
                             for (name, vpath, trig, cooldown_ms) in candidates {
                                 if kernel_event_matches(&trig, &ev)
                                     && cooldown_ready(&last_reactive_fire, &name, cooldown_ms, now)
@@ -179,6 +180,7 @@ pub fn spawn_script_scheduler(
                                     dispatch_background_run(
                                         &name,
                                         &vpath,
+                                        event_args.clone(),
                                         false,
                                         &active_runs,
                                         &engine,
@@ -210,6 +212,7 @@ pub fn spawn_script_scheduler(
                                     dispatch_background_run(
                                         &name,
                                         &vpath,
+                                        Vec::new(),
                                         true,
                                         &active_runs,
                                         &engine,
@@ -231,6 +234,7 @@ pub fn spawn_script_scheduler(
                                         dispatch_background_run(
                                             &name,
                                             &vpath,
+                                            Vec::new(),
                                             false,
                                             &active_runs,
                                             &engine,
@@ -260,6 +264,7 @@ pub fn spawn_script_scheduler(
                                     dispatch_background_run(
                                         &name,
                                         &vpath,
+                                        Vec::new(),
                                         false,
                                         &active_runs,
                                         &engine,
@@ -335,6 +340,36 @@ fn collect_enabled_triggered_scripts(
     out
 }
 
+fn ble_device_matches_filter(filter: Option<&str>, bdaddr: &str, name: Option<&str>) -> bool {
+    let Some(f) = filter else {
+        return true;
+    };
+    let f_low = f.to_ascii_lowercase();
+    bdaddr.to_ascii_lowercase().contains(&f_low)
+        || name.is_some_and(|n| n.to_ascii_lowercase().contains(&f_low))
+}
+
+fn expand_16bit_ble_uuid(raw: &str) -> String {
+    let clean = raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw.trim().strip_prefix("0X"))
+        .unwrap_or(raw.trim())
+        .to_ascii_lowercase();
+    if clean.len() == 4 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        format!("0000{clean}-0000-1000-8000-00805f9b34fb")
+    } else {
+        clean
+    }
+}
+
+fn ble_uuid_matches(want: &str, got: &str) -> bool {
+    if want.eq_ignore_ascii_case(got) {
+        return true;
+    }
+    expand_16bit_ble_uuid(want) == expand_16bit_ble_uuid(got)
+}
+
 pub fn kernel_event_matches(trig: &TriggerSpec, ev: &KernelEvent) -> bool {
     match (trig, ev) {
         (
@@ -369,8 +404,160 @@ pub fn kernel_event_matches(trig: &TriggerSpec, ev: &KernelEvent) -> bool {
                 .to_ascii_lowercase()
                 .contains(&contains.to_ascii_lowercase())
         }
+        (
+            TriggerSpec::OnBleAdv { filter, min_rssi },
+            KernelEvent::BleAdvertisement {
+                bdaddr,
+                rssi_dbm,
+                name,
+                ..
+            },
+        ) => {
+            min_rssi.map_or(true, |min| *rssi_dbm >= min)
+                && ble_device_matches_filter(filter.as_deref(), bdaddr, name.as_deref())
+        }
+        (
+            TriggerSpec::OnBleSensor {
+                filter,
+                metric,
+                op,
+                threshold,
+            },
+            KernelEvent::BleAdvertisement {
+                bdaddr,
+                name,
+                sensor: Some(s),
+                ..
+            },
+        ) => {
+            if !ble_device_matches_filter(filter.as_deref(), bdaddr, name.as_deref()) {
+                return false;
+            }
+            let val = match metric {
+                BleSensorMetric::Temperature => s.temperature_c,
+                BleSensorMetric::Humidity => s.humidity_pct,
+                BleSensorMetric::Pressure => s.pressure_hpa,
+                BleSensorMetric::Battery => s.battery_pct.map(f32::from),
+                BleSensorMetric::Voltage => s.voltage_mv.map(f32::from),
+                BleSensorMetric::Illuminance => s.illuminance_lux,
+                BleSensorMetric::Motion => s.motion.map(|b| if b { 1.0 } else { 0.0 }),
+                BleSensorMetric::Contact => s.contact_open.map(|b| if b { 1.0 } else { 0.0 }),
+            };
+            val.is_some_and(|v| op.matches(v, *threshold))
+        }
+        (
+            TriggerSpec::OnBleNotify { bdaddr, uuid },
+            KernelEvent::BleGattNotification {
+                bdaddr: ev_addr,
+                uuid: ev_uuid,
+                ..
+            },
+        ) => {
+            bdaddr
+                .as_ref()
+                .map_or(true, |a| a.eq_ignore_ascii_case(ev_addr))
+                && ble_uuid_matches(uuid, ev_uuid)
+        }
+        (
+            TriggerSpec::OnBleWrite { uuid },
+            KernelEvent::BleGattWrite { uuid: ev_uuid, .. },
+        ) => uuid
+            .as_ref()
+            .map_or(true, |want| ble_uuid_matches(want, ev_uuid)),
         _ => false,
     }
+}
+
+fn sanitize_event_arg(raw: &str) -> String {
+    let mut cleaned: String = raw
+        .chars()
+        .filter(|c| !matches!(c, '\0' | '\r' | '\n'))
+        .collect();
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", ".");
+    }
+    cleaned
+}
+
+fn push_sanitized_arg(args: &mut Vec<String>, key: &str, val: &str) {
+    args.push(format!("{key}={}", sanitize_event_arg(val)));
+}
+
+/// Extract sanitized `key=value` script arguments from reactive [`KernelEvent`] payloads
+/// (primarily BLE advertisements, GATT notifications, and local GATT writes).
+pub fn extract_event_script_args(ev: &KernelEvent) -> Vec<String> {
+    let mut args = Vec::new();
+    match ev {
+        KernelEvent::BleAdvertisement {
+            bdaddr,
+            rssi_dbm,
+            name,
+            adv_hex,
+            sensor,
+        } => {
+            push_sanitized_arg(&mut args, "ble_addr", bdaddr);
+            args.push(format!("ble_rssi={rssi_dbm}"));
+            push_sanitized_arg(&mut args, "ble_name", name.as_deref().unwrap_or(""));
+            push_sanitized_arg(&mut args, "ble_adv_hex", adv_hex);
+            if let Some(s) = sensor {
+                if let Some(t) = s.temperature_c {
+                    args.push(format!("ble_temp_c={t}"));
+                }
+                if let Some(h) = s.humidity_pct {
+                    args.push(format!("ble_humidity_pct={h}"));
+                }
+                if let Some(p) = s.pressure_hpa {
+                    args.push(format!("ble_pressure_hpa={p}"));
+                }
+                if let Some(b) = s.battery_pct {
+                    args.push(format!("ble_battery_pct={b}"));
+                }
+                if let Some(v) = s.voltage_mv {
+                    args.push(format!("ble_voltage_mv={v}"));
+                }
+                if let Some(lux) = s.illuminance_lux {
+                    args.push(format!("ble_lux={lux}"));
+                }
+                if let Some(m) = s.motion {
+                    args.push(format!("ble_motion={m}"));
+                }
+                if let Some(c) = s.contact_open {
+                    args.push(format!("ble_contact={c}"));
+                }
+            }
+        }
+        KernelEvent::BleGattNotification {
+            bdaddr,
+            uuid,
+            handle,
+            value_hex,
+        } => {
+            push_sanitized_arg(&mut args, "ble_addr", bdaddr);
+            push_sanitized_arg(&mut args, "ble_uuid", uuid);
+            args.push(format!("ble_handle=0x{handle:04x}"));
+            push_sanitized_arg(&mut args, "ble_value_hex", value_hex);
+        }
+        KernelEvent::BleGattWrite {
+            peer_bdaddr,
+            uuid,
+            value_hex,
+        } => {
+            push_sanitized_arg(&mut args, "ble_addr", peer_bdaddr);
+            push_sanitized_arg(&mut args, "ble_uuid", uuid);
+            push_sanitized_arg(&mut args, "ble_value_hex", value_hex);
+        }
+        KernelEvent::BlePairingEvent {
+            bdaddr,
+            authenticated,
+            status,
+        } => {
+            push_sanitized_arg(&mut args, "ble_addr", bdaddr);
+            args.push(format!("ble_auth={authenticated}"));
+            push_sanitized_arg(&mut args, "ble_status", status);
+        }
+        _ => {}
+    }
+    args
 }
 
 fn cooldown_ready(
@@ -389,6 +576,7 @@ fn cooldown_ready(
 fn dispatch_background_run(
     name: &str,
     vpath: &str,
+    args: Vec<String>,
     auto_cache_lockfile: bool,
     active_runs: &Arc<std::sync::Mutex<BTreeSet<String>>>,
     engine: &Arc<ScriptEngine>,
@@ -417,7 +605,7 @@ fn dispatch_background_run(
 
     tokio::task::spawn_blocking(move || {
         let opts = RunOptions {
-            args: Vec::new(),
+            args,
             dry_run: false,
             force_rollback_policy: false,
             caller_auto_approve: false,

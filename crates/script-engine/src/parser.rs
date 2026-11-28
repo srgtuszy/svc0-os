@@ -6,9 +6,9 @@ use abi_contract::PsiResource;
 use sha2::{Digest, Sha256};
 
 use crate::ast::{
-    ConfirmPolicy, GpioEdge, OnErrorPolicy, ParamSpec, ParsedScript, ReplyPolicy, ScriptStmt,
-    TriggerSpec, WhenPredicate, DEFAULT_COOLDOWN_MS, MAX_SCRIPT_BYTES, MAX_SLEEP_MS,
-    MAX_WHEN_DEPTH, MIN_COOLDOWN_MS,
+    BleSensorMetric, ConfirmPolicy, GpioEdge, OnErrorPolicy, ParamSpec, ParsedScript, ReplyPolicy,
+    ScriptStmt, ThresholdOp, TriggerSpec, WhenPredicate, DEFAULT_COOLDOWN_MS, MAX_SCRIPT_BYTES,
+    MAX_SLEEP_MS, MAX_WHEN_DEPTH, MIN_COOLDOWN_MS,
 };
 
 #[derive(Debug, Clone)]
@@ -800,8 +800,12 @@ fn parse_trigger_directive(tail: &str, line_no: usize) -> Result<TriggerSpec, St
                     };
                     Ok(TriggerSpec::OnGpio { chip, pin, edge })
                 }
+                "ble-adv" => parse_ble_adv_trigger(ev_rest, line_no),
+                "ble-sensor" => parse_ble_sensor_trigger(ev_rest, line_no),
+                "ble-notify" => parse_ble_notify_trigger(ev_rest, line_no),
+                "ble-write" => parse_ble_write_trigger(ev_rest, line_no),
                 other => Err(format!(
-                    "line {line_no}: unknown @trigger on event '{other}' (expected psi, uevent, kmsg, thermal, or gpio)"
+                    "line {line_no}: unknown @trigger on event '{other}' (expected psi, uevent, kmsg, thermal, gpio, ble-adv, ble-sensor, ble-notify, or ble-write)"
                 )),
             }
         }
@@ -809,6 +813,202 @@ fn parse_trigger_directive(tail: &str, line_no: usize) -> Result<TriggerSpec, St
             "line {line_no}: unknown @trigger mode '{other}' (expected boot, every <dur>, or on <event>)"
         )),
     }
+}
+
+fn normalize_ble_filter(raw: &str) -> Option<String> {
+    let clean = unquote(raw).trim();
+    if clean.is_empty() || clean == "*" || clean.eq_ignore_ascii_case("any") {
+        None
+    } else {
+        Some(clean.to_string())
+    }
+}
+
+fn parse_optional_rssi_clause(raw: &str, line_no: usize) -> Result<Option<i8>, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    let after_rssi = if t.len() >= 4 && t[..4].eq_ignore_ascii_case("rssi") {
+        t[4..].trim()
+    } else {
+        return Err(format!(
+            "line {line_no}: unexpected trailing token '{t}' (expected 'rssi >= <dBm>')"
+        ));
+    };
+    let num_str = strip_cmp_prefix(after_rssi);
+    let rssi = num_str.parse::<i8>().map_err(|_| {
+        format!("line {line_no}: invalid BLE RSSI threshold '{t}' (expected rssi >= -70)")
+    })?;
+    Ok(Some(rssi))
+}
+
+fn parse_ble_adv_trigger(ev_rest: &str, line_no: usize) -> Result<TriggerSpec, String> {
+    let trimmed = ev_rest.trim();
+    if trimmed.is_empty() {
+        return Ok(TriggerSpec::OnBleAdv {
+            filter: None,
+            min_rssi: None,
+        });
+    }
+    let is_bare_rssi = trimmed.len() >= 4
+        && trimmed[..4].eq_ignore_ascii_case("rssi")
+        && trimmed[4..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_whitespace() || c == '>' || c == '=');
+    if is_bare_rssi {
+        let min_rssi = parse_optional_rssi_clause(trimmed, line_no)?;
+        return Ok(TriggerSpec::OnBleAdv {
+            filter: None,
+            min_rssi,
+        });
+    }
+    let (target, rem) = split_leading_value_and_rest(trimmed)
+        .map_err(|e| format!("line {line_no}: invalid ble-adv filter: {e}"))?;
+    let filter = normalize_ble_filter(&target);
+    let min_rssi = parse_optional_rssi_clause(rem, line_no)?;
+    Ok(TriggerSpec::OnBleAdv { filter, min_rssi })
+}
+
+fn parse_ble_sensor_metric(raw: &str) -> Option<BleSensorMetric> {
+    match raw.to_ascii_lowercase().as_str() {
+        "temp" | "temperature" => Some(BleSensorMetric::Temperature),
+        "humidity" | "hum" => Some(BleSensorMetric::Humidity),
+        "pressure" => Some(BleSensorMetric::Pressure),
+        "battery" | "bat" => Some(BleSensorMetric::Battery),
+        "voltage" => Some(BleSensorMetric::Voltage),
+        "lux" | "illuminance" => Some(BleSensorMetric::Illuminance),
+        "motion" => Some(BleSensorMetric::Motion),
+        "contact" => Some(BleSensorMetric::Contact),
+        _ => None,
+    }
+}
+
+fn parse_threshold_op(raw: &str) -> Option<ThresholdOp> {
+    match raw {
+        ">=" | "=>" => Some(ThresholdOp::Ge),
+        "<=" => Some(ThresholdOp::Le),
+        ">" => Some(ThresholdOp::Gt),
+        "<" => Some(ThresholdOp::Lt),
+        "==" => Some(ThresholdOp::Eq),
+        _ => None,
+    }
+}
+
+fn parse_ble_sensor_value(metric: BleSensorMetric, raw: &str, line_no: usize) -> Result<f32, String> {
+    let t = raw.trim();
+    if matches!(metric, BleSensorMetric::Motion | BleSensorMetric::Contact) {
+        match t.to_ascii_lowercase().as_str() {
+            "true" | "1" | "open" | "yes" | "on" => return Ok(1.0),
+            "false" | "0" | "closed" | "close" | "no" | "off" => return Ok(0.0),
+            _ => {}
+        }
+    }
+    let stripped = t
+        .strip_suffix("hPa")
+        .or_else(|| t.strip_suffix("hpa"))
+        .or_else(|| t.strip_suffix("mV"))
+        .or_else(|| t.strip_suffix("mv"))
+        .or_else(|| t.strip_suffix("lux"))
+        .or_else(|| t.strip_suffix('C'))
+        .or_else(|| t.strip_suffix('c'))
+        .or_else(|| t.strip_suffix('%'))
+        .unwrap_or(t)
+        .trim();
+    stripped.parse::<f32>().map_err(|_| {
+        format!("line {line_no}: invalid BLE sensor threshold value '{raw}'")
+    })
+}
+
+fn parse_ble_sensor_trigger(ev_rest: &str, line_no: usize) -> Result<TriggerSpec, String> {
+    let tokens: Vec<&str> = ev_rest.split_whitespace().collect();
+    if tokens.len() < 3 {
+        return Err(format!(
+            "line {line_no}: usage: @trigger on ble-sensor [<mac_or_name>|*] <metric> <>=|<=|>|<|==|=> <val>"
+        ));
+    }
+
+    let (filter, rest_tokens) = if tokens[0] == "*" || tokens[0].eq_ignore_ascii_case("any") {
+        (None, &tokens[1..])
+    } else if parse_ble_sensor_metric(tokens[0]).is_some()
+        && tokens.get(1).is_some_and(|t| parse_threshold_op(t).is_some())
+    {
+        (None, &tokens[..])
+    } else {
+        (normalize_ble_filter(tokens[0]), &tokens[1..])
+    };
+
+    if rest_tokens.len() != 3 {
+        return Err(format!(
+            "line {line_no}: usage: @trigger on ble-sensor [<mac_or_name>|*] <metric> <>=|<=|>|<|==|=> <val>"
+        ));
+    }
+    let Some(metric) = parse_ble_sensor_metric(rest_tokens[0]) else {
+        return Err(format!(
+            "line {line_no}: unknown BLE sensor metric '{}' (expected temp, humidity, pressure, battery, voltage, lux, motion, or contact)",
+            rest_tokens[0]
+        ));
+    };
+    let Some(op) = parse_threshold_op(rest_tokens[1]) else {
+        return Err(format!(
+            "line {line_no}: unknown comparison operator '{}' (expected >=, <=, >, <, ==, or =>)",
+            rest_tokens[1]
+        ));
+    };
+    let threshold = parse_ble_sensor_value(metric, rest_tokens[2], line_no)?;
+
+    Ok(TriggerSpec::OnBleSensor {
+        filter,
+        metric,
+        op,
+        threshold,
+    })
+}
+
+fn parse_ble_notify_trigger(ev_rest: &str, line_no: usize) -> Result<TriggerSpec, String> {
+    let parts: Vec<&str> = ev_rest.split_whitespace().collect();
+    if parts.len() != 2 {
+        return Err(format!(
+            "line {line_no}: usage: @trigger on ble-notify <mac|*> <uuid_or_alias>"
+        ));
+    }
+    let bdaddr = normalize_ble_filter(parts[0]);
+    if let Some(ref mac) = bdaddr {
+        if !abi_contract::is_valid_bdaddr(mac) {
+            return Err(format!(
+                "line {line_no}: invalid BLE MAC address '{mac}' in ble-notify trigger"
+            ));
+        }
+    }
+    let uuid = parts[1].trim();
+    if !abi_contract::is_valid_ble_gatt_target(uuid) {
+        return Err(format!(
+            "line {line_no}: invalid BLE GATT UUID or alias '{uuid}' in ble-notify trigger"
+        ));
+    }
+    Ok(TriggerSpec::OnBleNotify {
+        bdaddr,
+        uuid: uuid.to_string(),
+    })
+}
+
+fn parse_ble_write_trigger(ev_rest: &str, line_no: usize) -> Result<TriggerSpec, String> {
+    let parts: Vec<&str> = ev_rest.split_whitespace().collect();
+    if parts.len() > 1 {
+        return Err(format!(
+            "line {line_no}: usage: @trigger on ble-write [<uuid_or_alias>|*]"
+        ));
+    }
+    let uuid = parts.first().and_then(|s| normalize_ble_filter(s));
+    if let Some(ref u) = uuid {
+        if !abi_contract::is_valid_ble_gatt_target(u) {
+            return Err(format!(
+                "line {line_no}: invalid BLE GATT UUID or alias '{u}' in ble-write trigger"
+            ));
+        }
+    }
+    Ok(TriggerSpec::OnBleWrite { uuid })
 }
 
 pub fn parse_gpio_target(spec: &str, line_no: usize) -> Result<(Option<u8>, u8), String> {
@@ -898,8 +1098,40 @@ fn parse_when_predicate(raw: &str, line_no: usize) -> Result<WhenPredicate, Stri
             let mc = parse_temperature_millicelsius(strip_cmp_prefix(arg), line_no)?;
             Ok(WhenPredicate::ThermalAbove(mc))
         }
+        "ble-powered" => {
+            if !arg.is_empty() {
+                return Err(format!("line {line_no}: 'ble-powered' takes no arguments"));
+            }
+            Ok(WhenPredicate::BlePowered)
+        }
+        "ble-advertising" => {
+            if !arg.is_empty() {
+                return Err(format!("line {line_no}: 'ble-advertising' takes no arguments"));
+            }
+            Ok(WhenPredicate::BleAdvertising)
+        }
+        "ble-bonded" => {
+            let mac = unquote(arg).trim();
+            if mac.is_empty() || mac.split_whitespace().count() != 1 {
+                return Err(format!(
+                    "line {line_no}: usage: @when ble-bonded <mac_or_${{var}}>"
+                ));
+            }
+            Ok(WhenPredicate::BleBonded(mac.to_string()))
+        }
+        "ble-present" => {
+            let (target, rem) = split_leading_value_and_rest(arg)
+                .map_err(|e| format!("line {line_no}: invalid ble-present target: {e}"))?;
+            if target.is_empty() {
+                return Err(format!(
+                    "line {line_no}: usage: @when ble-present <mac_or_name> [rssi >= -70]"
+                ));
+            }
+            let min_rssi = parse_optional_rssi_clause(rem, line_no)?;
+            Ok(WhenPredicate::BlePresent { target, min_rssi })
+        }
         other => Err(format!(
-            "line {line_no}: unknown @when predicate '{other}' (expected last.ok, svc-running, pkg-installed, file-exists, net-up, wifi-connected, gpio-high, or thermal-above)"
+            "line {line_no}: unknown @when predicate '{other}' (expected last.ok, svc-running, pkg-installed, file-exists, net-up, wifi-connected, gpio-high, thermal-above, ble-powered, ble-advertising, ble-bonded, or ble-present)"
         )),
     }
 }

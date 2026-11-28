@@ -60,6 +60,66 @@ pub enum GpioEdge {
     Low,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BleSensorMetric {
+    Temperature,
+    Humidity,
+    Pressure,
+    Battery,
+    Voltage,
+    Illuminance,
+    Motion,
+    Contact,
+}
+
+impl BleSensorMetric {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Temperature => "temp",
+            Self::Humidity => "humidity",
+            Self::Pressure => "pressure",
+            Self::Battery => "battery",
+            Self::Voltage => "voltage",
+            Self::Illuminance => "lux",
+            Self::Motion => "motion",
+            Self::Contact => "contact",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThresholdOp {
+    Ge,
+    Le,
+    Gt,
+    Lt,
+    Eq,
+}
+
+impl ThresholdOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ge => ">=",
+            Self::Le => "<=",
+            Self::Gt => ">",
+            Self::Lt => "<",
+            Self::Eq => "==",
+        }
+    }
+
+    pub fn matches(self, lhs: f32, rhs: f32) -> bool {
+        match self {
+            Self::Ge => lhs >= rhs,
+            Self::Le => lhs <= rhs,
+            Self::Gt => lhs > rhs,
+            Self::Lt => lhs < rhs,
+            Self::Eq => (lhs - rhs).abs() < 1e-4,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TriggerSpec {
@@ -85,6 +145,23 @@ pub enum TriggerSpec {
         chip: Option<u8>,
         pin: u8,
         edge: GpioEdge,
+    },
+    OnBleAdv {
+        filter: Option<String>,
+        min_rssi: Option<i8>,
+    },
+    OnBleSensor {
+        filter: Option<String>,
+        metric: BleSensorMetric,
+        op: ThresholdOp,
+        threshold: f32,
+    },
+    OnBleNotify {
+        bdaddr: Option<String>,
+        uuid: String,
+    },
+    OnBleWrite {
+        uuid: Option<String>,
     },
 }
 
@@ -119,6 +196,34 @@ impl TriggerSpec {
                 Some(c) => format!("on gpio {c}:{pin} {edge:?}"),
                 None => format!("on gpio {pin} {edge:?}"),
             },
+            Self::OnBleAdv { filter, min_rssi } => {
+                let target = filter.as_deref().unwrap_or("*");
+                match min_rssi {
+                    Some(rssi) => format!("on ble-adv {target} rssi>={rssi}"),
+                    None => format!("on ble-adv {target}"),
+                }
+            }
+            Self::OnBleSensor {
+                filter,
+                metric,
+                op,
+                threshold,
+            } => {
+                let target = filter.as_deref().unwrap_or("*");
+                format!(
+                    "on ble-sensor {target} {} {} {threshold}",
+                    metric.as_str(),
+                    op.as_str()
+                )
+            }
+            Self::OnBleNotify { bdaddr, uuid } => {
+                let target = bdaddr.as_deref().unwrap_or("*");
+                format!("on ble-notify {target} {uuid}")
+            }
+            Self::OnBleWrite { uuid } => {
+                let target = uuid.as_deref().unwrap_or("*");
+                format!("on ble-write {target}")
+            }
         }
     }
 }
@@ -134,6 +239,10 @@ pub enum WhenPredicate {
     WifiConnected,
     GpioHigh { chip: Option<u8>, pin: u8 },
     ThermalAbove(i64),
+    BlePowered,
+    BleAdvertising,
+    BleBonded(String),
+    BlePresent { target: String, min_rssi: Option<i8> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

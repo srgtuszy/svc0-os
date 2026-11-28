@@ -1304,6 +1304,41 @@ fn eval_when_predicate(
             };
             Ok(hw.thermal_millicelsius.iter().any(|(_, mc)| *mc >= *min_mc))
         }
+        WhenPredicate::BlePowered => {
+            let res = executor.execute(&SysAdminTool::BleStatus);
+            let Some(ToolOutput::BleAdapter(st)) = res.output else {
+                return Ok(false);
+            };
+            Ok(st.present && st.powered)
+        }
+        WhenPredicate::BleAdvertising => {
+            let res = executor.execute(&SysAdminTool::BleStatus);
+            let Some(ToolOutput::BleAdapter(st)) = res.output else {
+                return Ok(false);
+            };
+            Ok(!st.active_adv_instances.is_empty())
+        }
+        WhenPredicate::BleBonded(mac_tpl) => {
+            let mac = expand_vars(mac_tpl, vars, line)?;
+            let res = executor.execute(&SysAdminTool::BleStatus);
+            let Some(ToolOutput::BleAdapter(st)) = res.output else {
+                return Ok(false);
+            };
+            Ok(st.bonds.iter().any(|b| b.bdaddr.eq_ignore_ascii_case(&mac)))
+        }
+        WhenPredicate::BlePresent { target, min_rssi } => {
+            let expanded = expand_vars(target, vars, line)?;
+            let res = executor.execute(&SysAdminTool::BleScan {
+                duration_ms: Some(500),
+                filter: Some(expanded),
+                decode_iot: Some(false),
+            });
+            let Some(ToolOutput::BleDevices(devs)) = res.output else {
+                return Ok(false);
+            };
+            let threshold = min_rssi.unwrap_or(-127);
+            Ok(devs.iter().any(|d| d.rssi_dbm >= threshold))
+        }
     }
 }
 

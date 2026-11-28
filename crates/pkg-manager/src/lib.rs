@@ -4,7 +4,13 @@
 //! keys, `APKINDEX.tar.gz` parsing, topological dependency resolution, and transactional
 //! `overlayfs` / persistent root installation without C libraries or shell scriptlets.
 
+#![forbid(unsafe_code)]
+
+pub mod crypto;
+pub mod transport;
+
 use abi_contract::PackageSummary;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Configuration and persistent paths for [`ApkPackageManager`].
@@ -15,6 +21,8 @@ pub struct ApkConfig {
     pub db_path: PathBuf,
     pub arch: String,
     pub repositories: Vec<String>,
+    pub extra_keys_dir: Option<PathBuf>,
+    pub allow_untrusted: bool,
 }
 
 impl Default for ApkConfig {
@@ -33,7 +41,29 @@ impl Default for ApkConfig {
                 "http://dl-cdn.alpinelinux.org/alpine/v3.21/main".to_string(),
                 "http://dl-cdn.alpinelinux.org/alpine/v3.21/community".to_string(),
             ],
+            extra_keys_dir: None,
+            allow_untrusted: false,
         }
+    }
+}
+
+impl ApkConfig {
+    /// Resolve active repositories, preferring non-empty, non-comment lines from
+    /// `{root_dir}/etc/apk/repositories` when that file exists and contains entries.
+    pub fn active_repositories(&self) -> Vec<String> {
+        let repos_file = self.root_dir.join("etc/apk/repositories");
+        if let Ok(contents) = fs::read_to_string(&repos_file) {
+            let parsed: Vec<String> = contents
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .map(ToOwned::to_owned)
+                .collect();
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+        self.repositories.clone()
     }
 }
 

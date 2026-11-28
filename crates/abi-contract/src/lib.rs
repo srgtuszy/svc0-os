@@ -180,13 +180,40 @@ pub enum BleGattPermission {
     ReadWriteNotify,
 }
 
+fn deserialize_strict_unit<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct StrictEmptyMapVisitor;
+    impl<'de> serde::de::Visitor<'de> for StrictEmptyMapVisitor {
+        type Value = ();
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("unit variant with no extra fields")
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            if let Some(key) = map.next_key::<String>()? {
+                return Err(serde::de::Error::unknown_field(&key, &[]));
+            }
+            Ok(())
+        }
+    }
+
+    deserializer.deserialize_struct("StrictUnit", &[], StrictEmptyMapVisitor)
+}
+
 /// Schema-locked syscall, package, service, and config tool enum.
 ///
 /// Every Tier-1 Gemma tool-selection pass is constrained via a deterministic token-level
 /// DFA derived from this enum's JSON Schema so shell commands or unknown tools have
 /// zero probability (`-inf` logit).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "tool", rename_all = "snake_case")]
+#[serde(tag = "tool", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SysAdminTool {
     /// List top processes sorted descending by resident memory (RSS), capped at 15 rows.
     ListProcesses {
@@ -194,6 +221,7 @@ pub enum SysAdminTool {
         limit: Option<usize>,
     },
     /// Read system memory telemetry (`/proc/meminfo`).
+    #[serde(deserialize_with = "deserialize_strict_unit")]
     GetMemoryStats,
     /// Query filesystem usage (`statvfs`) across mounted paths or a specific mountpoint.
     GetDiskUsage {
@@ -201,8 +229,10 @@ pub enum SysAdminTool {
         path: Option<String>,
     },
     /// List network interfaces, link states, MTU, and IP addresses.
+    #[serde(deserialize_with = "deserialize_strict_unit")]
     ListNetInterfaces,
     /// Read cgroup v2 Pressure Stall Information (`/proc/pressure/{cpu,memory,io}`).
+    #[serde(deserialize_with = "deserialize_strict_unit")]
     GetPsiPressure,
     /// Read recent kernel ring-buffer messages (`/dev/kmsg`).
     ReadKernelLogs {
@@ -210,6 +240,7 @@ pub enum SysAdminTool {
         lines: Option<usize>,
     },
     /// Read CPU governor, online core count, thermal zones, and optional Stage-2 rail sensors.
+    #[serde(deserialize_with = "deserialize_strict_unit")]
     GetHardwareTelemetry,
     /// Bring a network interface up or down (and optionally update MTU) via `rtnetlink`.
     SetLinkState {
@@ -241,6 +272,7 @@ pub enum SysAdminTool {
         query: String,
     },
     /// List all Alpine packages currently installed on `/data` / `overlayfs`.
+    #[serde(deserialize_with = "deserialize_strict_unit")]
     ListInstalledPackages,
     /// Cryptographically verify, resolve dependencies, and transactionally install an Alpine package.
     InstallPackage {
@@ -251,6 +283,7 @@ pub enum SysAdminTool {
         name: String,
     },
     /// List all supervised services, their PIDs, cgroup memory usage, and states.
+    #[serde(deserialize_with = "deserialize_strict_unit")]
     ListServices,
     /// Read recent ring-buffered stdout/stderr lines from a supervised service.
     ReadServiceLogs {
@@ -288,8 +321,10 @@ pub enum SysAdminTool {
         content: String,
     },
     /// Read wireless interface status, current SSID, signal strength, and IPv4 lease (`wlan0`).
+    #[serde(deserialize_with = "deserialize_strict_unit")]
     GetWifiStatus,
     /// Scan nearby 2.4/5 GHz Wi-Fi networks sorted by signal strength (`iw dev wlan0 scan`).
+    #[serde(deserialize_with = "deserialize_strict_unit")]
     ScanWifiNetworks,
     /// Connect `wlan0` to a WPA2/WPA3-PSK (or open) Wi-Fi network with automatic rollback on failure.
     ConnectWifi {
@@ -298,6 +333,7 @@ pub enum SysAdminTool {
         psk: Option<String>,
     },
     /// List available GPIO character-device controllers (`/dev/gpiochip*`), labels, and line counts.
+    #[serde(deserialize_with = "deserialize_strict_unit")]
     GpioInfo,
     /// Read digital logic level (`high`/`low`) from a GPIO pin (`chip` defaults to RPi5 RP1 header).
     GpioRead {
@@ -332,6 +368,7 @@ pub enum SysAdminTool {
         value: u8,
     },
     /// List `.svc0` automation scripts across `/data/scripts`, `/etc/svc0/scripts`, and `/boot`.
+    #[serde(deserialize_with = "deserialize_strict_unit")]
     ListScripts,
     /// Execute a `.svc0` script by name or path with optional `key=value` parameters.
     RunScript {
@@ -340,6 +377,7 @@ pub enum SysAdminTool {
         args: Vec<String>,
     },
     /// Inspect BLE controller status (`hci0`), radio/security settings, active advertisements, and bonds.
+    #[serde(deserialize_with = "deserialize_strict_unit")]
     BleStatus,
     /// Configure BLE controller radio, authentication (`SC`, `IO` capability, passkey), and privacy (`RPA`).
     BleConfigureAdapter {
@@ -454,11 +492,12 @@ pub enum SysAdminTool {
 
 /// Multi-step conversational agent turn decision constrained by `AgentDecisionMasker`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "action", rename_all = "snake_case")]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AgentDecision {
     /// Invoke a single schema-valid [`SysAdminTool`] and observe its result on the next step.
     Tool { tool: SysAdminTool },
     /// Conclude tool execution and stream a plain-English response to the user.
+    #[serde(deserialize_with = "deserialize_strict_unit")]
     Reply,
 }
 
@@ -3464,5 +3503,29 @@ mod tests {
             sensor: None,
         };
         assert!(!ev.to_string().chars().any(|c| c.is_control()));
+
+        // Unknown fields strictly rejected on both struct and unit variants
+        for bad_json in [
+            r#"{"tool":"ble_status","bdaddr":"AA:BB:CC:11:22:33"}"#,
+            r#"{"tool":"get_memory_stats","extra":1}"#,
+            r#"{"tool":"ble_scan","unknown":true}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<SysAdminTool>(bad_json).is_err(),
+                "expected unknown field rejection on {bad_json}"
+            );
+        }
+        assert!(
+            serde_json::from_str::<AgentDecision>(r#"{"action":"reply","extra":1}"#).is_err(),
+            "expected unknown field rejection on AgentDecision::Reply"
+        );
+        assert_eq!(
+            serde_json::from_str::<SysAdminTool>(r#"{"tool":"ble_status"}"#).unwrap(),
+            SysAdminTool::BleStatus
+        );
+        assert_eq!(
+            serde_json::from_str::<AgentDecision>(r#"{"action":"reply"}"#).unwrap(),
+            AgentDecision::Reply
+        );
     }
 }

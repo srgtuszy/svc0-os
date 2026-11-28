@@ -927,8 +927,11 @@ pub fn read_uptime_ms() -> u64 {
 pub(crate) mod test_support {
     use super::*;
     use abi_contract::{
-        ChaosKind, KernelEvent, MemoryStats, ModelRuntimeInfo, NoShellProof, PsiResource,
-        RebootMode, StateSnapshot, ToolOutput, ToolResult, ToolSafetyClass,
+        BleAdapterStatus, BleAddrType, BleBondSummary, BleDeviceSummary, BleGattCharSummary,
+        BleGattInspectReport, BleGattReadData, BleGattServiceSummary, BleIoCapability, BleScMode,
+        BleSecurityLevel, BleSensorTelemetry, ChaosKind, KernelEvent, MemoryStats, ModelRuntimeInfo,
+        NoShellProof, PsiResource, RebootMode, StateSnapshot, ToolOutput, ToolResult,
+        ToolSafetyClass,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
@@ -959,6 +962,101 @@ pub(crate) mod test_support {
                         cached_kib: 90000,
                         anon_pages_kib: 24000,
                         slab_kib: 12000,
+                    }),
+                ),
+                SysAdminTool::BleStatus => ToolResult::success(
+                    tool,
+                    15,
+                    ToolOutput::BleAdapter(BleAdapterStatus {
+                        controller_index: 0,
+                        present: true,
+                        bdaddr: "11:22:33:44:55:66".into(),
+                        name: "svc0-ble".into(),
+                        powered: true,
+                        le_enabled: true,
+                        connectable: true,
+                        bondable: true,
+                        sc_mode: BleScMode::On,
+                        io_cap: BleIoCapability::DisplayYesNo,
+                        privacy: true,
+                        passkey_armed: false,
+                        active_adv_instances: vec![1],
+                        connected_peers: vec![],
+                        bonds: vec![BleBondSummary {
+                            bdaddr: "AA:BB:CC:DD:EE:FF".into(),
+                            addr_type: BleAddrType::Public,
+                            security: BleSecurityLevel::High,
+                            authenticated: true,
+                            has_irk: true,
+                        }],
+                        gatt_server_active: true,
+                        backend: "sim".into(),
+                    }),
+                ),
+                SysAdminTool::BleScan { .. } => ToolResult::success(
+                    tool,
+                    40,
+                    ToolOutput::BleDevices(vec![BleDeviceSummary {
+                        bdaddr: "AA:BB:CC:DD:EE:FF".into(),
+                        addr_type: BleAddrType::Public,
+                        rssi_dbm: -54,
+                        name: Some("bthome-th".into()),
+                        connectable: true,
+                        service_uuids: vec!["fcd2".into()],
+                        manufacturer_id: None,
+                        adv_hex: "020106".into(),
+                        sensor: Some(BleSensorTelemetry {
+                            format: "BTHome v2".into(),
+                            temperature_c: Some(22.5),
+                            humidity_pct: Some(48.0),
+                            pressure_hpa: None,
+                            battery_pct: Some(95),
+                            voltage_mv: None,
+                            illuminance_lux: None,
+                            motion: None,
+                            contact_open: None,
+                            button_event: None,
+                            extra: None,
+                        }),
+                    }]),
+                ),
+                SysAdminTool::BleGattInspect { bdaddr, security, .. } => ToolResult::success(
+                    tool,
+                    30,
+                    ToolOutput::BleGattProfile(BleGattInspectReport {
+                        bdaddr: bdaddr.clone(),
+                        mtu: 247,
+                        security: security.unwrap_or(BleSecurityLevel::Medium),
+                        services: vec![BleGattServiceSummary {
+                            start_handle: 0x0010,
+                            end_handle: 0x0014,
+                            uuid: "181a".into(),
+                            alias: Some("env_sensing".into()),
+                            characteristics: vec![BleGattCharSummary {
+                                handle: 0x0011,
+                                value_handle: 0x0012,
+                                uuid: "2a6e".into(),
+                                alias: Some("temperature".into()),
+                                properties: vec!["read".into(), "notify".into()],
+                                cccd_handle: Some(0x0013),
+                                sample_value_hex: Some("ca08".into()),
+                                decoded_summary: Some("22.50 C".into()),
+                            }],
+                        }],
+                    }),
+                ),
+                SysAdminTool::BleGattRead { bdaddr, target, .. } => ToolResult::success(
+                    tool,
+                    20,
+                    ToolOutput::BleGattValue(BleGattReadData {
+                        bdaddr: bdaddr.clone(),
+                        target: target.clone(),
+                        handle: 0x0012,
+                        uuid: "2a6e".into(),
+                        bytes: vec![0xca, 0x08],
+                        value_hex: "ca08".into(),
+                        utf8_lossy: None,
+                        decoded_summary: Some("22.50 C".into()),
                     }),
                 ),
                 other => ToolResult::success(
@@ -1074,12 +1172,14 @@ pub(crate) mod test_support {
 
             match tool.safety_class() {
                 ToolSafetyClass::Destructive if !confirmed_destructive => {
-                    let desc = if let SysAdminTool::KillProcess { pid, signal } = tool {
-                        format!(
+                    let desc = match tool {
+                        SysAdminTool::KillProcess { pid, signal } => format!(
                             "Confirm destructive kill_process pid={pid} ({signal:?})? [y/N]"
-                        )
-                    } else {
-                        format!("Confirm destructive {}? [y/N]", tool.name())
+                        ),
+                        SysAdminTool::BleUnpairDevice { bdaddr } => format!(
+                            "Confirm unpairing BLE device '{bdaddr}' and purging stored LTK/IRK bond keys? [y/N]"
+                        ),
+                        _ => format!("Confirm destructive {}? [y/N]", tool.name()),
                     };
                     GuardedExecutionOutcome::ConfirmationRequired {
                         tool: tool.clone(),
@@ -1715,5 +1815,140 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ble_readonly_tools_format_structured_output() {
+        let exec = Arc::new(MockSyscallExecutor::new());
+        let llm = Arc::new(ScriptedReActEngine::new(
+            vec![
+                AgentDecision::Tool {
+                    tool: SysAdminTool::BleScan {
+                        duration_ms: Some(1500),
+                        filter: None,
+                        decode_iot: Some(true),
+                    },
+                },
+                AgentDecision::Tool {
+                    tool: SysAdminTool::BleGattInspect {
+                        bdaddr: "AA:BB:CC:DD:EE:FF".into(),
+                        addr_type: None,
+                        security: None,
+                    },
+                },
+                AgentDecision::Tool {
+                    tool: SysAdminTool::BleGattRead {
+                        bdaddr: "AA:BB:CC:DD:EE:FF".into(),
+                        target: "temperature".into(),
+                        addr_type: None,
+                        security: None,
+                    },
+                },
+                AgentDecision::Reply,
+            ],
+            vec!["BTHome sensor reports 22.5 C."],
+        ));
+        let reflex = Arc::new(MockReflexController::new());
+        let sys = Arc::new(MockSystemControl::new());
+        let ctx = Arc::new(ConsoleContext::new(exec.clone(), llm, reflex, sys));
+        let mut repl = ReplSession::new(ctx);
+
+        let status = repl.handle_line("!ble");
+        assert_eq!(status.exit_code(), 0, "{}", status.output);
+        assert!(status.output.contains("[ok] ble_status"));
+        assert!(status.output.contains("hci0: present=true bdaddr=11:22:33:44:55:66"));
+        assert!(status.output.contains("bond: AA:BB:CC:DD:EE:FF"));
+
+        let status_explicit = repl.handle_line("!ble status");
+        assert_eq!(status_explicit.exit_code(), 0, "{}", status_explicit.output);
+        assert!(status_explicit.output.contains("[ok] ble_status"));
+
+        let tier1 = repl.handle_line("scan BLE sensors and read temperature");
+        assert_eq!(tier1.exit_code(), 0, "{}", tier1.output);
+        assert!(tier1.output.contains("[ok] ble_scan"));
+        assert!(tier1.output.contains("BTHome v2 temp=22.50C hum=48.0% bat=95%"));
+        assert!(tier1.output.contains("[ok] ble_gatt_inspect"));
+        assert!(tier1.output.contains("service 0x0010..0x0014 181a (env_sensing)"));
+        assert!(tier1.output.contains("[ok] ble_gatt_read"));
+        assert!(tier1.output.contains("hex=0xca08"));
+        assert!(tier1.output.contains("decoded: 22.50 C"));
+        assert!(tier1.output.contains("[reply] BTHome sensor reports 22.5 C."));
+    }
+
+    #[test]
+    fn ble_unpair_requires_per_session_confirmation_unless_auto_on() {
+        let (ctx, exec, reflex, _sys) = make_test_context(SysAdminTool::BleUnpairDevice {
+            bdaddr: "AA:BB:CC:DD:EE:FF".into(),
+        });
+        let mut repl = ReplSession::new(ctx.clone());
+        let mut other_session = ReplSession::new(ctx);
+
+        // Declining [y/N] cancels without executing
+        let step1 = repl.handle_line("unpair AA:BB:CC:DD:EE:FF");
+        assert!(step1.output.contains("[safety]"));
+        assert!(step1.output.contains("AA:BB:CC:DD:EE:FF"));
+        assert!(step1.output.contains("[y/N]"));
+        assert!(repl.has_pending_confirmation());
+        assert_eq!(repl.prompt(), "svc0 [y/N]# ");
+        assert!(exec.executed.lock().unwrap().is_empty());
+
+        let cancel = repl.handle_line("n");
+        assert!(!repl.has_pending_confirmation());
+        assert_eq!(repl.prompt(), "svc0# ");
+        assert!(cancel.output.contains("cancelled pending ble_unpair_device"));
+        assert!(exec.executed.lock().unwrap().is_empty());
+
+        // Confirming with 'y' executes with confirmed_destructive=true
+        let _step2 = repl.handle_line("unpair AA:BB:CC:DD:EE:FF");
+        assert!(repl.has_pending_confirmation());
+        let confirm = repl.handle_line("y");
+        assert!(!repl.has_pending_confirmation());
+        assert!(confirm.output.contains("[ok] ble_unpair_device"));
+        assert!(confirm.output.contains("[reply] "));
+        assert_eq!(
+            *exec.executed.lock().unwrap(),
+            vec![SysAdminTool::BleUnpairDevice {
+                bdaddr: "AA:BB:CC:DD:EE:FF".into()
+            }]
+        );
+        assert!(reflex.calls.lock().unwrap().last().unwrap().1);
+
+        // Enabling !auto on in one session bypasses [y/N] only in that session
+        let auto_on = repl.handle_line("!auto on");
+        assert!(auto_on.output.contains("ON"));
+        let direct = repl.handle_line("unpair AA:BB:CC:DD:EE:FF");
+        assert!(!repl.has_pending_confirmation());
+        assert!(direct.output.contains("[ok] ble_unpair_device"));
+        assert_eq!(exec.executed.lock().unwrap().len(), 2);
+
+        let isolated = other_session.handle_line("unpair AA:BB:CC:DD:EE:FF");
+        assert!(isolated.output.contains("[safety]"));
+        assert!(other_session.has_pending_confirmation());
+    }
+
+    #[test]
+    fn ble_configure_advertising_rollback_surfaces_cleanly() {
+        let (ctx, exec, reflex, _sys) = make_test_context(SysAdminTool::BleConfigureAdvertising {
+            enabled: true,
+            instance: Some(1),
+            preset: Some(abi_contract::BleAdvPreset::BthomeTelemetry),
+            raw_adv_hex: None,
+            raw_scan_rsp_hex: None,
+            beacon_target: None,
+            interval_ms: Some(250),
+            tx_power_dbm: None,
+            connectable: Some(false),
+            raw_unchecked: None,
+        });
+        reflex
+            .force_rollback_on_reversible
+            .store(true, Ordering::Release);
+        let mut repl = ReplSession::new(ctx);
+
+        let out = repl.handle_line("start BTHome telemetry advertising");
+        assert_eq!(exec.executed.lock().unwrap().len(), 1);
+        assert!(out.output.contains("[rollback] ble_configure_advertising health probe failed"));
+        assert!(out.output.contains("reverted:"));
+        assert!(out.output.contains("[reply] "));
     }
 }

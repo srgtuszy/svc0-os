@@ -240,7 +240,7 @@ impl ScriptEngine {
             "saved /data/scripts/{clean}.svc0 ({} bytes, {} step(s), sha256={}..)",
             content.len(),
             parsed.count_executable_steps(),
-            &parsed.source_sha256[..12]
+            &parsed.source_sha256.get(..12).unwrap_or(&parsed.source_sha256)
         ))
     }
 
@@ -401,7 +401,7 @@ impl ScriptEngine {
             "[script] compiled '{script_name}' ({vpath}) -> {} ({} natural-language line(s) locked to sha256={}..)",
             saved.display(),
             line_tools.len(),
-            &parsed.source_sha256[..12]
+            &parsed.source_sha256.get(..12).unwrap_or(&parsed.source_sha256)
         ))
     }
 

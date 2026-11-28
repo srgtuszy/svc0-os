@@ -829,8 +829,8 @@ fn parse_optional_rssi_clause(raw: &str, line_no: usize) -> Result<Option<i8>, S
     if t.is_empty() {
         return Ok(None);
     }
-    let after_rssi = if t.len() >= 4 && t[..4].eq_ignore_ascii_case("rssi") {
-        t[4..].trim()
+    let after_rssi = if t.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("rssi")) {
+        t.get(4..).unwrap_or("").trim()
     } else {
         return Err(format!(
             "line {line_no}: unexpected trailing token '{t}' (expected 'rssi >= <dBm>')"
@@ -851,11 +851,12 @@ fn parse_ble_adv_trigger(ev_rest: &str, line_no: usize) -> Result<TriggerSpec, S
             min_rssi: None,
         });
     }
-    let is_bare_rssi = trimmed.len() >= 4
-        && trimmed[..4].eq_ignore_ascii_case("rssi")
-        && trimmed[4..]
-            .chars()
-            .next()
+    let is_bare_rssi = trimmed
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("rssi"))
+        && trimmed
+            .get(4..)
+            .and_then(|s| s.chars().next())
             .is_some_and(|c| c.is_whitespace() || c == '>' || c == '=');
     if is_bare_rssi {
         let min_rssi = parse_optional_rssi_clause(trimmed, line_no)?;

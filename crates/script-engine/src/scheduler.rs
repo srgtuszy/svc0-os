@@ -107,7 +107,7 @@ pub fn run_firstboot_if_needed(
             Some(Ok(format!(
                 "completed /boot/firstboot.svc0 ({} step(s), sha256={}..)",
                 rep.steps_executed,
-                &sha[..12]
+                sha.get(..12).unwrap_or(&sha)
             )))
         }
         ScriptRunOutcome::Failed { error, .. } => Some(Err(format!(
@@ -156,6 +156,7 @@ pub fn spawn_script_scheduler(
         let mut last_reactive_fire: BTreeMap<String, Instant> = BTreeMap::new();
         let mut prev_gpio_levels: BTreeMap<(u8, u8), bool> = BTreeMap::new();
 
+        let mut cached_candidates = collect_enabled_triggered_scripts(&engine);
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -169,17 +170,16 @@ pub fn spawn_script_scheduler(
                 ev_res = event_rx.recv() => {
                     match ev_res {
                         Ok(ev) => {
-                            let candidates = collect_enabled_triggered_scripts(&engine);
                             let now = Instant::now();
                             let event_args = extract_event_script_args(&ev);
-                            for (name, vpath, trig, cooldown_ms) in candidates {
-                                if kernel_event_matches(&trig, &ev)
-                                    && cooldown_ready(&last_reactive_fire, &name, cooldown_ms, now)
+                            for (name, vpath, trig, cooldown_ms) in &cached_candidates {
+                                if kernel_event_matches(trig, &ev)
+                                    && cooldown_ready(&last_reactive_fire, name, *cooldown_ms, now)
                                 {
                                     last_reactive_fire.insert(name.clone(), now);
                                     dispatch_background_run(
-                                        &name,
-                                        &vpath,
+                                        name,
+                                        vpath,
                                         event_args.clone(),
                                         false,
                                         &active_runs,
@@ -197,11 +197,11 @@ pub fn spawn_script_scheduler(
                     }
                 }
                 _ = tick.tick() => {
-                    let candidates = collect_enabled_triggered_scripts(&engine);
+                    cached_candidates = collect_enabled_triggered_scripts(&engine);
                     let now = Instant::now();
 
-                    for (name, vpath, trig, cooldown_ms) in candidates {
-                        match trig {
+                    for (name, vpath, trig, cooldown_ms) in &cached_candidates {
+                        match *trig {
                             TriggerSpec::Every { interval_ms } => {
                                 let interval = Duration::from_millis(interval_ms);
                                 let due = *next_every_due
@@ -210,8 +210,8 @@ pub fn spawn_script_scheduler(
                                 if now >= due {
                                     next_every_due.insert(name.clone(), now + interval);
                                     dispatch_background_run(
-                                        &name,
-                                        &vpath,
+                                        name,
+                                        vpath,
                                         Vec::new(),
                                         true,
                                         &active_runs,
@@ -224,7 +224,7 @@ pub fn spawn_script_scheduler(
                                 }
                             }
                             TriggerSpec::OnThermal { min_millicelsius } => {
-                                if !cooldown_ready(&last_reactive_fire, &name, cooldown_ms, now) {
+                                if !cooldown_ready(&last_reactive_fire, name, *cooldown_ms, now) {
                                     continue;
                                 }
                                 let res = executor.execute(&SysAdminTool::GetHardwareTelemetry);
@@ -232,8 +232,8 @@ pub fn spawn_script_scheduler(
                                     if hw.thermal_millicelsius.iter().any(|(_, mc)| *mc >= min_millicelsius) {
                                         last_reactive_fire.insert(name.clone(), now);
                                         dispatch_background_run(
-                                            &name,
-                                            &vpath,
+                                            name,
+                                            vpath,
                                             Vec::new(),
                                             false,
                                             &active_runs,
@@ -259,11 +259,11 @@ pub fn spawn_script_scheduler(
                                     GpioEdge::Rising => prev == Some(false) && gv.high,
                                     GpioEdge::Falling => prev == Some(true) && !gv.high,
                                 };
-                                if matched && cooldown_ready(&last_reactive_fire, &name, cooldown_ms, now) {
+                                if matched && cooldown_ready(&last_reactive_fire, name, *cooldown_ms, now) {
                                     last_reactive_fire.insert(name.clone(), now);
                                     dispatch_background_run(
-                                        &name,
-                                        &vpath,
+                                        name,
+                                        vpath,
                                         Vec::new(),
                                         false,
                                         &active_runs,
@@ -469,13 +469,30 @@ pub fn kernel_event_matches(trig: &TriggerSpec, ev: &KernelEvent) -> bool {
 }
 
 fn sanitize_event_arg(raw: &str) -> String {
-    let mut cleaned: String = raw
-        .chars()
-        .filter(|c| !matches!(c, '\0' | '\r' | '\n'))
-        .collect();
+    let mut cleaned = String::with_capacity(raw.len().min(64));
+    for c in raw.chars() {
+        if c.is_control() {
+            continue;
+        }
+        if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '+') {
+            cleaned.push(c);
+        } else if c == '-' {
+            if cleaned.bytes().all(|b| b == b'_') {
+                cleaned.push('_');
+            } else {
+                cleaned.push('-');
+            }
+        } else {
+            cleaned.push('_');
+        }
+        if cleaned.len() >= 64 {
+            break;
+        }
+    }
     while cleaned.contains("..") {
         cleaned = cleaned.replace("..", ".");
     }
+    cleaned.truncate(64);
     cleaned
 }
 

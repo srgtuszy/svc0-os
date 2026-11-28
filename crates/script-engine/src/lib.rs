@@ -1196,7 +1196,7 @@ Turn gpio 4 high now.
                 .unwrap()
                 .get("/var/www/ble-last-alert.txt")
                 .map(String::as_str),
-            Some("sensor=A4:C1:38:01:02:03!reboot rssi=-58 temp_c=29.5")
+            Some("sensor=A4:C1:38:01:02:03_reboot rssi=-58 temp_c=29.5")
         );
 
         // 3. @trigger on ble-adv / ble-notify / ble-write + boolean/unit sensor triggers
@@ -1282,5 +1282,89 @@ Turn gpio 4 high now.
         assert!(fault_env.ble_bonds.lock().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_multibyte_utf8_ble_inputs_without_panicking() {
+        let hostile_scripts = [
+            "@trigger on ble-adv aaaé\n!mem\n",
+            "@trigger on ble-adv rssé\n!mem\n",
+            "@trigger on ble-adv é\n!mem\n",
+            "@trigger on ble-adv foo aaaé\n!mem\n",
+            "@trigger on ble-adv rssi >= -70é\n!mem\n",
+            "@trigger on ble-sensor * temp >= 28é\n!mem\n",
+            "@when ble-present foo aaaé\n!mem\n@end\n",
+            "@when ble-present é\n!mem\n@end\n",
+            "@when ble-bonded é\n!mem\n@end\n",
+            "@param é = \"1\"\n!mem\n",
+            "@let é = 1\n!mem\n",
+        ];
+        for src in hostile_scripts {
+            let res = std::panic::catch_unwind(|| parse_script(src));
+            assert!(res.is_ok(), "parse_script panicked on input: {src:?}");
+        }
+        for must_err in [
+            "@trigger on ble-adv foo aaaé\n!mem\n",
+            "@trigger on ble-adv rssi >= -70é\n!mem\n",
+            "@trigger on ble-sensor * temp >= 28é\n!mem\n",
+            "@when ble-present foo aaaé\n!mem\n@end\n",
+        ] {
+            let parsed = std::panic::catch_unwind(|| parse_script(must_err))
+                .expect("must not panic");
+            assert!(parsed.is_err(), "expected Err for {must_err:?}");
+        }
+        assert!(std::panic::catch_unwind(|| parse_ble_cli("scan --filter aaaé")).is_ok());
+        assert!(std::panic::catch_unwind(|| parse_ble_cli("é")).is_ok());
+    }
+
+    #[test]
+    fn sanitizes_event_args_against_cli_token_injection() {
+        let ev = KernelEvent::BleAdvertisement {
+            bdaddr: "AA:BB:CC:11:22:33".into(),
+            rssi_dbm: -64,
+            name: Some("a b --flag".into()),
+            adv_hex: "020106".into(),
+            sensor: None,
+        };
+        let args = extract_event_script_args(&ev);
+        let ble_name = args
+            .iter()
+            .find(|a| a.starts_with("ble_name="))
+            .expect("ble_name present");
+        let val = ble_name.strip_prefix("ble_name=").unwrap();
+        assert!(!val.contains(char::is_whitespace), "no whitespace: {val}");
+        assert!(!val.starts_with('-'), "no leading dash: {val}");
+        assert_eq!(val, "a_b_--flag");
+
+        let ev_leading_dash = KernelEvent::BleAdvertisement {
+            bdaddr: "--evil\x1b[2J\x07..".into(),
+            rssi_dbm: -70,
+            name: Some("--flag-name-that-exceeds-sixty-four-characters-to-verify-hard-truncation-cap-0123456789".into()),
+            adv_hex: "020106".into(),
+            sensor: None,
+        };
+        let args2 = extract_event_script_args(&ev_leading_dash);
+        let addr2 = args2.iter().find(|a| a.starts_with("ble_addr=")).unwrap();
+        let addr_val = addr2.strip_prefix("ble_addr=").unwrap();
+        assert!(!addr_val.starts_with('-'));
+        assert!(!addr_val.contains(".."));
+        assert!(!addr_val.chars().any(|c| c.is_control()));
+
+        let name2 = args2
+            .iter()
+            .find(|a| a.starts_with("ble_name="))
+            .unwrap()
+            .strip_prefix("ble_name=")
+            .unwrap();
+        assert!(!name2.starts_with('-'));
+        assert!(name2.len() <= 64);
+
+        let write_ev = KernelEvent::BleGattWrite {
+            peer_bdaddr: "11:22:33:44:55:66".into(),
+            uuid: "00002a6e-0000-1000-8000-00805f9b34fb".into(),
+            value_hex: "2e09".into(),
+        };
+        let write_args = extract_event_script_args(&write_ev);
+        assert!(write_args.contains(&"ble_uuid=00002a6e-0000-1000-8000-00805f9b34fb".to_string()));
     }
 }

@@ -39,7 +39,7 @@ pub fn specs() -> Vec<PluginSpec> {
                     "args",
                     ParamType::StrList {
                         max_items: MAX_BINARY_ARGS as u8,
-                        item: StringConstraint::SafeToken { max_len: 256 },
+                        item: StringConstraint::KeyValueArg,
                     },
                     false,
                     "Optional key=value parameters (max 8)",

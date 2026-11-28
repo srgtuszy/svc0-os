@@ -269,6 +269,7 @@ impl NfaBuilder {
                 }
                 self.add_safe_token(q_open, *max_len as usize)
             }
+            StringConstraint::KeyValueArg => self.add_kv_arg_inner(q_open),
         };
         Ok(self.add_literal(inner_end, "\""))
     }
@@ -1026,6 +1027,11 @@ impl NfaBuilder {
 
     fn add_kv_arg_item(&mut self, from: usize) -> usize {
         let q_open = self.add_literal(from, "\"");
+        let inner_end = self.add_kv_arg_inner(q_open);
+        self.add_literal(inner_end, "\"")
+    }
+
+    fn add_kv_arg_inner(&mut self, from: usize) -> usize {
         let end = self.new_state();
 
         let mut key_first = Vec::new();
@@ -1043,7 +1049,7 @@ impl NfaBuilder {
         val_non_dot.extend([b'_', b':', b'/', b'-', b'+']);
 
         let k1 = self.new_state();
-        self.add_bytes(q_open, &key_first, k1);
+        self.add_bytes(from, &key_first, k1);
         let mut k_prev = k1;
         let eq = self.new_state();
         self.add_byte(k1, b'=', eq);
@@ -1063,10 +1069,8 @@ impl NfaBuilder {
         }
         self.add_bytes(eq, &val_non_dot, v_norm[0]);
         for i in 0..MAX_KV_VAL {
-            let qc1 = self.add_literal(v_norm[i], "\"");
-            self.add_eps(qc1, end);
-            let qc2 = self.add_literal(v_dot[i], "\"");
-            self.add_eps(qc2, end);
+            self.add_eps(v_norm[i], end);
+            self.add_eps(v_dot[i], end);
             if i + 1 < MAX_KV_VAL {
                 self.add_bytes(v_norm[i], &val_non_dot, v_norm[i + 1]);
                 self.add_byte(v_norm[i], b'.', v_dot[i + 1]);

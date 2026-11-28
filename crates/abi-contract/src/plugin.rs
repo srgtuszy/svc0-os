@@ -47,6 +47,8 @@ pub enum StringConstraint {
     PrintableAscii { min_len: u8, max_len: u16 },
     /// Safe CLI/value token (`[a-zA-Z0-9_.,:/ -=+]`, `1..=max_len`, no `/bin/*` or `..`).
     SafeToken { max_len: u16 },
+    /// `.svc0` script `key=value` argument binding (`[a-zA-Z_][a-zA-Z0-9_]*=<val>`).
+    KeyValueArg,
 }
 
 impl StringConstraint {
@@ -66,6 +68,7 @@ impl StringConstraint {
                 }
             }
             Self::SafeToken { max_len } => format!("token[..{max_len}]"),
+            Self::KeyValueArg => "key=val".to_string(),
         }
     }
 
@@ -187,6 +190,8 @@ impl StringConstraint {
                 }
                 Ok(())
             }
+            Self::KeyValueArg => validate_script_invocation("ok", &[s.to_string()])
+                .map_err(|e| e.to_string()),
         }
     }
 }

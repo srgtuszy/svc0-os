@@ -92,6 +92,7 @@ fn fnv1a_hash_string_constraint(mut h: u64, c: &StringConstraint) -> u64 {
             h = fnv1a_update(h, &[8]);
             h = fnv1a_update(h, &max_len.to_le_bytes());
         }
+        StringConstraint::KeyValueArg => h = fnv1a_update(h, &[9]),
     }
     h
 }

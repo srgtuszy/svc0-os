@@ -910,6 +910,15 @@ Inter-|   Receive                                                |  Transmit
         assert!(group.contains("root:x:0:"));
         assert!(group.contains("nobody:x:65534:"));
 
+        // Read-only directory must fail cleanly in `_at` and never panic in public helper.
+        let ro_root = make_temp_root("etc-readonly");
+        fs::set_permissions(&ro_root, fs::Permissions::from_mode(0o555)).expect("chmod 0555");
+        if !rustix::process::geteuid().is_root() {
+            assert!(ensure_etc_network_files_at(&ro_root, &[]).is_err());
+        }
+        ensure_etc_network_files(&[Ipv4Addr::new(10, 0, 2, 3)]);
+        let _ = fs::set_permissions(&ro_root, fs::Permissions::from_mode(0o755));
+        let _ = fs::remove_dir_all(&ro_root);
         let _ = fs::remove_dir_all(&root);
     }
 

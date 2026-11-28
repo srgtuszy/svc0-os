@@ -4,6 +4,7 @@
 //! (`rustix`, `procfs`, `rtnetlink`, `libc` `ioctl`/`getifaddrs`) with zero subprocesses.
 
 pub mod dhcp;
+pub mod managed_files;
 pub mod net;
 pub mod process;
 pub mod system_stats;
@@ -12,18 +13,37 @@ pub use net::{
     bring_up_default_networking, ensure_etc_network_files, spawn_background_dhcp_watcher,
 };
 
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use abi_contract::{
     ProcessSummary, StateSnapshot, SysAdminTool, SyscallExecutor, ToolOutput, ToolResult,
 };
 
-#[derive(Debug, Default)]
-pub struct KernelSyscallExecutor;
+#[derive(Debug, Clone)]
+pub struct KernelSyscallExecutor {
+    root: PathBuf,
+}
+
+impl Default for KernelSyscallExecutor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl KernelSyscallExecutor {
     pub fn new() -> Self {
-        Self
+        Self {
+            root: PathBuf::from("/"),
+        }
+    }
+
+    pub fn with_root(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     fn execute_inner(&self, tool: &SysAdminTool) -> Result<ToolOutput, String> {
@@ -69,6 +89,13 @@ impl KernelSyscallExecutor {
                 let summary = system_stats::system_reboot(*mode)?;
                 Ok(ToolOutput::Mutated { summary })
             }
+            SysAdminTool::ReadConfigFile { file_path } => Ok(ToolOutput::FileContent(
+                managed_files::read_config_file(&self.root, file_path)?,
+            )),
+            SysAdminTool::WriteManagedFile { file_path, content } => {
+                let summary = managed_files::write_managed_file(&self.root, file_path, content)?;
+                Ok(ToolOutput::Mutated { summary })
+            }
             SysAdminTool::SearchPackages { .. }
             | SysAdminTool::ListInstalledPackages
             | SysAdminTool::InstallPackage { .. }
@@ -77,9 +104,7 @@ impl KernelSyscallExecutor {
             | SysAdminTool::ReadServiceLogs { .. }
             | SysAdminTool::UpsertService { .. }
             | SysAdminTool::ControlService { .. }
-            | SysAdminTool::RunPackageBinary { .. }
-            | SysAdminTool::ReadConfigFile { .. }
-            | SysAdminTool::WriteManagedFile { .. } => {
+            | SysAdminTool::RunPackageBinary { .. } => {
                 Err(format!("{} requires v0.2 subsystem wiring", tool.name()))
             }
         }
@@ -121,6 +146,9 @@ impl SyscallExecutor for KernelSyscallExecutor {
                     previous_value,
                 }))
             }
+            SysAdminTool::WriteManagedFile { file_path, .. } => Ok(Some(
+                managed_files::snapshot_managed_file(&self.root, file_path)?,
+            )),
             _ => Ok(None),
         }
     }
@@ -140,14 +168,14 @@ impl SyscallExecutor for KernelSyscallExecutor {
                 key,
                 previous_value,
             } => system_stats::write_sysctl(key, previous_value),
+            StateSnapshot::ManagedFile { .. } => {
+                managed_files::restore_managed_file(&self.root, snapshot)
+            }
             StateSnapshot::PackageTransaction { package_name, .. } => {
                 Err(format!("package rollback handler not bound for '{package_name}'"))
             }
             StateSnapshot::ServiceSpec { service, .. } => {
                 Err(format!("service rollback handler not bound for '{service}'"))
-            }
-            StateSnapshot::ManagedFile { path, .. } => {
-                Err(format!("managed file rollback handler not bound for '{path}'"))
             }
         }
     }
@@ -159,9 +187,10 @@ impl SyscallExecutor for KernelSyscallExecutor {
             }
             StateSnapshot::CpuGovernor { .. } => system_stats::probe_cpu_governor(),
             StateSnapshot::Sysctl { key, .. } => system_stats::read_sysctl(key).map(|_| ()),
-            StateSnapshot::PackageTransaction { .. }
-            | StateSnapshot::ServiceSpec { .. }
-            | StateSnapshot::ManagedFile { .. } => Ok(()),
+            StateSnapshot::ManagedFile { .. } => {
+                managed_files::probe_managed_file(&self.root, snapshot)
+            }
+            StateSnapshot::PackageTransaction { .. } | StateSnapshot::ServiceSpec { .. } => Ok(()),
         }
     }
 
@@ -174,6 +203,27 @@ impl SyscallExecutor for KernelSyscallExecutor {
 mod tests {
     use super::*;
     use abi_contract::{RebootMode, SignalKind};
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static EXEC_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_exec_root() -> PathBuf {
+        let id = EXEC_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "svc0-exec-root-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp exec root");
+        dir
+    }
+
+    #[test]
+    fn executor_defaults_to_slash_root() {
+        assert_eq!(KernelSyscallExecutor::new().root(), Path::new("/"));
+        assert_eq!(KernelSyscallExecutor::default().root(), Path::new("/"));
+    }
 
     #[test]
     fn executor_handles_readonly_tools_and_enforces_safety_guards() {
@@ -218,6 +268,79 @@ mod tests {
             });
             assert!(!reboot.ok);
         }
+    }
+
+    #[test]
+    fn executor_wires_managed_files_read_write_snapshot_probe_and_rollback() {
+        let root = temp_exec_root();
+        let exec = KernelSyscallExecutor::with_root(root.clone());
+
+        let write_new = SysAdminTool::WriteManagedFile {
+            file_path: "/var/www/index.html".to_string(),
+            content: "<!doctype html><title>svc0</title>\n".to_string(),
+        };
+
+        let snap_new = exec
+            .snapshot_before(&write_new)
+            .expect("snapshot new file")
+            .expect("Some(StateSnapshot::ManagedFile)");
+        assert!(matches!(
+            snap_new,
+            StateSnapshot::ManagedFile { existed: false, .. }
+        ));
+
+        let res_write = exec.execute(&write_new);
+        assert!(res_write.ok, "WriteManagedFile failed: {:?}", res_write.error);
+        assert!(exec.health_probe(&snap_new).is_ok());
+
+        let res_read = exec.execute(&SysAdminTool::ReadConfigFile {
+            file_path: "/var/www/index.html".to_string(),
+        });
+        assert!(res_read.ok, "ReadConfigFile failed: {:?}", res_read.error);
+        match res_read.output {
+            Some(ToolOutput::FileContent(fc)) => {
+                assert_eq!(fc.path, "/var/www/index.html");
+                assert_eq!(fc.content, "<!doctype html><title>svc0</title>\n");
+            }
+            other => panic!("unexpected output: {other:?}"),
+        }
+
+        // Overwrite existing file, snapshot, then rollback to v1
+        let write_v2 = SysAdminTool::WriteManagedFile {
+            file_path: "/var/www/index.html".to_string(),
+            content: "v2-broken-content\n".to_string(),
+        };
+        let snap_v1 = exec
+            .snapshot_before(&write_v2)
+            .expect("snapshot v1")
+            .expect("Some(StateSnapshot)");
+        assert!(exec.execute(&write_v2).ok);
+
+        exec.restore_snapshot(&snap_v1).expect("restore v1");
+        let after_restore_v1 = exec.execute(&SysAdminTool::ReadConfigFile {
+            file_path: "/var/www/index.html".to_string(),
+        });
+        match after_restore_v1.output {
+            Some(ToolOutput::FileContent(fc)) => {
+                assert_eq!(fc.content, "<!doctype html><title>svc0</title>\n");
+            }
+            other => panic!("unexpected output: {other:?}"),
+        }
+
+        // Rollback of initial creation removes the file completely, and probe fails if absent
+        exec.restore_snapshot(&snap_new).expect("restore absent");
+        assert!(!root.join("var/www/index.html").exists());
+        assert!(exec.health_probe(&snap_new).is_err());
+
+        // Protected paths rejected at executor gate
+        for bad in ["/etc/shadow", "/etc/apk/keys/k.pub", "/etc/../etc/passwd"] {
+            let r = exec.execute(&SysAdminTool::ReadConfigFile {
+                file_path: bad.to_string(),
+            });
+            assert!(!r.ok, "expected rejection for {bad}");
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

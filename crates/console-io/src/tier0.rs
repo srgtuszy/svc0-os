@@ -1,7 +1,7 @@
 //! Tier-0 fast-path `!` command parser (`< 0.1 ms`, zero LLM involvement).
 
 use abi_contract::{
-    ChaosKind, CpuGovernor, MAX_PROCESS_ROWS, RebootMode, SignalKind, SysAdminTool,
+    ChaosKind, CpuGovernor, RebootMode, ServiceAction, SignalKind, SysAdminTool, MAX_PROCESS_ROWS,
 };
 
 /// Action requested by `!auto [on|off]`.
@@ -22,6 +22,8 @@ pub enum Tier0Command {
     Auto(AutoModeAction),
     Events { limit: usize },
     Model,
+    History,
+    Clear,
     Shutdown(RebootMode),
 }
 
@@ -74,12 +76,20 @@ pub fn parse_tier0_command(line: &str) -> Option<Result<Tier0Command, String>> {
         "!link" => parse_link(rest).map(Tier0Command::Tool),
         "!sysctl" => parse_sysctl(rest).map(Tier0Command::Tool),
         "!kill" => parse_kill(rest).map(Tier0Command::Tool),
+        "!pkg" => parse_pkg(rest).map(Tier0Command::Tool),
+        "!svc" => parse_svc(rest).map(Tier0Command::Tool),
+        "!logs" => parse_logs(rest).map(Tier0Command::Tool),
+        "!run" => parse_run(rest).map(Tier0Command::Tool),
+        "!cat" => parse_cat(rest).map(Tier0Command::Tool),
+        "!write" => parse_write(rest).map(Tier0Command::Tool),
         "!prove-noshell" => expect_no_args(cmd, rest, Tier0Command::ProveNoShell),
         "!chaos" => parse_chaos(rest).map(Tier0Command::Chaos),
         "!auto" => parse_auto(rest).map(Tier0Command::Auto),
         "!events" => parse_optional_usize(cmd, rest)
             .map(|limit| Tier0Command::Events { limit: limit.unwrap_or(10) }),
         "!model" => expect_no_args(cmd, rest, Tier0Command::Model),
+        "!history" => expect_no_args(cmd, rest, Tier0Command::History),
+        "!clear" => expect_no_args(cmd, rest, Tier0Command::Clear),
         "!reboot" => expect_no_args(cmd, rest, Tier0Command::Shutdown(RebootMode::Restart)),
         "!poweroff" => expect_no_args(cmd, rest, Tier0Command::Shutdown(RebootMode::PowerOff)),
         other => Err(format!("unknown Tier-0 command '{other}' (try !help)")),
@@ -106,14 +116,23 @@ pub fn help_text() -> &'static str {
         "  !link <iface> <up|down> [mtu]       Configure link via rtnetlink (reversible)\n",
         "  !sysctl <key>=<value>               Write allowlisted /proc/sys (reversible)\n",
         "  !kill <pid> [SIGTERM|SIGKILL]       Signal process (destructive, [y/N])\n",
-        "  !prove-noshell                      Prove execve('/bin/sh') -> EPERM\n",
+        "  !pkg <search <q>|list|install <p>|remove <p>>\n",
+        "                                      Manage verified Alpine musl packages\n",
+        "  !svc [list|start <s>|stop <s>|restart <s>|add <s> <bin> [--port <p>] [-- <args...>]]\n",
+        "                                      Inspect or control cgroup v2 services\n",
+        "  !logs <service> [lines]             Read ring-buffered service logs\n",
+        "  !run <binary> [args...]             Execute verified package binary via argv\n",
+        "  !cat <file_path>                    Read managed file (/etc, /var/www, /data)\n",
+        "  !write <file_path> <content>        Atomically write managed file (reversible)\n",
+        "  !history | !clear                   Inspect or clear session conversation turns\n",
+        "  !prove-noshell                      Prove seccomp execve(sh) -> EPERM\n",
         "  !chaos <memhog [mb]|netdrop|stop>   Inject/stop synthetic kernel faults\n",
         "  !auto [on|off]                      Toggle auto-approval for destructive tools\n",
         "  !events [limit]                     Show recent kernel reflex events\n",
         "  !model                              Show loaded Gemma runtime info\n",
         "  !reboot | !poweroff                 Sync and reboot/power off\n",
-        "Tier-1 agent path:\n",
-        "  Enter plain English (e.g. 'what is eating RAM?') to invoke constrained Gemma.\n",
+        "Tier-1 conversational ReAct path:\n",
+        "  Enter plain English (e.g. 'what is eating RAM?') to invoke multi-step Gemma.\n",
     )
 }
 
@@ -138,7 +157,7 @@ fn parse_optional_usize(cmd: &str, rest: &str) -> Result<Option<usize>, String> 
         .parse::<usize>()
         .map_err(|_| format!("invalid count '{first}' for {cmd}"))?;
     if n == 0 {
-        return Err(format!("count for {cmd} must be >= 1"));
+        return Err(format!("invalid count for {cmd}: must be >= 1"));
     }
     Ok(Some(n))
 }
@@ -252,6 +271,183 @@ fn parse_kill(rest: &str) -> Result<SysAdminTool, String> {
     Ok(SysAdminTool::KillProcess { pid, signal })
 }
 
+fn parse_pkg(rest: &str) -> Result<SysAdminTool, String> {
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    let Some(&sub) = parts.first() else {
+        return Err("usage: !pkg <search <query>|list|install <name>|remove <name>>".to_string());
+    };
+    match sub.to_ascii_lowercase().as_str() {
+        "list" => {
+            if parts.len() != 1 {
+                return Err("usage: !pkg list".to_string());
+            }
+            Ok(SysAdminTool::ListInstalledPackages)
+        }
+        "search" => {
+            if parts.len() != 2 {
+                return Err("usage: !pkg search <query>".to_string());
+            }
+            Ok(SysAdminTool::SearchPackages {
+                query: parts[1].to_string(),
+            })
+        }
+        "install" => {
+            if parts.len() != 2 {
+                return Err("usage: !pkg install <name>".to_string());
+            }
+            Ok(SysAdminTool::InstallPackage {
+                name: parts[1].to_string(),
+            })
+        }
+        "remove" => {
+            if parts.len() != 2 {
+                return Err("usage: !pkg remove <name>".to_string());
+            }
+            Ok(SysAdminTool::RemovePackage {
+                name: parts[1].to_string(),
+            })
+        }
+        other => Err(format!(
+            "unknown !pkg subcommand '{other}' (expected search, list, install, or remove)"
+        )),
+    }
+}
+
+fn parse_svc(rest: &str) -> Result<SysAdminTool, String> {
+    if rest.is_empty() {
+        return Ok(SysAdminTool::ListServices);
+    }
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    let sub = parts[0].to_ascii_lowercase();
+    match sub.as_str() {
+        "list" => {
+            if parts.len() != 1 {
+                return Err("usage: !svc [list]".to_string());
+            }
+            Ok(SysAdminTool::ListServices)
+        }
+        "start" | "stop" | "restart" => {
+            if parts.len() != 2 {
+                return Err(format!("usage: !svc {sub} <service>"));
+            }
+            let action = match sub.as_str() {
+                "start" => ServiceAction::Start,
+                "stop" => ServiceAction::Stop,
+                _ => ServiceAction::Restart,
+            };
+            Ok(SysAdminTool::ControlService {
+                service: parts[1].to_string(),
+                action,
+            })
+        }
+        "add" => {
+            if parts.len() < 3 {
+                return Err(
+                    "usage: !svc add <service> <binary> [--port <p>] [-- <args...>]".to_string(),
+                );
+            }
+            let service = parts[1].to_string();
+            let binary = parts[2].to_string();
+            let mut port: Option<u16> = None;
+            let mut args: Vec<String> = Vec::new();
+            let mut idx = 3;
+            while idx < parts.len() {
+                let tok = parts[idx];
+                if tok == "--" {
+                    args.extend(parts[idx + 1..].iter().map(|s| (*s).to_string()));
+                    break;
+                } else if tok == "--port" {
+                    let Some(&p_str) = parts.get(idx + 1) else {
+                        return Err(
+                            "usage: !svc add <service> <binary> [--port <p>] [-- <args...>]"
+                                .to_string(),
+                        );
+                    };
+                    let p = p_str
+                        .parse::<u16>()
+                        .map_err(|_| format!("invalid port '{p_str}' for !svc add"))?;
+                    port = Some(p);
+                    idx += 2;
+                } else if let Some(p_str) = tok.strip_prefix("--port=") {
+                    let p = p_str
+                        .parse::<u16>()
+                        .map_err(|_| format!("invalid port '{p_str}' for !svc add"))?;
+                    port = Some(p);
+                    idx += 1;
+                } else {
+                    args.push(tok.to_string());
+                    idx += 1;
+                }
+            }
+            Ok(SysAdminTool::UpsertService {
+                service,
+                binary,
+                args,
+                port,
+            })
+        }
+        other => Err(format!(
+            "unknown !svc subcommand '{other}' (expected list, start, stop, restart, or add)"
+        )),
+    }
+}
+
+fn parse_logs(rest: &str) -> Result<SysAdminTool, String> {
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.is_empty() || parts.len() > 2 {
+        return Err("usage: !logs <service> [lines]".to_string());
+    }
+    let service = parts[0].to_string();
+    let lines = if let Some(lines_str) = parts.get(1) {
+        let n = lines_str
+            .parse::<usize>()
+            .map_err(|_| format!("invalid line count '{lines_str}' for !logs"))?;
+        if n == 0 {
+            return Err("invalid line count for !logs: must be >= 1".to_string());
+        }
+        Some(n)
+    } else {
+        None
+    };
+    Ok(SysAdminTool::ReadServiceLogs { service, lines })
+}
+
+fn parse_run(rest: &str) -> Result<SysAdminTool, String> {
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    let Some(&binary) = parts.first() else {
+        return Err("usage: !run <binary> [args...]".to_string());
+    };
+    let args = parts[1..].iter().map(|s| (*s).to_string()).collect();
+    Ok(SysAdminTool::RunPackageBinary {
+        binary: binary.to_string(),
+        args,
+    })
+}
+
+fn parse_cat(rest: &str) -> Result<SysAdminTool, String> {
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() != 1 {
+        return Err("usage: !cat <file_path>".to_string());
+    }
+    Ok(SysAdminTool::ReadConfigFile {
+        file_path: parts[0].to_string(),
+    })
+}
+
+fn parse_write(rest: &str) -> Result<SysAdminTool, String> {
+    let Some((file_path, raw_content)) = rest.split_once(char::is_whitespace) else {
+        return Err("usage: !write <file_path> <content>".to_string());
+    };
+    let content = raw_content.trim_start();
+    if file_path.is_empty() || content.is_empty() {
+        return Err("usage: !write <file_path> <content>".to_string());
+    }
+    Ok(SysAdminTool::WriteManagedFile {
+        file_path: file_path.to_string(),
+        content: content.to_string(),
+    })
+}
+
 fn parse_chaos(rest: &str) -> Result<ChaosKind, String> {
     let parts: Vec<&str> = rest.split_whitespace().collect();
     let Some(&kind) = parts.first() else {
@@ -267,7 +463,7 @@ fn parse_chaos(rest: &str) -> Result<ChaosKind, String> {
                     .parse::<usize>()
                     .map_err(|_| format!("invalid megabytes '{mb_str}'"))?;
                 if mb == 0 || mb > 2048 {
-                    return Err("!chaos memhog megabytes must be in 1..=2048".to_string());
+                    return Err("invalid !chaos memhog megabytes: must be in 1..=2048".to_string());
                 }
                 mb
             } else {
@@ -499,6 +695,128 @@ mod tests {
     }
 
     #[test]
+    fn parses_pkg_svc_logs_run_cat_write_history_and_clear() {
+        assert!(help_text().contains("Tier-0"));
+
+        assert_eq!(
+            parse_tier0_command("!pkg search darkhttpd"),
+            Some(Ok(Tier0Command::Tool(SysAdminTool::SearchPackages {
+                query: "darkhttpd".into()
+            })))
+        );
+        assert_eq!(
+            parse_tier0_command("!pkg list"),
+            Some(Ok(Tier0Command::Tool(SysAdminTool::ListInstalledPackages)))
+        );
+        assert_eq!(
+            parse_tier0_command("!pkg install caddy"),
+            Some(Ok(Tier0Command::Tool(SysAdminTool::InstallPackage {
+                name: "caddy".into()
+            })))
+        );
+        assert_eq!(
+            parse_tier0_command("!pkg remove caddy"),
+            Some(Ok(Tier0Command::Tool(SysAdminTool::RemovePackage {
+                name: "caddy".into()
+            })))
+        );
+
+        assert_eq!(
+            parse_tier0_command("!svc"),
+            Some(Ok(Tier0Command::Tool(SysAdminTool::ListServices)))
+        );
+        assert_eq!(
+            parse_tier0_command("!svc list"),
+            Some(Ok(Tier0Command::Tool(SysAdminTool::ListServices)))
+        );
+        assert_eq!(
+            parse_tier0_command("!svc start web"),
+            Some(Ok(Tier0Command::Tool(SysAdminTool::ControlService {
+                service: "web".into(),
+                action: ServiceAction::Start
+            })))
+        );
+        assert_eq!(
+            parse_tier0_command("!svc stop web"),
+            Some(Ok(Tier0Command::Tool(SysAdminTool::ControlService {
+                service: "web".into(),
+                action: ServiceAction::Stop
+            })))
+        );
+        assert_eq!(
+            parse_tier0_command("!svc restart web"),
+            Some(Ok(Tier0Command::Tool(SysAdminTool::ControlService {
+                service: "web".into(),
+                action: ServiceAction::Restart
+            })))
+        );
+        assert_eq!(
+            parse_tier0_command("!svc add web darkhttpd --port 8080 -- /var/www --port 8080"),
+            Some(Ok(Tier0Command::Tool(SysAdminTool::UpsertService {
+                service: "web".into(),
+                binary: "darkhttpd".into(),
+                args: vec!["/var/www".into(), "--port".into(), "8080".into()],
+                port: Some(8080),
+            })))
+        );
+        assert_eq!(
+            parse_tier0_command("!svc add redis redis-server"),
+            Some(Ok(Tier0Command::Tool(SysAdminTool::UpsertService {
+                service: "redis".into(),
+                binary: "redis-server".into(),
+                args: vec![],
+                port: None,
+            })))
+        );
+
+        assert_eq!(
+            parse_tier0_command("!logs web"),
+            Some(Ok(Tier0Command::Tool(SysAdminTool::ReadServiceLogs {
+                service: "web".into(),
+                lines: None
+            })))
+        );
+        assert_eq!(
+            parse_tier0_command("!logs web 25"),
+            Some(Ok(Tier0Command::Tool(SysAdminTool::ReadServiceLogs {
+                service: "web".into(),
+                lines: Some(25)
+            })))
+        );
+
+        assert_eq!(
+            parse_tier0_command("!run curl -I http://127.0.0.1:8080"),
+            Some(Ok(Tier0Command::Tool(SysAdminTool::RunPackageBinary {
+                binary: "curl".into(),
+                args: vec!["-I".into(), "http://127.0.0.1:8080".into()],
+            })))
+        );
+
+        assert_eq!(
+            parse_tier0_command("!cat /var/www/index.html"),
+            Some(Ok(Tier0Command::Tool(SysAdminTool::ReadConfigFile {
+                file_path: "/var/www/index.html".into(),
+            })))
+        );
+        assert_eq!(
+            parse_tier0_command("!write /var/www/index.html <h1>Hello svc0-os</h1>"),
+            Some(Ok(Tier0Command::Tool(SysAdminTool::WriteManagedFile {
+                file_path: "/var/www/index.html".into(),
+                content: "<h1>Hello svc0-os</h1>".into(),
+            })))
+        );
+
+        assert_eq!(
+            parse_tier0_command("!history"),
+            Some(Ok(Tier0Command::History))
+        );
+        assert_eq!(
+            parse_tier0_command("!clear"),
+            Some(Ok(Tier0Command::Clear))
+        );
+    }
+
+    #[test]
     fn rejects_malformed_tier0_commands() {
         assert!(matches!(parse_tier0_command("!unknown"), Some(Err(_))));
         assert!(matches!(parse_tier0_command("!ps 0"), Some(Err(_))));
@@ -516,5 +834,24 @@ mod tests {
         assert!(matches!(parse_tier0_command("!chaos memhog 0"), Some(Err(_))));
         assert!(matches!(parse_tier0_command("!auto maybe"), Some(Err(_))));
         assert!(matches!(parse_tier0_command("!ping extra"), Some(Err(_))));
+        assert!(matches!(parse_tier0_command("!pkg"), Some(Err(_))));
+        assert!(matches!(parse_tier0_command("!pkg search"), Some(Err(_))));
+        assert!(matches!(parse_tier0_command("!pkg install"), Some(Err(_))));
+        assert!(matches!(parse_tier0_command("!pkg remove"), Some(Err(_))));
+        assert!(matches!(parse_tier0_command("!pkg upgrade foo"), Some(Err(_))));
+        assert!(matches!(parse_tier0_command("!svc start"), Some(Err(_))));
+        assert!(matches!(parse_tier0_command("!svc add onlyone"), Some(Err(_))));
+        assert!(matches!(
+            parse_tier0_command("!svc add web darkhttpd --port notanum"),
+            Some(Err(_))
+        ));
+        assert!(matches!(parse_tier0_command("!logs"), Some(Err(_))));
+        assert!(matches!(parse_tier0_command("!logs web 0"), Some(Err(_))));
+        assert!(matches!(parse_tier0_command("!run"), Some(Err(_))));
+        assert!(matches!(parse_tier0_command("!cat"), Some(Err(_))));
+        assert!(matches!(parse_tier0_command("!cat a b"), Some(Err(_))));
+        assert!(matches!(parse_tier0_command("!write /etc/app.conf"), Some(Err(_))));
+        assert!(matches!(parse_tier0_command("!history extra"), Some(Err(_))));
+        assert!(matches!(parse_tier0_command("!clear extra"), Some(Err(_))));
     }
 }

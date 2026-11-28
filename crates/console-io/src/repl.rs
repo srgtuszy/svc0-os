@@ -1,15 +1,23 @@
 //! Unified stateful REPL engine shared by raw UART and embedded SSH2 consoles.
 
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Instant;
 
 use abi_contract::{
-    GuardedExecutionOutcome, LlmConstrainedEngine, ReflexController, SysAdminTool,
-    SyscallExecutor, SystemControl,
+    AgentDecision, ConversationTurn, GuardedExecutionOutcome, KernelEvent, LlmConstrainedEngine,
+    ReflexController, SysAdminTool, SyscallExecutor, SystemControl, TurnRole,
 };
 
 use crate::tier0::{help_text, parse_tier0_command, AutoModeAction, Tier0Command};
+
+/// Maximum number of [`ConversationTurn`] entries retained per REPL session.
+pub const MAX_HISTORY_TURNS: usize = 24;
+
+/// Maximum number of tool-selection steps in a single Tier-1 ReAct turn before forcing
+/// an English summary reply.
+pub const MAX_REACT_STEPS: usize = 4;
 
 /// Shared subsystem handles backing all active UART and SSH console sessions.
 pub struct ConsoleContext {
@@ -43,6 +51,16 @@ pub struct ReplOutcome {
     pub should_exit: bool,
 }
 
+fn is_tier0_timing_header(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("[tier0] ") else {
+        return false;
+    };
+    let Some(num) = rest.strip_suffix(" us") else {
+        return false;
+    };
+    !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())
+}
+
 impl ReplOutcome {
     fn text(output: impl Into<String>) -> Self {
         Self {
@@ -66,21 +84,26 @@ impl ReplOutcome {
                 || line.starts_with("[gemma] error:")
                 || line.starts_with("[chaos] error:")
                 || line.starts_with("[svc0] shutdown error:")
-                || line.starts_with("[tier0] unknown ")
-                || line.starts_with("[tier0] usage:")
-                || line.starts_with("[tier0] invalid ")
-                || line.starts_with("[tier0] unsupported ")
+                || (line.starts_with("[tier0] ") && !is_tier0_timing_header(line))
         });
         u32::from(failed)
     }
 }
 
-/// Stateful per-connection REPL session tracking pending `[y/N]` destructive confirmations
-/// and per-session `!auto` approval mode (`false` by default).
+#[derive(Debug, Clone)]
+struct PendingConfirmation {
+    tool: SysAdminTool,
+    /// Present when the pending confirmation originated from a Tier-1 conversational turn.
+    tier1_tool_json: Option<String>,
+}
+
+/// Stateful per-connection REPL session tracking pending `[y/N]` destructive confirmations,
+/// per-session `!auto` approval mode (`false` by default), and rolling conversation history.
 pub struct ReplSession {
     ctx: Arc<ConsoleContext>,
-    pending_confirmation: Option<SysAdminTool>,
+    pending_confirmation: Option<PendingConfirmation>,
     auto_approve: bool,
+    history: VecDeque<ConversationTurn>,
 }
 
 impl ReplSession {
@@ -89,6 +112,7 @@ impl ReplSession {
             ctx,
             pending_confirmation: None,
             auto_approve: false,
+            history: VecDeque::with_capacity(MAX_HISTORY_TURNS),
         }
     }
 
@@ -114,6 +138,16 @@ impl ReplSession {
         self.pending_confirmation.is_some()
     }
 
+    /// Return a snapshot of the session's bounded rolling [`ConversationTurn`] history.
+    pub fn history(&self) -> Vec<ConversationTurn> {
+        self.history.iter().cloned().collect()
+    }
+
+    /// Clear all stored [`ConversationTurn`] entries in this session.
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+    }
+
     pub fn prompt(&self) -> &'static str {
         if self.pending_confirmation.is_some() {
             "svc0 [y/N]# "
@@ -122,24 +156,41 @@ impl ReplSession {
         }
     }
 
-    /// Process a single line of input through pending confirmation, Tier-0 `!` fast path,
-    /// or Tier-1 constrained Gemma inference.
+    /// Process a single line of input without incremental streaming callbacks.
     pub fn handle_line(&mut self, line: &str) -> ReplOutcome {
+        self.handle_line_streaming(line, |_| {})
+    }
+
+    /// Process a single line of input through pending confirmation, Tier-0 `!` fast path,
+    /// or the multi-step Tier-1 ReAct loop, invoking `on_stream` live for each output chunk.
+    pub fn handle_line_streaming<F: FnMut(&str)>(
+        &mut self,
+        line: &str,
+        mut on_stream: F,
+    ) -> ReplOutcome {
         let trimmed = line.trim();
 
-        if let Some(pending_tool) = self.pending_confirmation.take() {
+        if let Some(pending) = self.pending_confirmation.take() {
             if trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes") {
-                let outcome = self.ctx.reflex.execute_guarded(
-                    &pending_tool,
-                    self.ctx.syscall_executor.as_ref(),
-                    true,
-                );
-                return ReplOutcome::text(self.format_guarded_outcome(outcome));
+                return self.confirm_pending_tool(pending, &mut on_stream);
             }
-            return ReplOutcome::text(format!(
-                "[safety] cancelled pending {}\n",
-                pending_tool.name()
-            ));
+            if let Some(tool_json) = pending.tier1_tool_json {
+                self.push_turn(ConversationTurn {
+                    role: TurnRole::ToolCall,
+                    content: tool_json,
+                });
+                self.push_turn(ConversationTurn {
+                    role: TurnRole::ToolResult,
+                    content: format!("cancelled by operator: {}", pending.tool.name()),
+                });
+                self.push_turn(ConversationTurn {
+                    role: TurnRole::Assistant,
+                    content: format!("Cancelled pending {}.", pending.tool.name()),
+                });
+            }
+            let msg = format!("[safety] cancelled pending {}\n", pending.tool.name());
+            on_stream(&msg);
+            return ReplOutcome::text(msg);
         }
 
         if trimmed.is_empty() {
@@ -147,10 +198,94 @@ impl ReplSession {
         }
 
         if let Some(parsed) = parse_tier0_command(trimmed) {
-            return self.handle_tier0(parsed);
+            let outcome = self.handle_tier0(parsed);
+            if !outcome.output.is_empty() {
+                on_stream(&outcome.output);
+            }
+            return outcome;
         }
 
-        self.handle_tier1(trimmed)
+        self.handle_tier1_streaming(trimmed, &mut on_stream)
+    }
+
+    fn confirm_pending_tool<F: FnMut(&str)>(
+        &mut self,
+        pending: PendingConfirmation,
+        on_stream: &mut F,
+    ) -> ReplOutcome {
+        let outcome = self.ctx.reflex.execute_guarded(
+            &pending.tool,
+            self.ctx.syscall_executor.as_ref(),
+            true,
+        );
+
+        let Some(tool_json) = pending.tier1_tool_json else {
+            let text = self.format_guarded_outcome(outcome, None);
+            if !text.is_empty() {
+                on_stream(&text);
+            }
+            return ReplOutcome::text(text);
+        };
+
+        let mut out = String::new();
+        match outcome {
+            GuardedExecutionOutcome::Executed(res) => {
+                let rendered = res.to_string();
+                emit(&mut out, on_stream, &rendered);
+                self.push_turn(ConversationTurn {
+                    role: TurnRole::ToolCall,
+                    content: tool_json,
+                });
+                self.push_turn(ConversationTurn {
+                    role: TurnRole::ToolResult,
+                    content: res.concise_summary(),
+                });
+                let events = self.ctx.reflex.recent_events(5);
+                self.append_streamed_reply(&events, &mut out, on_stream);
+            }
+            GuardedExecutionOutcome::RolledBack {
+                attempted,
+                probe_error,
+                restored_summary,
+            } => {
+                let rendered = format!(
+                    "{attempted}[rollback] {} health probe failed ({probe_error}) -> reverted: {restored_summary}\n",
+                    attempted.tool_name
+                );
+                emit(&mut out, on_stream, &rendered);
+                self.push_turn(ConversationTurn {
+                    role: TurnRole::ToolCall,
+                    content: tool_json,
+                });
+                self.push_turn(ConversationTurn {
+                    role: TurnRole::ToolResult,
+                    content: format!("rolled back ({probe_error}) -> {restored_summary}"),
+                });
+                let events = self.ctx.reflex.recent_events(5);
+                self.append_streamed_reply(&events, &mut out, on_stream);
+            }
+            GuardedExecutionOutcome::Rejected(reason) => {
+                let rendered = format!("[rejected] {}: {reason}\n", pending.tool.name());
+                emit(&mut out, on_stream, &rendered);
+                self.push_turn(ConversationTurn {
+                    role: TurnRole::ToolCall,
+                    content: tool_json,
+                });
+                self.push_turn(ConversationTurn {
+                    role: TurnRole::ToolResult,
+                    content: format!("rejected: {reason}"),
+                });
+            }
+            GuardedExecutionOutcome::ConfirmationRequired { tool, prompt } => {
+                self.pending_confirmation = Some(PendingConfirmation {
+                    tool,
+                    tier1_tool_json: Some(tool_json),
+                });
+                let rendered = format!("[safety] {prompt}\n");
+                emit(&mut out, on_stream, &rendered);
+            }
+        }
+        ReplOutcome::text(out)
     }
 
     fn handle_tier0(&mut self, parsed: Result<Tier0Command, String>) -> ReplOutcome {
@@ -208,6 +343,27 @@ impl ReplSession {
                     info.system_kv_tokens
                 ))
             }
+            Tier0Command::History => {
+                if self.history.is_empty() {
+                    return ReplOutcome::text("[history] (empty)\n");
+                }
+                let mut out = format!("[history] {} turn(s):\n", self.history.len());
+                for (idx, turn) in self.history.iter().enumerate() {
+                    let role = match turn.role {
+                        TurnRole::User => "user",
+                        TurnRole::ToolCall => "tool_call",
+                        TurnRole::ToolResult => "tool_result",
+                        TurnRole::Assistant => "assistant",
+                    };
+                    let _ = writeln!(out, "  {}. [{}] {}", idx + 1, role, turn.content);
+                }
+                ReplOutcome::text(out)
+            }
+            Tier0Command::Clear => {
+                let count = self.history.len();
+                self.clear_history();
+                ReplOutcome::text(format!("[history] cleared ({count} turn(s) removed)\n"))
+            }
             Tier0Command::Shutdown(mode) => {
                 match self.ctx.system_control.request_shutdown(mode) {
                     Ok(()) => ReplOutcome::exit(format!(
@@ -224,35 +380,242 @@ impl ReplSession {
                     auto,
                 );
                 let elapsed_us = started.elapsed().as_micros();
-                let body = self.format_guarded_outcome(outcome);
+                let body = self.format_guarded_outcome(outcome, None);
                 ReplOutcome::text(format!("[tier0] {elapsed_us} us\n{body}"))
             }
         }
     }
 
-    fn handle_tier1(&mut self, input: &str) -> ReplOutcome {
+    fn handle_tier1_streaming<F: FnMut(&str)>(
+        &mut self,
+        input: &str,
+        on_stream: &mut F,
+    ) -> ReplOutcome {
         let events = self.ctx.reflex.recent_events(5);
-        let inf = match self.ctx.llm_engine.infer_tool(input, &events) {
-            Ok(outcome) => outcome,
-            Err(err) => return ReplOutcome::text(format!("[gemma] error: {err}\n")),
-        };
+        self.push_turn(ConversationTurn {
+            role: TurnRole::User,
+            content: input.to_string(),
+        });
 
-        let mut out = format!(
-            "[gemma] {} ({} tok, {} ms, {:.1} tok/s)\n",
-            inf.raw_json, inf.generated_tokens, inf.elapsed_ms, inf.tokens_per_sec
-        );
+        let mut out = String::new();
 
-        let auto = self.auto_approve;
-        let guarded = self.ctx.reflex.execute_guarded(
-            &inf.tool,
-            self.ctx.syscall_executor.as_ref(),
-            auto,
-        );
-        out.push_str(&self.format_guarded_outcome(guarded));
+        for step in 0..MAX_REACT_STEPS {
+            let history_vec: Vec<ConversationTurn> = self.history.iter().cloned().collect();
+            let step_out = match self
+                .ctx
+                .llm_engine
+                .infer_agent_step(&history_vec, &events, step)
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    if step == 0
+                        && self
+                            .history
+                            .back()
+                            .is_some_and(|t| t.role == TurnRole::User)
+                    {
+                        self.history.pop_back();
+                    }
+                    let msg = format!("[gemma] error: {err}\n");
+                    emit(&mut out, on_stream, &msg);
+                    return ReplOutcome::text(out);
+                }
+            };
+
+            match step_out.decision {
+                AgentDecision::Reply => break,
+                AgentDecision::Tool { tool } => {
+                    let tool_json =
+                        serde_json::to_string(&tool).unwrap_or(step_out.raw_json);
+                    let header = format!(
+                        "[gemma] {tool_json} ({} tok, {} ms, {:.1} tok/s)\n",
+                        step_out.generated_tokens,
+                        step_out.elapsed_ms,
+                        step_out.tokens_per_sec
+                    );
+                    emit(&mut out, on_stream, &header);
+
+                    let auto = self.auto_approve;
+                    let guarded = self.ctx.reflex.execute_guarded(
+                        &tool,
+                        self.ctx.syscall_executor.as_ref(),
+                        auto,
+                    );
+
+                    match guarded {
+                        GuardedExecutionOutcome::ConfirmationRequired {
+                            tool: pending_tool,
+                            prompt,
+                        } => {
+                            self.pending_confirmation = Some(PendingConfirmation {
+                                tool: pending_tool,
+                                tier1_tool_json: Some(tool_json),
+                            });
+                            let safety = format!("[safety] {prompt}\n");
+                            emit(&mut out, on_stream, &safety);
+                            return ReplOutcome::text(out);
+                        }
+                        GuardedExecutionOutcome::Rejected(reason) => {
+                            let rej = format!("[rejected] {}: {reason}\n", tool.name());
+                            emit(&mut out, on_stream, &rej);
+                            self.push_turn(ConversationTurn {
+                                role: TurnRole::ToolCall,
+                                content: tool_json,
+                            });
+                            self.push_turn(ConversationTurn {
+                                role: TurnRole::ToolResult,
+                                content: format!("rejected: {reason}"),
+                            });
+                            return ReplOutcome::text(out);
+                        }
+                        GuardedExecutionOutcome::Executed(res) => {
+                            let rendered = res.to_string();
+                            emit(&mut out, on_stream, &rendered);
+                            let ok = res.ok;
+                            self.push_turn(ConversationTurn {
+                                role: TurnRole::ToolCall,
+                                content: tool_json,
+                            });
+                            self.push_turn(ConversationTurn {
+                                role: TurnRole::ToolResult,
+                                content: res.concise_summary(),
+                            });
+                            if !ok {
+                                break;
+                            }
+                        }
+                        GuardedExecutionOutcome::RolledBack {
+                            attempted,
+                            probe_error,
+                            restored_summary,
+                        } => {
+                            let rendered = format!(
+                                "{attempted}[rollback] {} health probe failed ({probe_error}) -> reverted: {restored_summary}\n",
+                                attempted.tool_name
+                            );
+                            emit(&mut out, on_stream, &rendered);
+                            self.push_turn(ConversationTurn {
+                                role: TurnRole::ToolCall,
+                                content: tool_json,
+                            });
+                            self.push_turn(ConversationTurn {
+                                role: TurnRole::ToolResult,
+                                content: format!(
+                                    "rolled back ({probe_error}) -> {restored_summary}"
+                                ),
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.append_streamed_reply(&events, &mut out, on_stream);
         ReplOutcome::text(out)
     }
 
-    fn format_guarded_outcome(&mut self, outcome: GuardedExecutionOutcome) -> String {
+    fn append_streamed_reply<F: FnMut(&str)>(
+        &mut self,
+        events: &[KernelEvent],
+        out: &mut String,
+        on_stream: &mut F,
+    ) {
+        let history_vec: Vec<ConversationTurn> = self.history.iter().cloned().collect();
+        emit(out, on_stream, "[reply] ");
+        let mut streamed_text = String::new();
+
+        match self.ctx.llm_engine.stream_english_reply(
+            &history_vec,
+            events,
+            &mut |chunk| {
+                if !chunk.is_empty() {
+                    out.push_str(chunk);
+                    on_stream(chunk);
+                    streamed_text.push_str(chunk);
+                }
+            },
+        ) {
+            Ok(returned) => {
+                let reply_text = if streamed_text.is_empty() && !returned.is_empty() {
+                    emit(out, on_stream, &returned);
+                    returned
+                } else {
+                    streamed_text
+                };
+                if !reply_text.ends_with('\n') {
+                    emit(out, on_stream, "\n");
+                }
+                self.push_turn(ConversationTurn {
+                    role: TurnRole::Assistant,
+                    content: reply_text.trim_end_matches('\n').to_string(),
+                });
+            }
+            Err(err) => {
+                if streamed_text.is_empty() {
+                    let fallback = self.fallback_summary_or_error(&err);
+                    emit(out, on_stream, &fallback);
+                    emit(out, on_stream, "\n");
+                    self.push_turn(ConversationTurn {
+                        role: TurnRole::Assistant,
+                        content: fallback,
+                    });
+                } else {
+                    if !streamed_text.ends_with('\n') {
+                        emit(out, on_stream, "\n");
+                    }
+                    self.push_turn(ConversationTurn {
+                        role: TurnRole::Assistant,
+                        content: streamed_text.trim_end_matches('\n').to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn fallback_summary_or_error(&self, err: &str) -> String {
+        let mut summaries = Vec::new();
+        for turn in self.history.iter().rev() {
+            match turn.role {
+                TurnRole::ToolResult => summaries.push(turn.content.as_str()),
+                TurnRole::User => break,
+                _ => {}
+            }
+        }
+        summaries.reverse();
+        if summaries.is_empty() {
+            format!("(reply synthesis unavailable: {err})")
+        } else {
+            format!("Done — {}.", summaries.join("; "))
+        }
+    }
+
+    fn push_turn(&mut self, turn: ConversationTurn) {
+        self.history.push_back(turn);
+        self.trim_history();
+    }
+
+    fn trim_history(&mut self) {
+        while self.history.len() > MAX_HISTORY_TURNS {
+            self.history.pop_front();
+            while self
+                .history
+                .front()
+                .is_some_and(|front| front.role != TurnRole::User)
+            {
+                if !self.history.iter().any(|t| t.role == TurnRole::User) {
+                    break;
+                }
+                self.history.pop_front();
+            }
+        }
+    }
+
+    fn format_guarded_outcome(
+        &mut self,
+        outcome: GuardedExecutionOutcome,
+        tier1_tool_json: Option<String>,
+    ) -> String {
         match outcome {
             GuardedExecutionOutcome::Executed(res) => res.to_string(),
             GuardedExecutionOutcome::RolledBack {
@@ -266,7 +629,10 @@ impl ReplSession {
                 )
             }
             GuardedExecutionOutcome::ConfirmationRequired { tool, prompt } => {
-                self.pending_confirmation = Some(tool);
+                self.pending_confirmation = Some(PendingConfirmation {
+                    tool,
+                    tier1_tool_json,
+                });
                 format!("[safety] {prompt}\n")
             }
             GuardedExecutionOutcome::Rejected(reason) => {
@@ -274,6 +640,11 @@ impl ReplSession {
             }
         }
     }
+}
+
+fn emit<F: FnMut(&str)>(out: &mut String, on_stream: &mut F, chunk: &str) {
+    out.push_str(chunk);
+    on_stream(chunk);
 }
 
 /// Read kernel uptime in milliseconds from `/proc/uptime` (returns `0` if unavailable).
@@ -538,8 +909,90 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::*;
     use super::*;
-    use abi_contract::{ChaosKind, RebootMode, SignalKind};
+    use abi_contract::{AgentStepOutcome, ChaosKind, ModelRuntimeInfo, RebootMode, SignalKind};
     use std::sync::atomic::Ordering;
+    use std::sync::Mutex;
+
+    struct ScriptedReActEngine {
+        steps: Mutex<VecDeque<AgentDecision>>,
+        reply_chunks: Vec<String>,
+        observed_histories: Mutex<Vec<Vec<ConversationTurn>>>,
+    }
+
+    impl ScriptedReActEngine {
+        fn new(steps: Vec<AgentDecision>, reply_chunks: Vec<&str>) -> Self {
+            Self {
+                steps: Mutex::new(steps.into_iter().collect()),
+                reply_chunks: reply_chunks.into_iter().map(str::to_string).collect(),
+                observed_histories: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl LlmConstrainedEngine for ScriptedReActEngine {
+        fn infer_tool(
+            &self,
+            _user_prompt: &str,
+            _recent_events: &[KernelEvent],
+        ) -> Result<abi_contract::LlmInferenceOutcome, String> {
+            unreachable!("ReAct loop calls infer_agent_step")
+        }
+
+        fn infer_agent_step(
+            &self,
+            history: &[ConversationTurn],
+            _recent_events: &[KernelEvent],
+            _step_index: usize,
+        ) -> Result<AgentStepOutcome, String> {
+            self.observed_histories
+                .lock()
+                .unwrap()
+                .push(history.to_vec());
+            let decision = self
+                .steps
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(AgentDecision::Reply);
+            let raw_json = serde_json::to_string(&decision).unwrap();
+            Ok(AgentStepOutcome {
+                raw_json,
+                decision,
+                generated_tokens: 12,
+                elapsed_ms: 30,
+                tokens_per_sec: 400.0,
+            })
+        }
+
+        fn stream_english_reply(
+            &self,
+            history: &[ConversationTurn],
+            _recent_events: &[KernelEvent],
+            on_token: &mut dyn FnMut(&str),
+        ) -> Result<String, String> {
+            self.observed_histories
+                .lock()
+                .unwrap()
+                .push(history.to_vec());
+            let mut full = String::new();
+            for chunk in &self.reply_chunks {
+                on_token(chunk);
+                full.push_str(chunk);
+            }
+            Ok(full)
+        }
+
+        fn model_info(&self) -> ModelRuntimeInfo {
+            ModelRuntimeInfo {
+                loaded: true,
+                arch: "gemma4".into(),
+                model_path: "/models/gemma4-e2b.gguf".into(),
+                quantized_format: "Q4_0".into(),
+                pinned_idle_cpus: vec![0, 1],
+                system_kv_tokens: 120,
+            }
+        }
+    }
 
     #[test]
     fn ping_noshell_model_events_chaos_and_shutdown() {
@@ -668,11 +1121,12 @@ mod tests {
         assert!(rb.output.contains("gateway unreachable"));
         assert!(rb.output.contains("eth0 restored UP mtu 1500"));
 
-        // Tier-1 plain-English query invokes LLM engine and executes ReadOnly tool
+        // Tier-1 plain-English query invokes LLM engine, executes ReadOnly tool, and appends [reply]
         let t1 = repl.handle_line("what is eating RAM?");
         assert!(t1.output.contains("[gemma] "));
         assert!(t1.output.contains("9 tok, 45 ms, 200.0 tok/s"));
         assert!(t1.output.contains("[ok] get_memory_stats"));
+        assert!(t1.output.contains("[reply] "));
     }
 
     #[test]
@@ -686,12 +1140,253 @@ mod tests {
         let step1 = repl.handle_line("kill the runaway hog");
         assert!(step1.output.contains("[gemma]"));
         assert!(step1.output.contains("[safety]"));
+        assert!(!step1.output.contains("[reply]"));
         assert!(repl.has_pending_confirmation());
         assert!(exec.executed.lock().unwrap().is_empty());
 
         let step2 = repl.handle_line("yes");
         assert!(!repl.has_pending_confirmation());
         assert!(step2.output.contains("[ok] kill_process"));
+        assert!(step2.output.contains("[reply] "));
         assert_eq!(exec.executed.lock().unwrap().len(), 1);
+        assert!(repl
+            .history()
+            .iter()
+            .any(|t| t.role == TurnRole::ToolResult && t.content.contains("kill_process")));
+    }
+
+    #[test]
+    fn multistep_react_tool1_tool2_reply_streams_tokens_live() {
+        let exec = Arc::new(MockSyscallExecutor::new());
+        let llm = Arc::new(ScriptedReActEngine::new(
+            vec![
+                AgentDecision::Tool {
+                    tool: SysAdminTool::InstallPackage {
+                        name: "darkhttpd".into(),
+                    },
+                },
+                AgentDecision::Tool {
+                    tool: SysAdminTool::UpsertService {
+                        service: "web".into(),
+                        binary: "darkhttpd".into(),
+                        args: vec!["/var/www".into(), "--port".into(), "8080".into()],
+                        port: Some(8080),
+                    },
+                },
+                AgentDecision::Reply,
+            ],
+            vec!["Installed ", "darkhttpd ", "and started ", "web on :8080."],
+        ));
+        let reflex = Arc::new(MockReflexController::new());
+        let sys = Arc::new(MockSystemControl::new());
+        let ctx = Arc::new(ConsoleContext::new(exec.clone(), llm.clone(), reflex, sys));
+        let mut repl = ReplSession::new(ctx);
+
+        let mut streamed_chunks = Vec::new();
+        let outcome = repl.handle_line_streaming(
+            "install darkhttpd and serve /var/www on port 8080",
+            |chunk| streamed_chunks.push(chunk.to_string()),
+        );
+
+        assert_eq!(outcome.exit_code(), 0);
+        assert_eq!(streamed_chunks.concat(), outcome.output);
+        assert!(streamed_chunks.iter().any(|c| c == "[reply] "));
+        assert!(streamed_chunks.iter().any(|c| c == "Installed "));
+        assert!(streamed_chunks.iter().any(|c| c == "web on :8080."));
+        assert!(outcome
+            .output
+            .contains("[reply] Installed darkhttpd and started web on :8080.\n"));
+
+        let executed = exec.executed.lock().unwrap();
+        assert_eq!(executed.len(), 2);
+        assert_eq!(
+            executed[0],
+            SysAdminTool::InstallPackage {
+                name: "darkhttpd".into()
+            }
+        );
+        assert!(matches!(executed[1], SysAdminTool::UpsertService { .. }));
+
+        let hist = repl.history();
+        assert_eq!(hist.len(), 6);
+        assert_eq!(hist[0].role, TurnRole::User);
+        assert_eq!(hist[1].role, TurnRole::ToolCall);
+        assert_eq!(hist[2].role, TurnRole::ToolResult);
+        assert_eq!(hist[3].role, TurnRole::ToolCall);
+        assert_eq!(hist[4].role, TurnRole::ToolResult);
+        assert_eq!(hist[5].role, TurnRole::Assistant);
+        assert_eq!(
+            hist[5].content,
+            "Installed darkhttpd and started web on :8080."
+        );
+    }
+
+    #[test]
+    fn conversation_history_retention_across_followup_turns_pruning_and_clear() {
+        // Build 8 user follow-up prompts; verify retention across turns, bounded pruning at
+        // MAX_HISTORY_TURNS (24) aligned cleanly on TurnRole::User, and !history / !clear.
+        let exec = Arc::new(MockSyscallExecutor::new());
+        let mut decisions = Vec::new();
+        for i in 0..8 {
+            if i % 2 == 0 {
+                // 2-entry turn: User + Assistant
+                decisions.push(AgentDecision::Reply);
+            } else {
+                // 4-entry turn: User + ToolCall + ToolResult + Assistant
+                decisions.push(AgentDecision::Tool {
+                    tool: SysAdminTool::GetMemoryStats,
+                });
+                decisions.push(AgentDecision::Reply);
+            }
+        }
+        let llm = Arc::new(ScriptedReActEngine::new(decisions, vec!["ok"]));
+        let reflex = Arc::new(MockReflexController::new());
+        let sys = Arc::new(MockSystemControl::new());
+        let ctx = Arc::new(ConsoleContext::new(exec, llm.clone(), reflex, sys));
+        let mut repl = ReplSession::new(ctx);
+
+        // 4 even turns * 2 + 4 odd turns * 4 = 8 + 16 = 24 ConversationTurn entries!
+        for turn_idx in 1..=8 {
+            let out = repl.handle_line(&format!("follow-up prompt #{turn_idx}"));
+            assert_eq!(out.exit_code(), 0);
+        }
+
+        let hist_after_8 = repl.history();
+        assert_eq!(hist_after_8.len(), 24);
+        assert_eq!(hist_after_8[0].role, TurnRole::User);
+        assert_eq!(hist_after_8[0].content, "follow-up prompt #1");
+        assert_eq!(
+            hist_after_8.iter().filter(|t| t.role == TurnRole::User).count(),
+            8
+        );
+
+        // Verify the LLM engine observed prior turns in its history slice on prompt #8
+        let observed = llm.observed_histories.lock().unwrap();
+        let last_seen = observed.last().unwrap();
+        assert!(last_seen.iter().any(|t| t.content == "follow-up prompt #1"));
+        assert!(last_seen.iter().any(|t| t.content == "follow-up prompt #8"));
+        drop(observed);
+
+        // Push one more turn (#9): oldest turn (#1) must be pruned cleanly at TurnRole::User!
+        let _ = repl.handle_line("follow-up prompt #9");
+        let pruned = repl.history();
+        assert!(pruned.len() <= MAX_HISTORY_TURNS);
+        assert_eq!(pruned[0].role, TurnRole::User);
+        assert_eq!(pruned[0].content, "follow-up prompt #2");
+
+        let hist_cmd = repl.handle_line("!history");
+        assert!(hist_cmd.output.contains("[history]"));
+        assert!(hist_cmd.output.contains("follow-up prompt #9"));
+
+        let clear_cmd = repl.handle_line("!clear");
+        assert!(clear_cmd.output.contains("[history] cleared"));
+        assert!(repl.history().is_empty());
+        assert_eq!(repl.handle_line("!history").output, "[history] (empty)\n");
+    }
+
+    #[test]
+    fn tier0_pkg_svc_logs_run_cat_write_dispatch_through_safety_gate() {
+        let (ctx, exec, _reflex, _sys) = make_test_context(SysAdminTool::GetMemoryStats);
+        let mut repl = ReplSession::new(ctx);
+
+        for cmd in [
+            "!pkg search darkhttpd",
+            "!pkg list",
+            "!pkg install darkhttpd",
+            "!svc",
+            "!svc list",
+            "!svc add web darkhttpd --port 8080 -- /var/www",
+            "!svc start web",
+            "!svc restart web",
+            "!logs web 10",
+            "!run git --version",
+            "!cat /var/www/index.html",
+            "!write /var/www/index.html <h1>ok</h1>",
+        ] {
+            let res = repl.handle_line(cmd);
+            assert_eq!(res.exit_code(), 0, "failed on {cmd}: {}", res.output);
+            assert!(res.output.contains("[ok]"), "missing [ok] on {cmd}: {}", res.output);
+        }
+        assert_eq!(exec.executed.lock().unwrap().len(), 12);
+
+        // Destructive Tier-0 shortcuts (!pkg remove, !svc stop) require [y/N] when !auto off
+        let rm = repl.handle_line("!pkg remove darkhttpd");
+        assert!(rm.output.contains("[safety]"));
+        assert!(repl.has_pending_confirmation());
+        let _ = repl.handle_line("n");
+
+        let stop = repl.handle_line("!svc stop web");
+        assert!(stop.output.contains("[safety]"));
+        assert!(repl.has_pending_confirmation());
+        let confirmed = repl.handle_line("y");
+        assert!(confirmed.output.contains("[ok] control_service"));
+    }
+
+    #[test]
+    fn react_loop_caps_at_max_steps_and_breaks_on_rollback() {
+        let exec = Arc::new(MockSyscallExecutor::new());
+        let llm = Arc::new(ScriptedReActEngine::new(
+            vec![
+                AgentDecision::Tool {
+                    tool: SysAdminTool::GetMemoryStats,
+                },
+                AgentDecision::Tool {
+                    tool: SysAdminTool::ListNetInterfaces,
+                },
+                AgentDecision::Tool {
+                    tool: SysAdminTool::GetPsiPressure,
+                },
+                AgentDecision::Tool {
+                    tool: SysAdminTool::ListServices,
+                },
+                // 5th tool must never run because MAX_REACT_STEPS == 4
+                AgentDecision::Tool {
+                    tool: SysAdminTool::GetHardwareTelemetry,
+                },
+            ],
+            vec!["Reached step cap cleanly."],
+        ));
+        let reflex = Arc::new(MockReflexController::new());
+        let sys = Arc::new(MockSystemControl::new());
+        let ctx = Arc::new(ConsoleContext::new(exec.clone(), llm, reflex.clone(), sys));
+        let mut repl = ReplSession::new(ctx);
+
+        let out = repl.handle_line("run full diagnostics");
+        assert_eq!(exec.executed.lock().unwrap().len(), MAX_REACT_STEPS);
+        assert!(out.output.contains("[reply] Reached step cap cleanly.\n"));
+
+        // Reversible rollback breaks out of ReAct loop early and explains in English
+        exec.executed.lock().unwrap().clear();
+        reflex
+            .force_rollback_on_reversible
+            .store(true, Ordering::Release);
+        let llm_rb = Arc::new(ScriptedReActEngine::new(
+            vec![
+                AgentDecision::Tool {
+                    tool: SysAdminTool::SetLinkState {
+                        iface: "eth0".into(),
+                        up: false,
+                        mtu: None,
+                    },
+                },
+                AgentDecision::Tool {
+                    tool: SysAdminTool::GetMemoryStats,
+                },
+            ],
+            vec!["Reverted eth0 link change after failed probe."],
+        ));
+        let ctx_rb = Arc::new(ConsoleContext::new(
+            exec.clone(),
+            llm_rb,
+            reflex,
+            Arc::new(MockSystemControl::new()),
+        ));
+        let mut repl_rb = ReplSession::new(ctx_rb);
+        let rb_out = repl_rb.handle_line("take eth0 down");
+        assert_eq!(exec.executed.lock().unwrap().len(), 1);
+        assert!(rb_out.output.contains("[rollback] set_link_state"));
+        assert!(rb_out
+            .output
+            .contains("[reply] Reverted eth0 link change after failed probe.\n"));
     }
 }

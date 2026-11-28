@@ -1,5 +1,5 @@
-//! Raw UART console runner (`/dev/ttyS0`, `/dev/ttyAMA0`, `/dev/console`) with live
-//! `[reflex]` kernel event interleaving.
+//! Raw UART console runner (`/dev/ttyS0`, `/dev/ttyAMA10`, `/dev/ttyAMA0`, `/dev/console`)
+//! with live `[reflex]` kernel event interleaving and token streaming.
 
 use std::fmt::Write as _;
 use std::io::{self, BufRead, Write};
@@ -18,6 +18,15 @@ use crate::repl::{read_uptime_ms, ConsoleContext, ReplSession};
 /// Maximum line length (in bytes) accepted on UART/SSH consoles before dropping
 /// the line to protect PID 1 memory against unbounded newline-free floods.
 pub const MAX_CONSOLE_LINE_BYTES: usize = 4096;
+
+/// Ordered Linux serial/console device nodes probed at boot (including `/dev/ttyAMA10`
+/// for the Raspberry Pi 5 RP1 debug UART).
+pub const SERIAL_CONSOLE_CANDIDATES: [&str; 4] = [
+    "/dev/ttyS0",
+    "/dev/ttyAMA10",
+    "/dev/ttyAMA0",
+    "/dev/console",
+];
 
 /// Input read from a bounded line reader.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,7 +123,7 @@ pub fn format_boot_banner(info: &BootBannerInfo) -> String {
     );
     let _ = writeln!(
         out,
-        " svc0-os v0.1.0 | Pure-Rust Bare-Kernel Syscall Agent OS"
+        " svc0-os v0.2.0 | Pure-Rust Conversational Agent OS"
     );
     let _ = writeln!(
         out,
@@ -142,13 +151,13 @@ pub fn format_boot_banner(info: &BootBannerInfo) -> String {
 
 /// Detect the first present Linux serial/console device node.
 pub fn detect_serial_device() -> Option<&'static str> {
-    ["/dev/ttyS0", "/dev/ttyAMA0", "/dev/console"]
+    SERIAL_CONSOLE_CANDIDATES
         .into_iter()
         .find(|path| Path::new(path).exists())
 }
 
 /// Ensure PID 1's stdio (FDs 0, 1, 2) are attached to a live console/UART if not
-/// already bound, trying `/dev/ttyS0`, `/dev/ttyAMA0`, and `/dev/console`.
+/// already bound, trying `/dev/ttyS0`, `/dev/ttyAMA10`, `/dev/ttyAMA0`, and `/dev/console`.
 pub fn ensure_console_stdio() -> Option<&'static str> {
     let stdin_ok = fcntl_getfd(stdin()).is_ok();
     let stdout_ok = fcntl_getfd(stdout()).is_ok();
@@ -159,7 +168,7 @@ pub fn ensure_console_stdio() -> Option<&'static str> {
         return None;
     }
 
-    for candidate in ["/dev/ttyS0", "/dev/ttyAMA0", "/dev/console"] {
+    for candidate in SERIAL_CONSOLE_CANDIDATES {
         if let Ok(fd) = open(
             candidate,
             OFlags::RDWR | OFlags::NOCTTY,
@@ -231,28 +240,54 @@ pub async fn run_uart_session<W: Write>(
                             || (trimmed.starts_with('!')
                                 && !matches!(
                                     trimmed.split_whitespace().next(),
-                                    Some("!gov" | "!link" | "!sysctl" | "!chaos" | "!prove-noshell" | "!reboot" | "!poweroff")
+                                    Some(
+                                        "!gov"
+                                            | "!link"
+                                            | "!sysctl"
+                                            | "!pkg"
+                                            | "!svc"
+                                            | "!run"
+                                            | "!write"
+                                            | "!chaos"
+                                            | "!prove-noshell"
+                                            | "!reboot"
+                                            | "!poweroff"
+                                    )
                                 ))
                             || (session.has_pending_confirmation()
                                 && !trimmed.eq_ignore_ascii_case("y")
                                 && !trimmed.eq_ignore_ascii_case("yes"));
 
-                        let (returned_session, outcome) = if run_inline {
+                        let outcome = if run_inline {
                             let outcome = session.handle_line(&line);
-                            (session, outcome)
+                            repl = Some(session);
+                            if !outcome.output.is_empty() {
+                                writer.write_all(outcome.output.as_bytes())?;
+                            }
+                            outcome
                         } else {
-                            tokio::task::spawn_blocking(move || {
-                                let outcome = session.handle_line(&line);
+                            let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<String>();
+                            let handle = tokio::task::spawn_blocking(move || {
+                                let outcome = session.handle_line_streaming(&line, |chunk| {
+                                    if !chunk.is_empty() {
+                                        let _ = chunk_tx.send(chunk.to_string());
+                                    }
+                                });
                                 (session, outcome)
-                            })
-                            .await
-                            .map_err(|e| io::Error::other(format!("repl task join error: {e}")))?
+                            });
+
+                            while let Some(chunk) = chunk_rx.recv().await {
+                                writer.write_all(chunk.as_bytes())?;
+                                writer.flush()?;
+                            }
+
+                            let (returned_session, outcome) = handle
+                                .await
+                                .map_err(|e| io::Error::other(format!("repl task join error: {e}")))?;
+                            repl = Some(returned_session);
+                            outcome
                         };
 
-                        repl = Some(returned_session);
-                        if !outcome.output.is_empty() {
-                            writer.write_all(outcome.output.as_bytes())?;
-                        }
                         if outcome.should_exit {
                             writer.flush()?;
                             break;
@@ -353,9 +388,18 @@ mod tests {
             },
             ssh_listen_addr: Some("0.0.0.0:22".into()),
         });
+        assert!(banner.contains("svc0-os v0.2.0 | Pure-Rust Conversational Agent OS"));
         assert!(banner.contains("SVC0_READY"));
         assert!(banner.contains("gemma3"));
         assert!(banner.contains("sunset-ed25519://0.0.0.0:22"));
+    }
+
+    #[test]
+    fn serial_candidates_include_rpi5_ttyama10_before_ttyama0() {
+        assert_eq!(
+            SERIAL_CONSOLE_CANDIDATES,
+            ["/dev/ttyS0", "/dev/ttyAMA10", "/dev/ttyAMA0", "/dev/console"]
+        );
     }
 
     #[tokio::test]
@@ -393,6 +437,30 @@ mod tests {
         assert!(output.contains("[reflex] PSI Memory pressure spike"));
         assert!(output.contains("PONG pid="));
         assert!(output.contains("PowerOff"));
+    }
+
+    #[tokio::test]
+    async fn uart_session_streams_tier1_reply_without_duplication() {
+        let (ctx, _exec, _reflex, _sys) =
+            make_test_context(abi_contract::SysAdminTool::GetMemoryStats);
+        let (_event_tx, event_rx) = broadcast::channel(16);
+        let (line_tx, line_rx) = mpsc::unbounded_channel();
+        let buf = SharedBuf(Arc::new(Mutex::new(Vec::new())));
+        let buf_read = buf.clone();
+
+        let task = tokio::spawn(async move {
+            run_uart_session(line_rx, buf, ctx, event_rx)
+                .await
+                .unwrap();
+        });
+
+        line_tx.send(Some("check memory\n".into())).unwrap();
+        line_tx.send(Some("!poweroff\n".into())).unwrap();
+        task.await.unwrap();
+
+        let output = String::from_utf8(buf_read.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(output.matches("[gemma] ").count(), 1);
+        assert_eq!(output.matches("[reply] ").count(), 1);
     }
 
     #[test]

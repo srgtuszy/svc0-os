@@ -3,16 +3,19 @@
 
 use abi_contract::{
     decode_valid_hex, is_valid_ble_uuid, validate_ble_ad_ltv, BleAdvPreset, BleIoCapability,
-    BleScMode, BleSecurityLevel, SysAdminTool, SyscallExecutor, MAX_BLE_ADV_HEX_CHARS,
+    BleScMode, BleSecurityLevel, GuardedExecutionOutcome, ReflexController, SysAdminTool,
+    SyscallExecutor, MAX_BLE_ADV_HEX_CHARS,
 };
 use kernel_reflex::EpollReflexController;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const DEFAULT_BOOT_BLE_CONF: &str = "/boot/ble.conf";
+const DEFAULT_DATA_BOOT_SHA_MARKER: &str = "/data/var/lib/svc0/ble/boot_conf.sha256";
 const DEFAULT_BOOT_SHA_MARKER: &str = "/var/lib/svc0/ble/boot_conf.sha256";
+const MAX_BLE_BOOT_CONF_BYTES: u64 = 16 * 1024;
 
 /// Parsed beacon configuration from `/boot/ble.conf`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,7 +143,8 @@ impl BleBootConf {
 #[derive(Debug, Clone)]
 pub struct BleBootProvisioner {
     boot_conf_path: PathBuf,
-    sha_marker_path: PathBuf,
+    data_sha_marker_path: PathBuf,
+    fallback_sha_marker_path: PathBuf,
 }
 
 impl Default for BleBootProvisioner {
@@ -153,27 +157,65 @@ impl BleBootProvisioner {
     pub fn new() -> Self {
         Self {
             boot_conf_path: PathBuf::from(DEFAULT_BOOT_BLE_CONF),
-            sha_marker_path: PathBuf::from(DEFAULT_BOOT_SHA_MARKER),
+            data_sha_marker_path: PathBuf::from(DEFAULT_DATA_BOOT_SHA_MARKER),
+            fallback_sha_marker_path: PathBuf::from(DEFAULT_BOOT_SHA_MARKER),
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn with_paths_for_test(boot_conf_path: PathBuf, sha_marker_path: PathBuf) -> Self {
+    pub(crate) fn with_paths_for_test(
+        boot_conf_path: PathBuf,
+        data_sha_marker_path: PathBuf,
+        fallback_sha_marker_path: PathBuf,
+    ) -> Self {
         Self {
             boot_conf_path,
-            sha_marker_path,
+            data_sha_marker_path,
+            fallback_sha_marker_path,
         }
     }
 
-    /// Read, parse, validate, and apply `/boot/ble.conf` synchronously through `executor`.
+    fn resolve_sha_marker_path(&self) -> &Path {
+        if self
+            .data_sha_marker_path
+            .parent()
+            .is_some_and(Path::is_dir)
+        {
+            &self.data_sha_marker_path
+        } else {
+            &self.fallback_sha_marker_path
+        }
+    }
+
+    /// Read, parse, validate, and apply `/boot/ble.conf` synchronously through `reflex.execute_guarded`
+    /// so Reversible BLE mutations receive `StateSnapshot` capture and health probes.
     ///
     /// Because Linux kernel HCI adapter state (`powered`, `sc_mode`, advertising instances, and
     /// local GATT server table) is volatile across reboots, all validated tools are re-applied on
     /// every boot when `/boot/ble.conf` is present, and the current SHA-256 is recorded in
+    /// `/data/var/lib/svc0/ble/boot_conf.sha256` (when `/data/var/lib/svc0/ble` exists) or
     /// `/var/lib/svc0/ble/boot_conf.sha256`.
-    pub fn apply_now(&self, executor: &dyn SyscallExecutor) -> Result<usize, String> {
+    pub fn apply_now(
+        &self,
+        executor: &dyn SyscallExecutor,
+        reflex: &dyn ReflexController,
+    ) -> Result<usize, String> {
         if !self.boot_conf_path.is_file() {
             return Ok(0);
+        }
+
+        let meta = fs::metadata(&self.boot_conf_path).map_err(|e| {
+            format!(
+                "failed stating '{}': {e}",
+                self.boot_conf_path.display()
+            )
+        })?;
+        if meta.len() > MAX_BLE_BOOT_CONF_BYTES {
+            return Err(format!(
+                "'{}' size {} B exceeds {MAX_BLE_BOOT_CONF_BYTES} B cap",
+                self.boot_conf_path.display(),
+                meta.len()
+            ));
         }
 
         let raw = fs::read_to_string(&self.boot_conf_path).map_err(|e| {
@@ -182,8 +224,16 @@ impl BleBootProvisioner {
                 self.boot_conf_path.display()
             )
         })?;
+        if raw.len() as u64 > MAX_BLE_BOOT_CONF_BYTES {
+            return Err(format!(
+                "'{}' size {} B exceeds {MAX_BLE_BOOT_CONF_BYTES} B cap",
+                self.boot_conf_path.display(),
+                raw.len()
+            ));
+        }
         let sha = sha256_hex(raw.as_bytes());
-        let previously_applied = fs::read_to_string(&self.sha_marker_path)
+        let sha_marker_path = self.resolve_sha_marker_path();
+        let previously_applied = fs::read_to_string(sha_marker_path)
             .ok()
             .is_some_and(|s| s.trim() == sha);
 
@@ -195,29 +245,51 @@ impl BleBootProvisioner {
 
         let mut applied = 0usize;
         for tool in &tools {
-            let res = executor.execute(tool);
-            if !res.ok {
-                return Err(format!(
-                    "{} failed: {}",
-                    tool.name(),
-                    res.error.unwrap_or_else(|| "unknown error".to_string())
-                ));
+            match reflex.execute_guarded(tool, executor, false) {
+                GuardedExecutionOutcome::Executed(res) => {
+                    if !res.ok {
+                        return Err(format!(
+                            "{} failed: {}",
+                            tool.name(),
+                            res.error.unwrap_or_else(|| "unknown error".to_string())
+                        ));
+                    }
+                }
+                GuardedExecutionOutcome::RolledBack {
+                    probe_error,
+                    restored_summary,
+                    ..
+                } => {
+                    return Err(format!(
+                        "{} rolled back (health probe failed: {probe_error}; {restored_summary})",
+                        tool.name()
+                    ));
+                }
+                GuardedExecutionOutcome::ConfirmationRequired { prompt, .. } => {
+                    return Err(format!(
+                        "{} requires confirmation during bootfs apply: {prompt}",
+                        tool.name()
+                    ));
+                }
+                GuardedExecutionOutcome::Rejected(reason) => {
+                    return Err(format!("{} rejected: {reason}", tool.name()));
+                }
             }
             applied += 1;
         }
 
-        if let Some(parent) = self.sha_marker_path.parent() {
+        if let Some(parent) = sha_marker_path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("failed creating '{}': {e}", parent.display()))?;
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
-        fs::write(&self.sha_marker_path, format!("{sha}\n")).map_err(|e| {
+        fs::write(sha_marker_path, format!("{sha}\n")).map_err(|e| {
             format!(
                 "failed writing SHA-256 marker '{}': {e}",
-                self.sha_marker_path.display()
+                sha_marker_path.display()
             )
         })?;
-        let _ = fs::set_permissions(&self.sha_marker_path, fs::Permissions::from_mode(0o600));
+        let _ = fs::set_permissions(sha_marker_path, fs::Permissions::from_mode(0o600));
 
         let mode = if previously_applied {
             "re-applied across reboot"
@@ -234,7 +306,11 @@ impl BleBootProvisioner {
 
     /// Non-blocking `/boot/ble.conf` bootstrap spawned on a dedicated `"svc0-ble-boot"` thread
     /// so PID 1 reaches the interactive prompt in `< 400 ms`.
-    pub fn bootstrap_from_bootfs(&self, executor: Arc<dyn SyscallExecutor>) {
+    pub fn bootstrap_from_bootfs(
+        &self,
+        executor: Arc<dyn SyscallExecutor>,
+        reflex: Arc<dyn ReflexController>,
+    ) {
         if !self.boot_conf_path.is_file() {
             return;
         }
@@ -242,7 +318,7 @@ impl BleBootProvisioner {
         let _ = std::thread::Builder::new()
             .name("svc0-ble-boot".to_string())
             .spawn(move || {
-                if let Err(err) = provisioner.apply_now(executor.as_ref()) {
+                if let Err(err) = provisioner.apply_now(executor.as_ref(), reflex.as_ref()) {
                     eprintln!("[ble] WARN: bootfs provisioning failed: {err}");
                 }
             });
@@ -250,8 +326,11 @@ impl BleBootProvisioner {
 }
 
 /// Non-blocking PID 1 entrypoint applying `/boot/ble.conf` (if present) on `"svc0-ble-boot"`.
-pub fn bootstrap_from_bootfs(executor: Arc<dyn SyscallExecutor>) {
-    BleBootProvisioner::new().bootstrap_from_bootfs(executor);
+pub fn bootstrap_from_bootfs(
+    executor: Arc<dyn SyscallExecutor>,
+    reflex: Arc<dyn ReflexController>,
+) {
+    BleBootProvisioner::new().bootstrap_from_bootfs(executor, reflex);
 }
 
 /// Wire asynchronous BLE kernel/GATT/SMP events emitted by `syscall-tools` directly into
@@ -264,6 +343,12 @@ pub fn wire_ble_reflex_bridge(reflex: Arc<EpollReflexController>) {
 
 /// Parse `/boot/ble.conf` (`key=value` lines, `#` comments, optional quotes) into [`BleBootConf`].
 pub fn parse_boot_ble_conf(raw: &str) -> Result<BleBootConf, String> {
+    if raw.len() as u64 > MAX_BLE_BOOT_CONF_BYTES {
+        return Err(format!(
+            "ble.conf size {} B exceeds {MAX_BLE_BOOT_CONF_BYTES} B cap",
+            raw.len()
+        ));
+    }
     let mut conf = BleBootConf::default();
 
     for (idx, line) in raw.lines().enumerate() {
@@ -279,7 +364,7 @@ pub fn parse_boot_ble_conf(raw: &str) -> Result<BleBootConf, String> {
         };
 
         let key = raw_key.trim().to_ascii_lowercase();
-        let val = strip_optional_quotes(raw_val.trim()).map_err(|e| {
+        let val = parse_value_with_inline_comment(raw_val).map_err(|e| {
             format!("ble.conf line {line_no} ({key}): {e}")
         })?;
 
@@ -378,16 +463,30 @@ pub fn parse_boot_ble_conf(raw: &str) -> Result<BleBootConf, String> {
     Ok(conf)
 }
 
-fn strip_optional_quotes(v: &str) -> Result<String, String> {
-    if v.len() >= 2
-        && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\'')))
-    {
-        return Ok(v[1..v.len() - 1].to_string());
+fn parse_value_with_inline_comment(raw_val: &str) -> Result<String, String> {
+    let t = raw_val.trim();
+    if let Some(quote) = t.chars().next().filter(|&c| c == '"' || c == '\'') {
+        let rest = &t[quote.len_utf8()..];
+        let Some(end_idx) = rest.find(quote) else {
+            return Err("unmatched quote in value".to_string());
+        };
+        let inner = &rest[..end_idx];
+        let trailing = rest[end_idx + quote.len_utf8()..].trim();
+        if !trailing.is_empty() && !trailing.starts_with('#') {
+            return Err(format!(
+                "unexpected trailing characters after quote: '{trailing}'"
+            ));
+        }
+        return Ok(inner.to_string());
     }
-    if v.starts_with('"') || v.ends_with('"') || v.starts_with('\'') || v.ends_with('\'') {
+    let before_comment = match t.find('#') {
+        Some(idx) => t[..idx].trim(),
+        None => t,
+    };
+    if before_comment.contains('"') || before_comment.contains('\'') {
         return Err("unmatched quote in value".to_string());
     }
-    Ok(v.to_string())
+    Ok(before_comment.to_string())
 }
 
 fn parse_bool(v: &str) -> Result<bool, String> {
@@ -429,8 +528,8 @@ fn parse_security_level(v: &str) -> Result<BleSecurityLevel, String> {
 }
 
 fn parse_passkey(v: &str) -> Result<u32, String> {
-    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("expected 6-digit numeric passkey, got '{v}'"));
+    if v.is_empty() || v.len() > 6 || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("expected 1..=6 digit numeric passkey, got '{v}'"));
     }
     let pk = v
         .parse::<u32>()
@@ -767,12 +866,34 @@ beacon = \"raw:020106050973766330\"\n";
     }
 
     #[test]
+    fn strips_unquoted_and_quoted_inline_comments() {
+        let raw = "\
+powered = true # enable radio
+name = svc0-unquoted # inline comment
+sc_mode = \"on\" # quoted inline comment
+beacon = \"eddystone:https://svc0.local/#home\" # hash inside quotes preserved
+";
+        let conf = parse_boot_ble_conf(raw).expect("parse inline comments");
+        assert_eq!(conf.powered, Some(true));
+        assert_eq!(conf.name.as_deref(), Some("svc0-unquoted"));
+        assert_eq!(conf.sc_mode, Some(BleScMode::On));
+        assert_eq!(
+            conf.beacon,
+            Some(BleBootBeacon::EddystoneUrl(
+                "https://svc0.local/#home".to_string()
+            ))
+        );
+    }
+
+    #[test]
     fn rejects_invalid_ble_configs() {
         let invalid_cases = [
             "powered = maybe",
             "sc_mode = strict",
             "io_cap = voice_only",
             "passkey = 1000000",
+            "passkey = 0000001",
+            "passkey = \"0000001\"",
             "passkey = abcdef",
             "interval_ms = 10",
             "interval_ms = 20000",
@@ -788,6 +909,7 @@ beacon = \"raw:020106050973766330\"\n";
             "beacon = raw:050106",
             "beacon = raw:not_hex",
             "name = \"bad\\\"quote\"",
+            "name = \"svc0\" trailing_junk",
             "unknown_key = true",
             "malformed_line_without_equals",
         ];
@@ -798,12 +920,19 @@ beacon = \"raw:020106050973766330\"\n";
                 "expected invalid ble.conf to be rejected: {bad}"
             );
         }
+
+        let oversized = format!("name = \"{}\"\n", "a".repeat(17 * 1024));
+        assert!(parse_boot_ble_conf(&oversized).is_err());
     }
 
     #[test]
-    fn provisioner_applies_tools_and_records_sha256_idempotently() {
+    fn provisioner_applies_via_reflex_guarded_and_selects_sha256_marker_path() {
+        use std::sync::atomic::AtomicUsize;
+
         struct RecordingExecutor {
             tools: Mutex<Vec<SysAdminTool>>,
+            snapshots: AtomicUsize,
+            probes: AtomicUsize,
         }
         impl SyscallExecutor for RecordingExecutor {
             fn execute(&self, tool: &SysAdminTool) -> ToolResult {
@@ -816,13 +945,28 @@ beacon = \"raw:020106050973766330\"\n";
                     },
                 )
             }
-            fn snapshot_before(&self, _tool: &SysAdminTool) -> Result<Option<StateSnapshot>, String> {
-                Ok(None)
+            fn snapshot_before(&self, tool: &SysAdminTool) -> Result<Option<StateSnapshot>, String> {
+                self.snapshots.fetch_add(1, Ordering::SeqCst);
+                match tool {
+                    SysAdminTool::BleConfigureAdapter { .. } => {
+                        Ok(Some(StateSnapshot::BleAdapterConfig {
+                            previous_json: "{}".to_string(),
+                        }))
+                    }
+                    SysAdminTool::BleConfigureAdvertising { .. } => {
+                        Ok(Some(StateSnapshot::BleAdvertising {
+                            instance: 1,
+                            previous_json: None,
+                        }))
+                    }
+                    _ => Ok(None),
+                }
             }
             fn restore_snapshot(&self, _snapshot: &StateSnapshot) -> Result<String, String> {
                 Ok("ok".to_string())
             }
             fn health_probe(&self, _snapshot: &StateSnapshot) -> Result<(), String> {
+                self.probes.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }
             fn describe_pid(&self, _pid: u32) -> Option<abi_contract::ProcessSummary> {
@@ -832,29 +976,57 @@ beacon = \"raw:020106050973766330\"\n";
 
         let dir = temp_test_dir("provision");
         let boot_conf = dir.join("boot/ble.conf");
-        let sha_marker = dir.join("var/lib/svc0/ble/boot_conf.sha256");
+        let data_sha_marker = dir.join("data/var/lib/svc0/ble/boot_conf.sha256");
+        let fallback_sha_marker = dir.join("var/lib/svc0/ble/boot_conf.sha256");
         fs::create_dir_all(boot_conf.parent().unwrap()).unwrap();
 
         let conf_text = "powered = true\nname = \"svc0-edge\"\nbeacon = \"bthome_telemetry\"\n";
         fs::write(&boot_conf, conf_text).unwrap();
 
-        let provisioner =
-            BleBootProvisioner::with_paths_for_test(boot_conf.clone(), sha_marker.clone());
+        let reflex = EpollReflexController::with_software_watchdog(30)
+            .with_settle_delay(Duration::ZERO);
+        let provisioner = BleBootProvisioner::with_paths_for_test(
+            boot_conf.clone(),
+            data_sha_marker.clone(),
+            fallback_sha_marker.clone(),
+        );
         let exec = RecordingExecutor {
             tools: Mutex::new(Vec::new()),
+            snapshots: AtomicUsize::new(0),
+            probes: AtomicUsize::new(0),
         };
 
-        let first = provisioner.apply_now(&exec).expect("first boot apply");
+        // When `/data/var/lib/svc0/ble` does not exist yet, falls back to `/var/lib/svc0/ble/boot_conf.sha256`.
+        let first = provisioner
+            .apply_now(&exec, &reflex)
+            .expect("first boot apply");
         assert_eq!(first, 2);
+        assert_eq!(exec.snapshots.load(Ordering::SeqCst), 2);
+        assert_eq!(exec.probes.load(Ordering::SeqCst), 2);
         assert_eq!(
-            fs::read_to_string(&sha_marker).unwrap().trim(),
+            fs::read_to_string(&fallback_sha_marker).unwrap().trim(),
+            sha256_hex(conf_text.as_bytes())
+        );
+        assert!(!data_sha_marker.exists());
+
+        // When `/data/var/lib/svc0/ble` exists, stores `boot_conf.sha256` under `/data/var/lib/svc0/ble/`.
+        fs::create_dir_all(data_sha_marker.parent().unwrap()).unwrap();
+        let second = provisioner
+            .apply_now(&exec, &reflex)
+            .expect("reboot re-apply");
+        assert_eq!(second, 2);
+        assert_eq!(exec.tools.lock().unwrap().len(), 4);
+        assert_eq!(exec.snapshots.load(Ordering::SeqCst), 4);
+        assert_eq!(exec.probes.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            fs::read_to_string(&data_sha_marker).unwrap().trim(),
             sha256_hex(conf_text.as_bytes())
         );
 
-        // Volatile kernel HCI settings are re-applied on subsequent reboots as well.
-        let second = provisioner.apply_now(&exec).expect("reboot re-apply");
-        assert_eq!(second, 2);
-        assert_eq!(exec.tools.lock().unwrap().len(), 4);
+        // Oversized `/boot/ble.conf` (> 16 KiB) must be rejected via metadata check before reading.
+        fs::write(&boot_conf, vec![b'#'; (16 * 1024) + 1]).unwrap();
+        let err = provisioner.apply_now(&exec, &reflex).unwrap_err();
+        assert!(err.contains("exceeds 16384 B cap"));
 
         let _ = fs::remove_dir_all(&dir);
     }

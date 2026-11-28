@@ -96,7 +96,7 @@ fn main() {
         Arc::clone(&llm_engine),
         Arc::clone(&reflex_trait),
     ));
-    ble::bootstrap_from_bootfs(executor.clone());
+    ble::bootstrap_from_bootfs(executor.clone(), Arc::clone(&reflex_trait));
 
     let sys_ctrl = Arc::new(Pid1SystemControl::with_all_subsystems(
         executor.clone(),

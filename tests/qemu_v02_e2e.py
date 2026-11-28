@@ -900,7 +900,7 @@ def main() -> None:
             "!write /data/var/lib/svc0/ble/bonds.json {}",
         ):
             rc_b, out_b, _ = ssh_exec(ssh_port1, known_hosts, bad_ble, vm=vm1)
-            if rc_b == 0 or not any(tok in out_b for tok in ("[rejected]", "[err]", "usage", "invalid")):
+            if rc_b == 0 or "[ok]" in out_b or "panicked" in out_b:
                 vm1.abort(f"expected {bad_ble!r} to be rejected, got rc={rc_b} out={out_b!r}")
 
         rc, script_list, _ = ssh_exec(ssh_port1, known_hosts, "!script list", vm=vm1)

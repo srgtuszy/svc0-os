@@ -85,7 +85,7 @@ def test_binary_rubric_preflight_and_strata_or_deterministic_grading() -> None:
     assert det_bad["format_compliance"] is False
     assert det_bad["all_rubrics_passed"] is False
 
-    # If local Strata is live on gigachad (http://127.0.0.1:8080), verify real LLM-as-a-judge rubric call!
+    # If local Strata is live on local host (http://127.0.0.1:8080), verify real LLM-as-a-judge rubric call!
     strata_live = False
     try:
         with urllib.request.urlopen("http://127.0.0.1:8080/v1/models", timeout=1.5) as resp:

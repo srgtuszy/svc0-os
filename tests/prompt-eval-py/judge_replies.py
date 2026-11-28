@@ -5,7 +5,7 @@ Implements Google Cloud *Agents Companion* binary checklist grading (YES/NO per 
 avoiding high-variance 1-5 Likert scales) over `predictions.jsonl` exported by `svc0-prompt-eval`.
 
 Supported Judge Backends:
-  - `--judge strata` (default): 100% local offline inference on `gigachad` via Strata
+  - `--judge strata` (default): 100% local offline inference on local host via Strata
     (`http://127.0.0.1:8080/v1`, model `qwen3.8-flash-next-iq3_s`).
   - `--judge gemini`: Google GenAI SDK (`google-genai`, default model `gemini-2.5-flash`).
 """

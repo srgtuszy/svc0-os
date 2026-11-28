@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Parallel 7-slice `svc0-prompt-eval` orchestrator for multi-core hosts (`gigachad`).
+"""Parallel 7-slice `svc0-prompt-eval` orchestrator for multi-core hosts.
 
 Because `GemmaLlmHarness` pins each worker process to 2 `SCHED_IDLE` CPU cores to faithfully
 model Raspberry Pi 5 resource isolation, running 7 independent `.evalset.json` slices in

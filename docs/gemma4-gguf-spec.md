@@ -1,4 +1,4 @@
-# Pure-Rust Gemma GGUF Reference Specification (`worker-llm`)
+# Pure-Rust Gemma GGUF Reference Specification (`crates/llm-harness`)
 
 Verified empirically against `ggml-org/functiongemma-270m-it-GGUF` (`functiongemma-270m-it-q8_0.gguf`, 278 MB), `ggml-org/gemma-4-E2B-it-GGUF` (`gemma-4-E2B-it-Q4_0.gguf`, 2.71 GB), `candle-core 0.11.1`, and upstream `llama.cpp/src/models/gemma4.cpp`.
 

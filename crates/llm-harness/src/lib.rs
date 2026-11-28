@@ -2200,7 +2200,12 @@ mod tests {
 
     #[test]
     fn real_functiongemma_270m_constrained_inference_if_present() {
-        let path = PathBuf::from("/home/srgtuszy/projects/svc0-os/artifacts/models/tiny/model.gguf");
+        let path = std::env::var_os("SVC0_MODEL_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../artifacts/models/tiny/model.gguf")
+            });
         if !path.exists() {
             eprintln!("skipping real FunctionGemma test: {} not present", path.display());
             return;
@@ -2817,7 +2822,12 @@ mod tests {
         if std::env::var("SVC0_RUN_GEMMA4_TEST").as_deref() != Ok("1") {
             return;
         }
-        let path = PathBuf::from("/home/srgtuszy/projects/svc0-os/artifacts/models/gemma4/model.gguf");
+        let path = std::env::var_os("SVC0_MODEL_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../artifacts/models/gemma4/model.gguf")
+            });
         if !path.exists() {
             return;
         }

@@ -12,6 +12,7 @@
 *.cpio
 *.cpio.gz
 *.img
+*.ext4
 *.qcow2
 *.gguf
 
@@ -20,3 +21,6 @@
 *.pid
 *.log
 /.ssh-ephemeral/
+
+# Local agent/orchestration scratch files
+.agents/

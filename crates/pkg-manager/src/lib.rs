@@ -15,8 +15,8 @@ pub mod transport;
 use crate::crypto::{verify_and_extract_apkindex, verify_apk_archive, KeyRing, VerifiedApkPayload};
 use crate::db::{
     extract_verified_data_tar, normalize_archive_rel_path, prescan_and_validate_data_tar,
-    prune_empty_dirs, verify_installed_binary, write_string_atomic, InstalledPackageRecord,
-    PkgDatabase,
+    prune_empty_dirs, verify_installed_binary, verify_owned_file_in_db, write_string_atomic,
+    InstalledPackageRecord, PkgDatabase,
 };
 use crate::index::{parse_apkindex, resolve_install_plan, search_entries, ApkIndexEntry};
 use crate::transport::fetch_repo_artifact;
@@ -444,6 +444,14 @@ impl ApkPackageManager {
             return false;
         };
         verify_installed_binary(&self.config.root_dir, &db, path)
+    }
+
+    /// Verify that `path` (resolved safely inside `root_dir`) is a regular non-shell file owned
+    /// by an installed package in `pkgdb.json` whose live SHA-256 matches the recorded digest,
+    /// returning `Some(pkg_name)` on match.
+    pub fn verify_owned_file(&self, path: &Path) -> Option<String> {
+        let (db, _) = PkgDatabase::load_if_exists(&self.config.db_path).ok()?;
+        verify_owned_file_in_db(&self.config.root_dir, &db, path, false)
     }
 }
 
@@ -944,6 +952,127 @@ mod tests {
         assert!(
             prescan_and_validate_data_tar(&verified_escape.data_tar_bytes).is_err(),
             "root-escaping relative symlink must be rejected"
+        );
+    }
+
+    #[test]
+    fn package_plugin_directory_signed_apk_roundtrip_and_verify_owned_file() {
+        let tmp = TempTestDir::new("plugin-pack");
+        let staging = tmp.path().join("staging");
+        let repo_root = tmp.path().join("repo");
+        let root_dir = tmp.path().join("rootfs");
+        let cache_dir = tmp.path().join("cache");
+        let db_path = tmp.path().join("var/lib/svc0/pkgdb.json");
+        let keys_dir = tmp.path().join("keys");
+        fs::create_dir_all(staging.join("usr/lib/svc0/plugins")).unwrap();
+        fs::create_dir_all(staging.join("usr/libexec/svc0/plugins")).unwrap();
+        fs::create_dir_all(&keys_dir).unwrap();
+
+        let manifest_bytes = b"@plugin demo_probe\n@summary Demo plugin\n@safety read_only\n@exec argv /usr/libexec/svc0/plugins/demo_probe\n";
+        let manifest_path = staging.join("usr/lib/svc0/plugins/demo_probe.plugin");
+        fs::write(&manifest_path, manifest_bytes).unwrap();
+        fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let elf_bytes = b"\x7fELF\x02\x01\x01\x00demo-plugin-elf".to_vec();
+        let bin_path = staging.join("usr/libexec/svc0/plugins/demo_probe");
+        fs::write(&bin_path, &elf_bytes).unwrap();
+        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::os::unix::fs::symlink(
+            "demo_probe.plugin",
+            staging.join("usr/lib/svc0/plugins/demo_alias.plugin"),
+        )
+        .unwrap();
+
+        let spec = crate::repo_builder::package_plugin_directory(
+            &staging,
+            "svc0-plugin-demo",
+            "0.2.0-r0",
+            "Demo svc0-os plugin package",
+            &["chrony".to_string()],
+        )
+        .expect("package_plugin_directory");
+
+        let (key_name, pub_pem) =
+            build_signed_repo(&repo_root, "x86_64", &[spec]).expect("build_signed_repo");
+        fs::write(keys_dir.join(&key_name), &pub_pem).unwrap();
+
+        let mgr = ApkPackageManager::new(ApkConfig {
+            root_dir: root_dir.clone(),
+            cache_dir,
+            db_path,
+            arch: "x86_64".to_string(),
+            repositories: vec![format!("file://{}", repo_root.display())],
+            extra_keys_dir: Some(keys_dir),
+            allow_untrusted: false,
+        });
+
+        // Create a dummy `chrony` capability provider? Wait: avoid unmet dep in install test:
+        // verify dependencies were preserved in APKINDEX, then test install with empty deps.
+        let index_entries = mgr.load_or_sync_index().expect("sync repo");
+        assert_eq!(index_entries.len(), 1);
+        assert_eq!(index_entries[0].dependencies, vec!["chrony"]);
+
+        let spec_no_deps = crate::repo_builder::package_plugin_directory(
+            &staging,
+            "svc0-plugin-demo",
+            "0.2.0-r0",
+            "Demo svc0-os plugin package",
+            &[],
+        )
+        .expect("package_plugin_directory without external deps");
+        let (key_name2, pub_pem2) =
+            build_signed_repo(&repo_root, "x86_64", &[spec_no_deps]).expect("rebuild repo");
+        let keys_dir2 = tmp.path().join("keys2");
+        fs::create_dir_all(&keys_dir2).unwrap();
+        fs::write(keys_dir2.join(&key_name2), &pub_pem2).unwrap();
+
+        let mgr2 = ApkPackageManager::new(ApkConfig {
+            root_dir: root_dir.clone(),
+            cache_dir: tmp.path().join("cache2"),
+            db_path: tmp.path().join("var/lib/svc0/pkgdb2.json"),
+            arch: "x86_64".to_string(),
+            repositories: vec![format!("file://{}", repo_root.display())],
+            extra_keys_dir: Some(keys_dir2),
+            allow_untrusted: false,
+        });
+        mgr2.install_package("svc0-plugin-demo")
+            .expect("install packed plugin apk");
+
+        let installed_manifest = root_dir.join("usr/lib/svc0/plugins/demo_probe.plugin");
+        assert_eq!(
+            mgr2.verify_owned_file(&installed_manifest),
+            Some("svc0-plugin-demo".to_string())
+        );
+        assert_eq!(
+            mgr2.verify_owned_file(Path::new("/usr/lib/svc0/plugins/demo_probe.plugin")),
+            Some("svc0-plugin-demo".to_string())
+        );
+        assert_eq!(
+            mgr2.verify_owned_file(Path::new("/usr/lib/svc0/plugins/demo_alias.plugin")),
+            Some("svc0-plugin-demo".to_string())
+        );
+        assert!(mgr2.is_verified_binary(Path::new("/usr/libexec/svc0/plugins/demo_probe")));
+
+        // 1-byte tamper on `.plugin` manifest -> verify_owned_file must return None!
+        let mut tampered = manifest_bytes.to_vec();
+        tampered[0] ^= 0x20;
+        fs::write(&installed_manifest, &tampered).unwrap();
+        assert_eq!(mgr2.verify_owned_file(&installed_manifest), None);
+        assert_eq!(
+            mgr2.verify_owned_file(Path::new("/usr/lib/svc0/plugins/demo_alias.plugin")),
+            None
+        );
+
+        // Path traversal and unowned files must return None.
+        fs::write(root_dir.join("usr/lib/svc0/plugins/rogue.plugin"), b"@plugin rogue\n").unwrap();
+        assert_eq!(
+            mgr2.verify_owned_file(Path::new("/usr/lib/svc0/plugins/rogue.plugin")),
+            None
+        );
+        assert_eq!(
+            mgr2.verify_owned_file(Path::new("/usr/lib/svc0/plugins/../../etc/passwd")),
+            None
         );
     }
 }

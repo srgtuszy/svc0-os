@@ -11,7 +11,8 @@ use sha1::{Digest as _, Sha1};
 use sha2::Sha256;
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
 
 const DETERMINISTIC_MTIME: u64 = 1_700_000_000;
 const DEFAULT_TEST_KEY_NAME: &str = "svc0-test@local.rsa.pub";
@@ -183,6 +184,111 @@ impl SyntheticApkSpec {
             .push(SyntheticFileEntry::hardlink(path, target));
         self
     }
+}
+
+/// Package an on-disk plugin staging directory (`usr/lib/svc0/plugins/*.plugin`, binaries, scripts)
+/// into a [`SyntheticApkSpec`] ready for RSA signing via [`build_signed_repo`].
+pub fn package_plugin_directory(
+    staging_dir: &Path,
+    pkg_name: &str,
+    version: &str,
+    description: &str,
+    dependencies: &[String],
+) -> Result<SyntheticApkSpec, String> {
+    if pkg_name.trim().is_empty()
+        || pkg_name.starts_with('.')
+        || pkg_name.starts_with('-')
+        || !pkg_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+'))
+    {
+        return Err(format!("invalid package name '{pkg_name}'"));
+    }
+    if version.trim().is_empty() || version.contains(char::is_whitespace) {
+        return Err(format!("invalid package version '{version}'"));
+    }
+    if !staging_dir.is_dir() {
+        return Err(format!(
+            "staging directory '{}' does not exist or is not a directory",
+            staging_dir.display()
+        ));
+    }
+
+    let mut entries = Vec::new();
+    collect_staging_entries(staging_dir, &PathBuf::new(), &mut entries)?;
+    if entries.is_empty() {
+        return Err(format!(
+            "staging directory '{}' is empty (expected plugin manifests/files)",
+            staging_dir.display()
+        ));
+    }
+
+    let mut spec = SyntheticApkSpec::new(pkg_name, version)
+        .with_description(description)
+        .with_dependencies(dependencies.iter().cloned());
+    spec.entries = entries;
+    Ok(spec)
+}
+
+fn collect_staging_entries(
+    staging_dir: &Path,
+    rel_prefix: &Path,
+    out: &mut Vec<SyntheticFileEntry>,
+) -> Result<(), String> {
+    let dir_path = if rel_prefix.as_os_str().is_empty() {
+        staging_dir.to_path_buf()
+    } else {
+        staging_dir.join(rel_prefix)
+    };
+
+    let mut dir_entries: Vec<_> = fs::read_dir(&dir_path)
+        .map_err(|e| format!("failed reading staging dir '{}': {e}", dir_path.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("failed iterating staging dir '{}': {e}", dir_path.display()))?;
+    dir_entries.sort_by_key(|e| e.file_name());
+
+    for entry in dir_entries {
+        let name = entry.file_name();
+        let name_str = name
+            .to_str()
+            .ok_or_else(|| format!("non-UTF8 filename in staging dir '{}'", dir_path.display()))?;
+        let rel_path = rel_prefix.join(name_str);
+        let rel_str = rel_path.to_string_lossy().into_owned();
+        let disk_path = entry.path();
+
+        let meta = fs::symlink_metadata(&disk_path)
+            .map_err(|e| format!("failed stat '{}': {e}", disk_path.display()))?;
+        let ftype = meta.file_type();
+
+        if ftype.is_dir() {
+            let mode = meta.permissions().mode() & 0o777;
+            out.push(SyntheticFileEntry::dir(
+                &rel_str,
+                if mode == 0 { 0o755 } else { mode },
+            ));
+            collect_staging_entries(staging_dir, &rel_path, out)?;
+        } else if ftype.is_symlink() {
+            let target = fs::read_link(&disk_path)
+                .map_err(|e| format!("failed read_link '{}': {e}", disk_path.display()))?;
+            crate::db::validate_relative_symlink_target(&rel_path, &target)?;
+            let target_str = target.to_str().ok_or_else(|| {
+                format!("non-UTF8 symlink target on '{}'", disk_path.display())
+            })?;
+            out.push(SyntheticFileEntry::symlink(&rel_str, target_str));
+        } else if ftype.is_file() {
+            let contents = fs::read(&disk_path)
+                .map_err(|e| format!("failed reading file '{}': {e}", disk_path.display()))?;
+            let mode = meta.permissions().mode() & 0o777;
+            out.push(SyntheticFileEntry::file(&rel_str, contents, mode));
+        } else {
+            return Err(format!(
+                "unsupported special file '{}' in plugin staging directory",
+                disk_path.display()
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 /// Generate a fresh RSA keypair and encode its SPKI `PUBLIC KEY` PEM string.

@@ -592,9 +592,14 @@ pub fn prune_empty_dirs<I: IntoIterator<Item = String>>(root_dir: &Path, dirs: I
     }
 }
 
-/// Verify that `path` resolves to an executable, non-shell regular file inside `root_dir` owned
-/// by an installed package in `db`, and that its current on-disk SHA-256 matches the recorded hash.
-pub fn verify_installed_binary(root_dir: &Path, db: &PkgDatabase, path: &Path) -> bool {
+/// Verify that `path` resolves to a non-shell regular file inside `root_dir` owned by an
+/// installed package in `db` whose live SHA-256 matches `pkgdb.json`, returning `Some(pkg_name)`.
+pub fn verify_owned_file_in_db(
+    root_dir: &Path,
+    db: &PkgDatabase,
+    path: &Path,
+    require_executable: bool,
+) -> Option<String> {
     let raw_rel = if let Ok(stripped) = path.strip_prefix(root_dir) {
         stripped
     } else if let Ok(stripped) = path.strip_prefix("/") {
@@ -604,31 +609,31 @@ pub fn verify_installed_binary(root_dir: &Path, db: &PkgDatabase, path: &Path) -
     };
 
     let Ok(Some(mut rel_path)) = normalize_archive_rel_path(raw_rel) else {
-        return false;
+        return None;
     };
 
     if is_forbidden_shell_path(&rel_path) {
-        return false;
+        return None;
     }
 
     // Resolve up to 8 hops of relative symlinks safely within `root_dir`.
     for _ in 0..8 {
         let candidate_disk = root_dir.join(&rel_path);
         let Ok(meta) = fs::symlink_metadata(&candidate_disk) else {
-            return false;
+            return None;
         };
         if meta.file_type().is_symlink() {
             let Ok(target) = fs::read_link(&candidate_disk) else {
-                return false;
+                return None;
             };
             if is_forbidden_shell_path(&target) {
-                return false;
+                return None;
             }
             let Ok(resolved) = validate_relative_symlink_target(&rel_path, &target) else {
-                return false;
+                return None;
             };
             if is_forbidden_shell_path(&resolved) {
-                return false;
+                return None;
             }
             rel_path = resolved;
         } else {
@@ -638,33 +643,46 @@ pub fn verify_installed_binary(root_dir: &Path, db: &PkgDatabase, path: &Path) -
 
     let disk_path = root_dir.join(&rel_path);
     let Ok(meta) = fs::symlink_metadata(&disk_path) else {
-        return false;
+        return None;
     };
     if !meta.file_type().is_file() {
-        return false;
+        return None;
     }
-    if (meta.permissions().mode() & 0o111) == 0 {
-        return false;
+    if require_executable && (meta.permissions().mode() & 0o111) == 0 {
+        return None;
+    }
+
+    let canonical_root = fs::canonicalize(root_dir).ok()?;
+    let canonical_disk = fs::canonicalize(&disk_path).ok()?;
+    if !canonical_disk.starts_with(&canonical_root) {
+        return None;
     }
 
     let rel_str = rel_path.to_string_lossy();
-    let mut expected_hashes = Vec::new();
+    let mut owners: Vec<(&str, &str)> = Vec::new();
     for pkg in db.packages.values() {
         for f in &pkg.files {
             if f.path == rel_str {
-                expected_hashes.push(f.sha256.as_str());
+                owners.push((pkg.name.as_str(), f.sha256.as_str()));
             }
         }
     }
-    if expected_hashes.is_empty() {
-        return false;
+    if owners.is_empty() {
+        return None;
     }
 
     let Ok(bytes) = fs::read(&disk_path) else {
-        return false;
+        return None;
     };
     let actual_sha256 = sha256_hex(&bytes);
-    expected_hashes
-        .iter()
-        .any(|expected| actual_sha256.eq_ignore_ascii_case(expected))
+    owners
+        .into_iter()
+        .find(|(_, expected)| actual_sha256.eq_ignore_ascii_case(expected))
+        .map(|(pkg_name, _)| pkg_name.to_string())
+}
+
+/// Verify that `path` resolves to an executable, non-shell regular file inside `root_dir` owned
+/// by an installed package in `db`, and that its current on-disk SHA-256 matches the recorded hash.
+pub fn verify_installed_binary(root_dir: &Path, db: &PkgDatabase, path: &Path) -> bool {
+    verify_owned_file_in_db(root_dir, db, path, true).is_some()
 }

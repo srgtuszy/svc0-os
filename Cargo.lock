@@ -1089,6 +1089,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gguf-engine"
+version = "0.2.0"
+dependencies = [
+ "half",
+ "libc",
+ "memmap2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ghash"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1322,6 +1332,7 @@ dependencies = [
  "candle-core",
  "candle-nn",
  "candle-transformers",
+ "gguf-engine",
  "half",
  "libc",
  "memmap2",

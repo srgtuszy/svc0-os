@@ -22,7 +22,7 @@ use abi_contract::{
     SysAdminTool, ToolOutput, ToolResult, TurnRole,
 };
 use candle_core::quantized::gguf_file;
-use candle_core::{DType, Device, Tensor};
+use gguf_engine::{Gemma3Engine, Gemma3Session, Gemma4Engine, Gemma4Session, GgufModelFile, TwoCorePool};
 use memmap2::MmapOptions;
 use std::fs::File;
 use std::io::Cursor;
@@ -30,9 +30,8 @@ use std::path::Path;
 use std::sync::{mpsc, Arc, Mutex, Once};
 use std::time::Instant;
 
-use gemma3_backend::{select_masked_argmax, Gemma3Backend, GenerationTimings};
+use gemma3_backend::GenerationTimings;
 use grammar::{SchemaDfa, SysAdminToolMasker};
-use quantized_gemma4::ModelWeights as Gemma4Weights;
 use tokenizer::GemmaTokenizer;
 
 /// Compact (<280-token) conversational system prompt evaluated once at load time and
@@ -49,17 +48,14 @@ const MAX_AGENT_STEP_TOKENS: usize = 128;
 const MAX_ENGLISH_REPLY_TOKENS: usize = 128;
 const MAX_HISTORY_TURNS: usize = 10;
 
-struct Gemma4RollingCache {
-    suffix_tokens: Vec<u32>,
-    kv_caches: Vec<Option<(Tensor, Tensor)>>,
-}
-
 enum LoadedBackend {
-    Gemma3(Gemma3Backend),
+    Gemma3 {
+        engine: Gemma3Engine,
+        session: Gemma3Session,
+    },
     Gemma4 {
-        base_model: Gemma4Weights,
-        system_kv_tokens: usize,
-        rolling_cache: Option<Gemma4RollingCache>,
+        engine: Gemma4Engine,
+        session: Gemma4Session,
     },
 }
 
@@ -69,6 +65,8 @@ struct WorkerState {
     agent_masker: Option<SysAdminToolMasker>,
     english_allowed_mask: Vec<bool>,
     is_function_router: bool,
+    pool: TwoCorePool,
+    logit_pairs_buf: Vec<(u32, f32)>,
     backend: LoadedBackend,
     info: ModelRuntimeInfo,
     load_ms: u64,
@@ -318,29 +316,15 @@ fn load_worker_state(
     let is_function_router = detect_is_function_router(&ct, &arch);
     let tokenizer = GemmaTokenizer::from_gguf(&ct)?;
 
-    enum UnprefilledBackend {
-        Gemma3(Gemma3Backend),
-        Gemma4(Gemma4Weights),
-    }
-
-    let unprefilled = match arch.as_str() {
-        "gemma4" => {
-            let base_model = Gemma4Weights::from_gguf(mmap.clone(), &ct, &mut cursor, &Device::Cpu)
-                .map_err(|e| format!("failed to load gemma4 weights: {e}"))?;
-            UnprefilledBackend::Gemma4(base_model)
-        }
-        "gemma3" | "gemma2" | "gemma" => {
-            let b = Gemma3Backend::load_unprefilled(mmap.clone(), &ct, &mut cursor)?;
-            UnprefilledBackend::Gemma3(b)
-        }
-        other => {
-            return Err(format!("unsupported GGUF architecture `{other}`"));
-        }
-    };
-
-    // Free ~40 MiB of parsed GGUF header/token metadata (`262k` Value::String entries) BEFORE
-    // constructing the vocabulary trie and allocating transient KV prefill tensors.
+    // Free ~40 MiB of parsed GGUF token metadata (`262k` Value::String entries) BEFORE
+    // constructing the vocabulary trie and allocating session KV buffers.
     drop(ct);
+    let _ = cursor;
+
+    let gguf_view = GgufModelFile::parse(mmap)
+        .map_err(|e| format!("gguf-engine header parse failed for `{}`: {e}", path.display()))?;
+
+    let pool = TwoCorePool::new(&pinned_idle_cpus);
 
     let masker = SysAdminToolMasker::new(&tokenizer)?;
     let (agent_masker, english_allowed_mask) = if is_function_router {
@@ -352,45 +336,46 @@ fn load_worker_state(
         )
     };
 
-    let (backend, system_kv_prefill_ms) = match unprefilled {
-        UnprefilledBackend::Gemma4(mut base_model) => {
+    let (backend, system_kv_tokens, system_kv_prefill_ms) = match arch.as_str() {
+        "gemma4" => {
+            let engine = Gemma4Engine::from_gguf(&gguf_view)
+                .map_err(|e| format!("failed to load gemma4 engine: {e}"))?;
+            drop(gguf_view);
             let sys_text = format_conversational_system_prefix(&tokenizer);
             let sys_tokens = tokenizer.encode(&sys_text, tokenizer.add_bos_token());
-            let system_kv_tokens = sys_tokens.len();
-            let sys_tensor = Tensor::new(sys_tokens.as_slice(), &Device::Cpu)
-                .and_then(|t| t.unsqueeze(0))
-                .map_err(|e| format!("gemma4 system tensor error: {e}"))?;
+            let sys_len = sys_tokens.len();
+            let mut session = engine.new_session((sys_len + 512).max(1024));
             let t_kv = Instant::now();
-            base_model
-                .forward_prefill_only(&sys_tensor, 0)
+            engine
+                .forward_hidden(&mut session, &sys_tokens, 0, &pool)
                 .map_err(|e| format!("gemma4 system prompt prefill failed: {e}"))?;
             let kv_ms = t_kv.elapsed().as_millis() as u64;
-            (
-                LoadedBackend::Gemma4 {
-                    base_model,
-                    system_kv_tokens,
-                    rolling_cache: None,
-                },
-                kv_ms,
-            )
+            session.system_kv_tokens = sys_len;
+            (LoadedBackend::Gemma4 { engine, session }, sys_len, kv_ms)
         }
-        UnprefilledBackend::Gemma3(mut b) => {
+        "gemma3" | "gemma2" | "gemma" => {
+            let engine = Gemma3Engine::from_gguf(&gguf_view)
+                .map_err(|e| format!("failed to load gemma3 engine: {e}"))?;
+            drop(gguf_view);
             let sys_text = if is_function_router {
                 tokenizer.format_user_prefix(gemma3_backend::STATIC_SYSTEM_PROMPT)
             } else {
                 format_conversational_system_prefix(&tokenizer)
             };
-            b.prefill_system_prompt(&tokenizer, &sys_text)?;
-            let kv_ms = b.system_kv_prefill_ms();
-            (LoadedBackend::Gemma3(b), kv_ms)
+            let sys_tokens = tokenizer.encode(&sys_text, tokenizer.add_bos_token());
+            let sys_len = sys_tokens.len();
+            let mut session = engine.new_session((sys_len + 512).max(1536));
+            let t_kv = Instant::now();
+            engine
+                .forward_hidden(&mut session, &sys_tokens, 0, &pool)
+                .map_err(|e| format!("gemma3 system prompt prefill failed: {e}"))?;
+            let kv_ms = t_kv.elapsed().as_millis() as u64;
+            session.system_kv_tokens = sys_len;
+            (LoadedBackend::Gemma3 { engine, session }, sys_len, kv_ms)
         }
-    };
-
-    let system_kv_tokens = match &backend {
-        LoadedBackend::Gemma3(b) => b.system_kv_tokens(),
-        LoadedBackend::Gemma4 {
-            system_kv_tokens, ..
-        } => *system_kv_tokens,
+        other => {
+            return Err(format!("unsupported GGUF architecture `{other}`"));
+        }
     };
 
     let load_ms = t_load.elapsed().as_millis() as u64;
@@ -415,6 +400,8 @@ fn load_worker_state(
             agent_masker,
             english_allowed_mask,
             is_function_router,
+            pool,
+            logit_pairs_buf: Vec::with_capacity(4096),
             backend,
             info,
             load_ms,
@@ -662,42 +649,20 @@ fn run_inference(
     let t0 = Instant::now();
     let dynamic_turn = format_dynamic_turn(user_prompt, recent_events);
 
-    let (raw_json, generated_tokens) = match &mut state.backend {
-        LoadedBackend::Gemma3(b) => {
-            if state.is_function_router {
-                b.generate_constrained(
-                    &state.tokenizer,
-                    &mut state.masker,
-                    &dynamic_turn,
-                    DEFAULT_MAX_GEN_TOKENS,
-                )?
-            } else {
-                let suffix = state.tokenizer.format_chat_turn(&dynamic_turn);
-                b.generate_constrained_raw_suffix(
-                    &state.tokenizer,
-                    &mut state.masker,
-                    &suffix,
-                    DEFAULT_MAX_GEN_TOKENS,
-                )?
-            }
-        }
-        LoadedBackend::Gemma4 {
-            base_model,
-            system_kv_tokens,
-            rolling_cache,
-        } => {
-            let suffix = state.tokenizer.format_chat_turn(&dynamic_turn);
-            generate_gemma4_constrained_raw_suffix(
-                base_model,
-                *system_kv_tokens,
-                rolling_cache,
-                &state.tokenizer,
-                &mut state.masker,
-                &suffix,
-                DEFAULT_MAX_GEN_TOKENS,
-            )?
-        }
+    let suffix = if state.is_function_router {
+        state.tokenizer.format_user_suffix(&dynamic_turn)
+    } else {
+        state.tokenizer.format_chat_turn(&dynamic_turn)
     };
+    let (raw_json, generated_tokens) = generate_engine_constrained_raw_suffix(
+        &mut state.backend,
+        &state.pool,
+        &mut state.logit_pairs_buf,
+        &state.tokenizer,
+        &mut state.masker,
+        &suffix,
+        DEFAULT_MAX_GEN_TOKENS,
+    )?;
 
     let tool: SysAdminTool = serde_json::from_str(raw_json.trim())
         .map_err(|e| format!("grammar output `{raw_json}` failed SysAdminTool parse: {e}"))?;
@@ -756,27 +721,15 @@ fn run_agent_step(
         .as_mut()
         .ok_or_else(|| "conversational agent_masker not initialized".to_string())?;
 
-    let (raw_json, generated_tokens) = match &mut state.backend {
-        LoadedBackend::Gemma3(b) => b.generate_constrained_raw_suffix(
-            &state.tokenizer,
-            agent_masker,
-            &suffix,
-            MAX_AGENT_STEP_TOKENS,
-        )?,
-        LoadedBackend::Gemma4 {
-            base_model,
-            system_kv_tokens,
-            rolling_cache,
-        } => generate_gemma4_constrained_raw_suffix(
-            base_model,
-            *system_kv_tokens,
-            rolling_cache,
-            &state.tokenizer,
-            agent_masker,
-            &suffix,
-            MAX_AGENT_STEP_TOKENS,
-        )?,
-    };
+    let (raw_json, generated_tokens) = generate_engine_constrained_raw_suffix(
+        &mut state.backend,
+        &state.pool,
+        &mut state.logit_pairs_buf,
+        &state.tokenizer,
+        agent_masker,
+        &suffix,
+        MAX_AGENT_STEP_TOKENS,
+    )?;
 
     let decision: AgentDecision = serde_json::from_str(raw_json.trim())
         .map_err(|e| format!("agent grammar output `{raw_json}` failed AgentDecision parse: {e}"))?;
@@ -1210,41 +1163,21 @@ fn run_stream_english_reply(
     let mut utf8_buf = Vec::with_capacity(16);
     let mut trimmer = StreamTrimmer::default();
 
-    let gen_res = match &mut state.backend {
-        LoadedBackend::Gemma3(b) => b.stream_unconstrained_raw_suffix(
-            &state.tokenizer,
-            &suffix,
-            MAX_ENGLISH_REPLY_TOKENS,
-            &state.english_allowed_mask,
-            &stop_ids,
-            |tok_id| {
-                if let Some(bytes) = state.tokenizer.piece_bytes(tok_id as usize) {
-                    utf8_buf.extend_from_slice(bytes);
-                    drain_utf8_stream(&mut utf8_buf, &mut trimmer, stream_tx, false);
-                }
-            },
-        ),
-        LoadedBackend::Gemma4 {
-            base_model,
-            system_kv_tokens,
-            rolling_cache,
-        } => stream_gemma4_unconstrained_raw_suffix(
-            base_model,
-            *system_kv_tokens,
-            rolling_cache,
-            &state.tokenizer,
-            &suffix,
-            MAX_ENGLISH_REPLY_TOKENS,
-            &state.english_allowed_mask,
-            &stop_ids,
-            |tok_id| {
-                if let Some(bytes) = state.tokenizer.piece_bytes(tok_id as usize) {
-                    utf8_buf.extend_from_slice(bytes);
-                    drain_utf8_stream(&mut utf8_buf, &mut trimmer, stream_tx, false);
-                }
-            },
-        ),
-    };
+    let gen_res = stream_engine_unconstrained_raw_suffix(
+        &mut state.backend,
+        &state.pool,
+        &state.tokenizer,
+        &suffix,
+        MAX_ENGLISH_REPLY_TOKENS,
+        &state.english_allowed_mask,
+        &stop_ids,
+        |tok_id| {
+            if let Some(bytes) = state.tokenizer.piece_bytes(tok_id as usize) {
+                utf8_buf.extend_from_slice(bytes);
+                drain_utf8_stream(&mut utf8_buf, &mut trimmer, stream_tx, false);
+            }
+        },
+    );
 
     gen_res?;
     drain_utf8_stream(&mut utf8_buf, &mut trimmer, stream_tx, true);
@@ -1629,20 +1562,91 @@ fn try_coalesce_forced_tokens(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn generate_gemma4_constrained_raw_suffix(
-    base_model: &Gemma4Weights,
-    system_kv_tokens: usize,
-    rolling_cache: &mut Option<Gemma4RollingCache>,
+impl LoadedBackend {
+    fn system_kv_tokens(&self) -> usize {
+        match self {
+            Self::Gemma3 { session, .. } => session.system_kv_tokens,
+            Self::Gemma4 { session, .. } => session.system_kv_tokens,
+        }
+    }
+
+    fn tracked_suffix(&self) -> &[u32] {
+        match self {
+            Self::Gemma3 { session, .. } => &session.tracked_suffix,
+            Self::Gemma4 { session, .. } => &session.tracked_suffix,
+        }
+    }
+
+    fn forward_subset_at_suffix_offset(
+        &mut self,
+        offset: usize,
+        tokens: &[u32],
+        allowed_ids: &[u32],
+        pool: &TwoCorePool,
+        out_pairs: &mut Vec<(u32, f32)>,
+    ) -> Result<(), String> {
+        let sys_len = self.system_kv_tokens();
+        match self {
+            Self::Gemma3 { engine, session } => {
+                engine
+                    .forward_subset(session, tokens, sys_len + offset, allowed_ids, pool, out_pairs)
+                    .map_err(|e| format!("gemma3 forward_subset failed: {e}"))?;
+                session.tracked_suffix.truncate(offset);
+                session.tracked_suffix.extend_from_slice(tokens);
+            }
+            Self::Gemma4 { engine, session } => {
+                engine
+                    .forward_subset(session, tokens, sys_len + offset, allowed_ids, pool, out_pairs)
+                    .map_err(|e| format!("gemma4 forward_subset failed: {e}"))?;
+                session.tracked_suffix.truncate(offset);
+                session.tracked_suffix.extend_from_slice(tokens);
+            }
+        }
+        Ok(())
+    }
+
+    fn forward_masked_argmax_at_suffix_offset(
+        &mut self,
+        offset: usize,
+        tokens: &[u32],
+        allowed_mask: &[bool],
+        pool: &TwoCorePool,
+    ) -> Result<Option<u32>, String> {
+        let sys_len = self.system_kv_tokens();
+        match self {
+            Self::Gemma3 { engine, session } => {
+                let best = engine
+                    .forward_masked_argmax(session, tokens, sys_len + offset, allowed_mask, pool)
+                    .map_err(|e| format!("gemma3 forward_masked_argmax failed: {e}"))?;
+                session.tracked_suffix.truncate(offset);
+                session.tracked_suffix.extend_from_slice(tokens);
+                Ok(best)
+            }
+            Self::Gemma4 { engine, session } => {
+                let best = engine
+                    .forward_masked_argmax(session, tokens, sys_len + offset, allowed_mask, pool)
+                    .map_err(|e| format!("gemma4 forward_masked_argmax failed: {e}"))?;
+                session.tracked_suffix.truncate(offset);
+                session.tracked_suffix.extend_from_slice(tokens);
+                Ok(best)
+            }
+        }
+    }
+}
+
+fn generate_engine_constrained_raw_suffix(
+    backend: &mut LoadedBackend,
+    pool: &TwoCorePool,
+    logit_pairs: &mut Vec<(u32, f32)>,
     tokenizer: &GemmaTokenizer,
     masker: &mut SysAdminToolMasker,
     suffix_text: &str,
     max_gen_tokens: usize,
 ) -> Result<(String, usize), String> {
-    let (json, timings) = generate_gemma4_constrained_raw_suffix_timed(
-        base_model,
-        system_kv_tokens,
-        rolling_cache,
+    let (json, timings) = generate_engine_constrained_raw_suffix_timed(
+        backend,
+        pool,
+        logit_pairs,
         tokenizer,
         masker,
         suffix_text,
@@ -1651,17 +1655,15 @@ fn generate_gemma4_constrained_raw_suffix(
     Ok((json, timings.decode_tokens))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn generate_gemma4_constrained_raw_suffix_timed(
-    base_model: &Gemma4Weights,
-    system_kv_tokens: usize,
-    rolling_cache: &mut Option<Gemma4RollingCache>,
+fn generate_engine_constrained_raw_suffix_timed(
+    backend: &mut LoadedBackend,
+    pool: &TwoCorePool,
+    logit_pairs: &mut Vec<(u32, f32)>,
     tokenizer: &GemmaTokenizer,
     masker: &mut SysAdminToolMasker,
     suffix_text: &str,
     max_gen_tokens: usize,
 ) -> Result<(String, GenerationTimings), String> {
-    let mut session = base_model.clone();
     let suffix_tokens = tokenizer.encode(suffix_text, false);
     if suffix_tokens.is_empty() {
         return Err("encoded user turn suffix is empty".to_string());
@@ -1671,6 +1673,8 @@ fn generate_gemma4_constrained_raw_suffix_timed(
     let mut dfa_state = masker.start_session();
     let mut generated = Vec::with_capacity(max_gen_tokens);
 
+    // Jump-forward root prefix: coalesce deterministic JSON headers (`{"tool":` or `{"action":`)
+    // directly onto the prefill batch when no vocabulary token spans past the delimiter.
     let mut full_prefill_tokens = suffix_tokens;
     if let Some((root_forced, next_dfa)) =
         try_coalesce_forced_tokens(tokenizer, masker, dfa_state, max_gen_tokens)
@@ -1692,37 +1696,19 @@ fn generate_gemma4_constrained_raw_suffix_timed(
         ));
     }
 
-    let reuse_len = rolling_cache
-        .as_ref()
-        .map(|rc| {
-            common_token_prefix_len(&rc.suffix_tokens, &full_prefill_tokens)
-                .min(full_prefill_tokens.len().saturating_sub(1))
-        })
-        .unwrap_or(0);
+    // Zero-copy `O(1)` KV cursor reuse over `session.tracked_suffix`:
+    let reuse_len = common_token_prefix_len(backend.tracked_suffix(), &full_prefill_tokens)
+        .min(full_prefill_tokens.len().saturating_sub(1));
 
     let t_prefill = Instant::now();
-    if reuse_len > 0 {
-        if let Some(rc) = rolling_cache.as_ref() {
-            session
-                .restore_kv_prefix(&rc.kv_caches, system_kv_tokens + reuse_len)
-                .map_err(|e| format!("gemma4 KV prefix restore failed: {e}"))?;
-        }
-    }
-
     let mut allowed_ids = masker.allowed_token_ids(dfa_state);
     let delta_tokens = &full_prefill_tokens[reuse_len..];
-    let delta_tensor = Tensor::new(delta_tokens, &Device::Cpu)
-        .and_then(|t| t.unsqueeze(0))
-        .map_err(|e| format!("gemma4 suffix tensor error: {e}"))?;
-    let mut logit_pairs = session
-        .forward_subset(&delta_tensor, system_kv_tokens + reuse_len, &allowed_ids)
-        .map_err(|e| format!("gemma4 suffix prefill failed: {e}"))?;
+    backend.forward_subset_at_suffix_offset(reuse_len, delta_tokens, &allowed_ids, pool, logit_pairs)?;
     let prefill_us = t_prefill.elapsed().as_micros() as u64;
 
     let t_decode = Instant::now();
-    let mut pos = system_kv_tokens + full_prefill_tokens.len();
-    let mut cached_seq = full_prefill_tokens;
-
+    let mut suffix_cursor = full_prefill_tokens.len();
+    let mut step_batch = Vec::with_capacity(8);
     while generated.len() < max_gen_tokens {
         let (next_tok_u32, best_logit) = logit_pairs
             .iter()
@@ -1745,7 +1731,8 @@ fn generate_gemma4_constrained_raw_suffix_timed(
             break;
         }
 
-        let mut step_batch = vec![next_tok_u32];
+        step_batch.clear();
+        step_batch.push(next_tok_u32);
         let remaining = max_gen_tokens.saturating_sub(generated.len());
         if remaining > 0 {
             if let Some((forced, next_dfa)) =
@@ -1761,14 +1748,14 @@ fn generate_gemma4_constrained_raw_suffix_timed(
         }
 
         allowed_ids = masker.allowed_token_ids(dfa_state);
-        let input = Tensor::new(step_batch.as_slice(), &Device::Cpu)
-            .and_then(|t| t.unsqueeze(0))
-            .map_err(|e| format!("tensor error: {e}"))?;
-        logit_pairs = session
-            .forward_subset(&input, pos, &allowed_ids)
-            .map_err(|e| format!("gemma4 decode step failed: {e}"))?;
-        pos += step_batch.len();
-        cached_seq.extend_from_slice(&step_batch);
+        backend.forward_subset_at_suffix_offset(
+            suffix_cursor,
+            &step_batch,
+            &allowed_ids,
+            pool,
+            logit_pairs,
+        )?;
+        suffix_cursor += step_batch.len();
     }
     let decode_us = t_decode.elapsed().as_micros() as u64;
 
@@ -1778,11 +1765,6 @@ fn generate_gemma4_constrained_raw_suffix_timed(
             "decode reached max_gen_tokens ({max_gen_tokens}) before completing JSON: `{partial}`"
         ));
     }
-
-    *rolling_cache = Some(Gemma4RollingCache {
-        suffix_tokens: cached_seq,
-        kv_caches: session.snapshot_kv_caches(),
-    });
 
     let timings = GenerationTimings {
         prefill_tokens,
@@ -1794,10 +1776,9 @@ fn generate_gemma4_constrained_raw_suffix_timed(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stream_gemma4_unconstrained_raw_suffix<F>(
-    base_model: &Gemma4Weights,
-    system_kv_tokens: usize,
-    rolling_cache: &mut Option<Gemma4RollingCache>,
+fn stream_engine_unconstrained_raw_suffix<F>(
+    backend: &mut LoadedBackend,
+    pool: &TwoCorePool,
     tokenizer: &GemmaTokenizer,
     suffix_text: &str,
     max_gen_tokens: usize,
@@ -1808,10 +1789,9 @@ fn stream_gemma4_unconstrained_raw_suffix<F>(
 where
     F: FnMut(u32),
 {
-    let _ = stream_gemma4_unconstrained_raw_suffix_timed(
-        base_model,
-        system_kv_tokens,
-        rolling_cache,
+    let _ = stream_engine_unconstrained_raw_suffix_timed(
+        backend,
+        pool,
         tokenizer,
         suffix_text,
         max_gen_tokens,
@@ -1823,10 +1803,9 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stream_gemma4_unconstrained_raw_suffix_timed<F>(
-    base_model: &Gemma4Weights,
-    system_kv_tokens: usize,
-    rolling_cache: &mut Option<Gemma4RollingCache>,
+fn stream_engine_unconstrained_raw_suffix_timed<F>(
+    backend: &mut LoadedBackend,
+    pool: &TwoCorePool,
     tokenizer: &GemmaTokenizer,
     suffix_text: &str,
     max_gen_tokens: usize,
@@ -1837,47 +1816,26 @@ fn stream_gemma4_unconstrained_raw_suffix_timed<F>(
 where
     F: FnMut(u32),
 {
-    let mut session = base_model.clone();
     let suffix_tokens = tokenizer.encode(suffix_text, false);
     if suffix_tokens.is_empty() {
         return Err("encoded reply suffix is empty".to_string());
     }
     let prefill_tokens = suffix_tokens.len();
 
-    let reuse_len = rolling_cache
-        .as_ref()
-        .map(|rc| {
-            common_token_prefix_len(&rc.suffix_tokens, &suffix_tokens)
-                .min(suffix_tokens.len().saturating_sub(1))
-        })
-        .unwrap_or(0);
-
     let t_prefill = Instant::now();
-    if reuse_len > 0 {
-        if let Some(rc) = rolling_cache.as_ref() {
-            session
-                .restore_kv_prefix(&rc.kv_caches, system_kv_tokens + reuse_len)
-                .map_err(|e| format!("gemma4 reply KV prefix restore failed: {e}"))?;
-        }
-    }
-
+    let reuse_len = common_token_prefix_len(backend.tracked_suffix(), &suffix_tokens)
+        .min(suffix_tokens.len().saturating_sub(1));
     let delta_tokens = &suffix_tokens[reuse_len..];
-    let suffix_tensor = Tensor::new(delta_tokens, &Device::Cpu)
-        .and_then(|t| t.unsqueeze(0))
-        .map_err(|e| format!("gemma4 reply suffix tensor error: {e}"))?;
-    let mut logits = session
-        .forward(&suffix_tensor, system_kv_tokens + reuse_len)
-        .and_then(|t| t.squeeze(0)?.to_dtype(DType::F32)?.to_vec1::<f32>())
-        .map_err(|e| format!("gemma4 reply prefill failed: {e}"))?;
+    let mut next_opt =
+        backend.forward_masked_argmax_at_suffix_offset(reuse_len, delta_tokens, allowed_mask, pool)?;
     let prefill_us = t_prefill.elapsed().as_micros() as u64;
 
     let t_decode = Instant::now();
-    let mut pos = system_kv_tokens + suffix_tokens.len();
-    let mut cached_seq = suffix_tokens;
+    let mut suffix_cursor = suffix_tokens.len();
     let mut decode_tokens = 0usize;
 
     for _step in 0..max_gen_tokens {
-        let Some(next_tok_u32) = select_masked_argmax(&logits, allowed_mask) else {
+        let Some(next_tok_u32) = next_opt else {
             break;
         };
         if stop_ids.contains(&next_tok_u32) {
@@ -1886,22 +1844,16 @@ where
         decode_tokens += 1;
         on_token_id(next_tok_u32);
 
-        let input = Tensor::new(&[next_tok_u32], &Device::Cpu)
-            .and_then(|t| t.unsqueeze(0))
-            .map_err(|e| format!("gemma4 reply token tensor error: {e}"))?;
-        logits = session
-            .forward(&input, pos)
-            .and_then(|t| t.squeeze(0)?.to_dtype(DType::F32)?.to_vec1::<f32>())
-            .map_err(|e| format!("gemma4 reply decode step failed: {e}"))?;
-        pos += 1;
-        cached_seq.push(next_tok_u32);
+        let single = [next_tok_u32];
+        next_opt = backend.forward_masked_argmax_at_suffix_offset(
+            suffix_cursor,
+            &single,
+            allowed_mask,
+            pool,
+        )?;
+        suffix_cursor += 1;
     }
     let decode_us = t_decode.elapsed().as_micros() as u64;
-
-    *rolling_cache = Some(Gemma4RollingCache {
-        suffix_tokens: cached_seq,
-        kv_caches: session.snapshot_kv_caches(),
-    });
 
     Ok(GenerationTimings {
         prefill_tokens,
@@ -1975,30 +1927,16 @@ fn run_inference_benchmark(
                 tag.to_string()
             };
             let (raw_json, timings) = if state.is_function_router {
-                match &mut state.backend {
-                    LoadedBackend::Gemma3(b) => b.generate_constrained_timed(
-                        &state.tokenizer,
-                        &mut state.masker,
-                        prompt,
-                        DEFAULT_MAX_GEN_TOKENS,
-                    )?,
-                    LoadedBackend::Gemma4 {
-                        base_model,
-                        system_kv_tokens,
-                        rolling_cache,
-                    } => {
-                        let suffix = state.tokenizer.format_chat_turn(prompt);
-                        generate_gemma4_constrained_raw_suffix_timed(
-                            base_model,
-                            *system_kv_tokens,
-                            rolling_cache,
-                            &state.tokenizer,
-                            &mut state.masker,
-                            &suffix,
-                            DEFAULT_MAX_GEN_TOKENS,
-                        )?
-                    }
-                }
+                let suffix = state.tokenizer.format_user_suffix(prompt);
+                generate_engine_constrained_raw_suffix_timed(
+                    &mut state.backend,
+                    &state.pool,
+                    &mut state.logit_pairs_buf,
+                    &state.tokenizer,
+                    &mut state.masker,
+                    &suffix,
+                    DEFAULT_MAX_GEN_TOKENS,
+                )?
             } else {
                 let history = [ConversationTurn {
                     role: TurnRole::User,
@@ -2009,27 +1947,15 @@ fn run_inference_benchmark(
                     .agent_masker
                     .as_mut()
                     .ok_or_else(|| "missing agent decision masker".to_string())?;
-                match &mut state.backend {
-                    LoadedBackend::Gemma3(b) => b.generate_constrained_raw_suffix_timed(
-                        &state.tokenizer,
-                        agent_masker,
-                        &suffix,
-                        MAX_AGENT_STEP_TOKENS,
-                    )?,
-                    LoadedBackend::Gemma4 {
-                        base_model,
-                        system_kv_tokens,
-                        rolling_cache,
-                    } => generate_gemma4_constrained_raw_suffix_timed(
-                        base_model,
-                        *system_kv_tokens,
-                        rolling_cache,
-                        &state.tokenizer,
-                        agent_masker,
-                        &suffix,
-                        MAX_AGENT_STEP_TOKENS,
-                    )?,
-                }
+                generate_engine_constrained_raw_suffix_timed(
+                    &mut state.backend,
+                    &state.pool,
+                    &mut state.logit_pairs_buf,
+                    &state.tokenizer,
+                    agent_masker,
+                    &suffix,
+                    MAX_AGENT_STEP_TOKENS,
+                )?
             };
 
             let sample = timings_to_sample(&label, "constrained_tool", timings, raw_json);
@@ -2078,39 +2004,20 @@ fn run_inference_benchmark(
         let suffix = format_conversational_reply_suffix(&state.tokenizer, &reply_history, &[]);
         let stop_ids = state.tokenizer.stop_token_ids();
         let mut preview_bytes = Vec::new();
-        let timings = match &mut state.backend {
-            LoadedBackend::Gemma3(b) => b.stream_unconstrained_raw_suffix_timed(
-                &state.tokenizer,
-                &suffix,
-                48,
-                &state.english_allowed_mask,
-                &stop_ids,
-                |tok_id| {
-                    if let Some(bytes) = state.tokenizer.piece_bytes(tok_id as usize) {
-                        preview_bytes.extend_from_slice(bytes);
-                    }
-                },
-            )?,
-            LoadedBackend::Gemma4 {
-                base_model,
-                system_kv_tokens,
-                rolling_cache,
-            } => stream_gemma4_unconstrained_raw_suffix_timed(
-                base_model,
-                *system_kv_tokens,
-                rolling_cache,
-                &state.tokenizer,
-                &suffix,
-                48,
-                &state.english_allowed_mask,
-                &stop_ids,
-                |tok_id| {
-                    if let Some(bytes) = state.tokenizer.piece_bytes(tok_id as usize) {
-                        preview_bytes.extend_from_slice(bytes);
-                    }
-                },
-            )?,
-        };
+        let timings = stream_engine_unconstrained_raw_suffix_timed(
+            &mut state.backend,
+            &state.pool,
+            &state.tokenizer,
+            &suffix,
+            48,
+            &state.english_allowed_mask,
+            &stop_ids,
+            |tok_id| {
+                if let Some(bytes) = state.tokenizer.piece_bytes(tok_id as usize) {
+                    preview_bytes.extend_from_slice(bytes);
+                }
+            },
+        )?;
         let preview = String::from_utf8_lossy(&preview_bytes).into_owned();
         let eng_sample = timings_to_sample("english_reply_stream", "english_reply", timings, preview);
         let ttft = eng_sample.ttft_ms;
@@ -2147,29 +2054,11 @@ fn detect_quant_format(ct: &gguf_file::Content) -> String {
     "gguf".to_string()
 }
 
-/// Estimate eager heap RAM required for model weights (excluding `mmap`-backed lazy
-/// `per_layer_token_embd.weight` and `token_embd.weight` when tied) plus 48 MiB runtime
-/// headroom, and refuse cleanly before allocation if `/proc/meminfo` `MemAvailable` is lower.
-fn estimate_eager_heap_bytes(ct: &gguf_file::Content) -> u64 {
-    let has_explicit_output = ct.tensor_infos.contains_key("output.weight");
-    let mut eager_bytes: u64 = 0;
-
-    for (name, info) in &ct.tensor_infos {
-        if name == "per_layer_token_embd.weight" {
-            continue;
-        }
-        if name == "token_embd.weight" && !has_explicit_output {
-            continue;
-        }
-        let elems = info.shape.elem_count() as u64;
-        let bsz = info.ggml_dtype.block_size() as u64;
-        let tsz = info.ggml_dtype.type_size() as u64;
-        if bsz > 0 {
-            eager_bytes = eager_bytes.saturating_add((elems / bsz).saturating_mul(tsz));
-        }
-    }
-    // ~192 MiB headroom for 262k tokenizer/DFA tries, KV caches, and Candle scratch buffers.
-    eager_bytes.saturating_add(192 * 1024 * 1024)
+/// Estimate eager anonymous heap RAM required by `gguf-engine` (all 2D weight matrices and
+/// embeddings remain read-only `mmap` page-cache backed; heap holds only tokenizer/DFA tries,
+/// pre-allocated KV caches, and scratch arena) and refuse cleanly if `MemAvailable` is lower.
+fn estimate_eager_heap_bytes(_ct: &gguf_file::Content) -> u64 {
+    96 * 1024 * 1024
 }
 
 fn read_proc_mem_available_bytes() -> Option<u64> {
@@ -2487,7 +2376,10 @@ mod tests {
             let tid: libc::pid_t = entry.file_name().to_str().unwrap().parse().unwrap();
             let comm = std::fs::read_to_string(entry.path().join("comm")).unwrap();
             let comm = comm.trim();
-            if comm == "gemma-infer" || comm.starts_with("candle-bp-") {
+            if comm == "gemma-infer"
+                || comm.starts_with("gguf-idle-")
+                || comm.starts_with("candle-bp-")
+            {
                 // SAFETY: `tid` is an active thread in `/proc/self/task`.
                 let policy = unsafe { libc::sched_getscheduler(tid) };
                 assert_eq!(
@@ -2672,6 +2564,7 @@ mod tests {
     #[test]
     fn synthetic_conversational_gemma4_end_to_end_agent_step_and_live_streaming() {
         use candle_core::quantized::{GgmlDType, QTensor};
+        use candle_core::{Device, Tensor};
         use std::fs::OpenOptions;
         use std::io::Write;
         use tokenizer::{TOKEN_TYPE_BYTE, TOKEN_TYPE_CONTROL, TOKEN_TYPE_NORMAL};

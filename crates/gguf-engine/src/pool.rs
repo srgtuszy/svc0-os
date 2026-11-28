@@ -247,10 +247,16 @@ fn apply_affinity_and_sched_idle(cpus: &[usize]) {
             let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &target_set);
         }
     }
-    // SAFETY: `sched_param` is POD (`sched_priority: 0` required for `SCHED_IDLE`, zeroed for musl extra fields); `pid=0` targets current thread.
+    // SAFETY: Direct `SYS_sched_setscheduler` syscall bypasses musl's `-ENOSYS` libc wrapper;
+    // `sched_param` is zeroed (`sched_priority: 0` required for `SCHED_IDLE`), `pid=0` targets current TID.
     unsafe {
         let mut param: libc::sched_param = std::mem::zeroed();
         param.sched_priority = 0;
-        let _ = libc::sched_setscheduler(0, libc::SCHED_IDLE, &param);
+        let _ = libc::syscall(
+            libc::SYS_sched_setscheduler,
+            0 as libc::pid_t,
+            libc::SCHED_IDLE,
+            &param as *const libc::sched_param,
+        );
     }
 }

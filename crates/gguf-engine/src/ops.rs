@@ -68,9 +68,10 @@ pub fn par_matmul_batch(
     }
 
     let ptr = SendMutPtr(dst_batch.as_mut_ptr());
-    // Split across output `rows` (in tiles of 64 rows for L1/L2 locality across `seq_len` tokens!)
+    // Split across output `rows` in L1D-resident 8-row micro-tiles (~7–13 KiB < 32 KiB Zen 4 / 64 KiB Cortex-A76 L1D)
+    // so each weight tile is streamed from DRAM/page-cache ONCE across all `seq_len` prefill tokens.
     pool.par_range(rows, 4, 32, |_tid, r_start, r_end| {
-        const ROW_TILE: usize = 64;
+        const ROW_TILE: usize = 8;
         let mut rt = r_start;
         while rt < r_end {
             let rt_end = (rt + ROW_TILE).min(r_end);
@@ -116,7 +117,8 @@ pub fn par_fused_geglu_batch(
     }
 
     pool.par_range(rows, 4, 32, |_tid, r_start, r_end| {
-        const ROW_TILE: usize = 64;
+        // 4 gate rows + 4 up rows (~7–13 KiB) stay 100% L1D-resident across all `seq_len` tokens.
+        const ROW_TILE: usize = 4;
         let mut rt = r_start;
         while rt < r_end {
             let rt_end = (rt + ROW_TILE).min(r_end);

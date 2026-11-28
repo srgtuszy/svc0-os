@@ -9,6 +9,7 @@ abi-contract.workspace = true
 candle-core.workspace = true
 candle-nn.workspace = true
 candle-transformers.workspace = true
+gguf-engine.workspace = true
 half.workspace = true
 libc.workspace = true
 memmap2.workspace = true

@@ -17,13 +17,16 @@ pub mod quantized_gemma4;
 pub mod tokenizer;
 
 use abi_contract::{
-    AgentDecision, AgentStepOutcome, ConversationTurn, InferenceBenchReport, InferencePhaseSample,
-    KernelEvent, LlmConstrainedEngine, LlmInferenceOutcome, ModelLoadMetrics, ModelRuntimeInfo,
-    SysAdminTool, ToolOutput, ToolResult, TurnRole,
+    parse_any_agent_decision, parse_any_sysadmin_tool, parse_pythonic_decision, AgentDecision,
+    AgentStepOutcome, ConversationTurn, InferenceBenchReport, InferencePhaseSample, KernelEvent,
+    LlmConstrainedEngine, LlmInferenceOutcome, ModelLoadMetrics, ModelRuntimeInfo, ParamType,
+    ParsedPythonicDecision, PluginFilter, PluginHost, PluginSource, PluginSpec, StringConstraint,
+    SysAdminTool, ToolOutput, ToolResult, ToolSafetyClass, TurnRole, DEFAULT_TOP_K_PLUGINS,
 };
 use candle_core::quantized::gguf_file;
 use gguf_engine::{Gemma3Engine, Gemma3Session, Gemma4Engine, Gemma4Session, GgufModelFile, TwoCorePool};
 use memmap2::MmapOptions;
+use plugin_registry::PluginRegistry;
 use std::fs::File;
 use std::io::Cursor;
 use std::path::Path;
@@ -34,11 +37,16 @@ use gemma3_backend::GenerationTimings;
 use grammar::{SchemaDfa, SysAdminToolMasker};
 use tokenizer::GemmaTokenizer;
 
-/// Compact (<280-token) conversational system prompt evaluated once at load time and
+/// Compact (~60-75 token) conversational base persona evaluated once at load time and
 /// KV-prefix cached for general conversational models (`Gemma 3 1B/4B` and `Gemma 4 E2B`).
 pub const CONVERSATIONAL_AGENT_SYSTEM_PROMPT: &str = "\
-Linux PID 1 agent. Emit JSON {\"action\":\"tool\",\"tool\":{\"tool\":\"<name>\",...}} for OS checks or actions; emit {\"action\":\"reply\"} ONLY for chat, after all needed tools ran, or to refuse shells, protected paths, or PID<=1.
-Tools: list_processes, get_memory_stats, get_disk_usage, list_net_interfaces, get_psi_pressure, read_kernel_logs, get_hardware_telemetry, set_link_state, set_cpu_governor, write_sysctl, kill_process, system_reboot, search_packages, list_installed_packages, install_package, remove_package, list_services, read_service_logs, upsert_service, control_service, run_package_binary, read_config_file, write_managed_file, get_wifi_status, scan_wifi_networks, connect_wifi, gpio_info, gpio_read, gpio_write, i2c_scan, i2c_read_reg, i2c_write_reg, list_scripts, run_script";
+Linux PID 1 OS agent. Emit one Pythonic call <tool>(<arg>=<val>) to inspect or change the system, using only the declared tools and parameters. Emit reply() ONLY for general chat, after all needed tool calls finish, or to refuse shells, protected paths, or PID<=1.";
+
+/// Minimal (<30 token) static developer prefix evaluated once at load time for `FunctionGemma-270M`.
+pub const ROUTER_SYSTEM_PREFIX: &str = "\
+<start_of_turn>developer
+Emit <tool>(<arg>=<val>) matching one declaration:
+";
 
 const ENGLISH_REPLY_INSTRUCTION: &str = "Respond to the user in 1-3 clear, concise plain-English sentences summarizing the result (no JSON, no markdown code blocks):";
 
@@ -47,6 +55,136 @@ const DEFAULT_MAX_GEN_TOKENS: usize = 64;
 const MAX_AGENT_STEP_TOKENS: usize = 128;
 const MAX_ENGLISH_REPLY_TOKENS: usize = 128;
 const MAX_HISTORY_TURNS: usize = 10;
+const SUBSET_DFA_CACHE_CAPACITY: usize = 32;
+
+fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+fn fnv1a_hash_str(mut h: u64, s: &str) -> u64 {
+    h = fnv1a_update(h, &(s.len() as u64).to_le_bytes());
+    fnv1a_update(h, s.as_bytes())
+}
+
+fn fnv1a_hash_string_constraint(mut h: u64, c: &StringConstraint) -> u64 {
+    match c {
+        StringConstraint::Identifier {
+            max_len,
+            allow_dot_plus,
+            exclude_shells,
+        } => {
+            h = fnv1a_update(h, &[1, *max_len, *allow_dot_plus as u8, *exclude_shells as u8]);
+        }
+        StringConstraint::InterfaceName => h = fnv1a_update(h, &[2]),
+        StringConstraint::SysctlKey => h = fnv1a_update(h, &[3]),
+        StringConstraint::MountPath => h = fnv1a_update(h, &[4]),
+        StringConstraint::ManagedFilePath => h = fnv1a_update(h, &[5]),
+        StringConstraint::ScriptTarget => h = fnv1a_update(h, &[6]),
+        StringConstraint::PrintableAscii { min_len, max_len } => {
+            h = fnv1a_update(h, &[7, *min_len]);
+            h = fnv1a_update(h, &max_len.to_le_bytes());
+        }
+        StringConstraint::SafeToken { max_len } => {
+            h = fnv1a_update(h, &[8]);
+            h = fnv1a_update(h, &max_len.to_le_bytes());
+        }
+    }
+    h
+}
+
+fn fnv1a_hash_param_type(mut h: u64, ty: &ParamType) -> u64 {
+    match ty {
+        ParamType::Uint { min, max } => {
+            h = fnv1a_update(h, &[1]);
+            h = fnv1a_update(h, &min.to_le_bytes());
+            h = fnv1a_update(h, &max.to_le_bytes());
+        }
+        ParamType::Bool => {
+            h = fnv1a_update(h, &[2]);
+        }
+        ParamType::Enum { values } => {
+            h = fnv1a_update(h, &[3]);
+            h = fnv1a_update(h, &(values.len() as u64).to_le_bytes());
+            for v in values {
+                h = fnv1a_hash_str(h, v);
+            }
+        }
+        ParamType::Str { constraint } => {
+            h = fnv1a_update(h, &[4]);
+            h = fnv1a_hash_string_constraint(h, constraint);
+        }
+        ParamType::StrList { max_items, item } => {
+            h = fnv1a_update(h, &[5, *max_items]);
+            h = fnv1a_hash_string_constraint(h, item);
+        }
+    }
+    h
+}
+
+/// Deterministic 64-bit FNV-1a signature over a Top-K slice of [`PluginSpec`]s.
+pub fn fnv1a_plugin_specs_signature(specs: &[PluginSpec]) -> u64 {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    h = fnv1a_update(h, &(specs.len() as u64).to_le_bytes());
+    for spec in specs {
+        h = fnv1a_hash_str(h, &spec.name);
+        h = fnv1a_update(h, &(spec.params.len() as u64).to_le_bytes());
+        for p in &spec.params {
+            h = fnv1a_hash_str(h, &p.name);
+            h = fnv1a_update(h, &[p.required as u8]);
+            h = fnv1a_hash_param_type(h, &p.ty);
+        }
+    }
+    h
+}
+
+/// Bounded 32-entry LRU cache of compiled Top-K Pythonic [`SysAdminToolMasker`]s sharing
+/// a single [`SharedVocabIndex`] (`0` duplicate vocabulary memory).
+struct SubsetDfaCache {
+    capacity: usize,
+    entries: Vec<((u64, bool), SysAdminToolMasker)>,
+}
+
+impl SubsetDfaCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            entries: Vec::with_capacity(capacity.min(SUBSET_DFA_CACHE_CAPACITY)),
+        }
+    }
+
+    fn get_or_compile(
+        &mut self,
+        base_masker: &SysAdminToolMasker,
+        specs: &[PluginSpec],
+        include_reply: bool,
+    ) -> Result<&mut SysAdminToolMasker, String> {
+        let key = (fnv1a_plugin_specs_signature(specs), include_reply);
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            if pos + 1 < self.entries.len() {
+                let item = self.entries.remove(pos);
+                self.entries.push(item);
+            }
+            return Ok(&mut self.entries.last_mut().unwrap().1);
+        }
+
+        let dfa = SchemaDfa::from_plugin_specs(specs, include_reply)?;
+        let masker = base_masker.with_shared_vocab(dfa);
+        if self.entries.len() >= self.capacity {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, masker));
+        Ok(&mut self.entries.last_mut().unwrap().1)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
 
 enum LoadedBackend {
     Gemma3 {
@@ -62,7 +200,8 @@ enum LoadedBackend {
 struct WorkerState {
     tokenizer: GemmaTokenizer,
     masker: SysAdminToolMasker,
-    agent_masker: Option<SysAdminToolMasker>,
+    subset_dfa_cache: SubsetDfaCache,
+    fallback_registry: PluginRegistry,
     english_allowed_mask: Vec<bool>,
     is_function_router: bool,
     pool: TwoCorePool,
@@ -82,12 +221,14 @@ enum WorkerRequest {
     Infer {
         user_prompt: String,
         recent_events: Vec<KernelEvent>,
+        candidate_plugins: Vec<PluginSpec>,
         reply: mpsc::Sender<Result<LlmInferenceOutcome, String>>,
     },
     InferAgentStep {
         history: Vec<ConversationTurn>,
         recent_events: Vec<KernelEvent>,
         step_index: usize,
+        candidate_plugins: Vec<PluginSpec>,
         reply: mpsc::Sender<Result<AgentStepOutcome, String>>,
     },
     StreamEnglishReply {
@@ -220,12 +361,14 @@ impl GemmaLlmHarness {
                                 WorkerRequest::Infer {
                                     user_prompt,
                                     recent_events,
+                                    candidate_plugins,
                                     reply,
                                 } => {
                                     let res = run_inference(
                                         &mut worker_state,
                                         &user_prompt,
                                         &recent_events,
+                                        &candidate_plugins,
                                     );
                                     let _ = reply.send(res);
                                 }
@@ -233,6 +376,7 @@ impl GemmaLlmHarness {
                                     history,
                                     recent_events,
                                     step_index,
+                                    candidate_plugins,
                                     reply,
                                 } => {
                                     let res = run_agent_step(
@@ -240,6 +384,7 @@ impl GemmaLlmHarness {
                                         &history,
                                         &recent_events,
                                         step_index,
+                                        &candidate_plugins,
                                     );
                                     let _ = reply.send(res);
                                 }
@@ -326,14 +471,15 @@ fn load_worker_state(
 
     let pool = TwoCorePool::new(&pinned_idle_cpus);
 
-    let masker = SysAdminToolMasker::new(&tokenizer)?;
-    let (agent_masker, english_allowed_mask) = if is_function_router {
-        (None, Vec::new())
+    let fallback_registry = PluginRegistry::with_core_plugins();
+    let initial_specs = fallback_registry.list_plugins(PluginFilter::All);
+    let base_dfa = SchemaDfa::from_plugin_specs(&initial_specs, true)?;
+    let masker = SysAdminToolMasker::from_dfa(base_dfa, &tokenizer)?;
+    let subset_dfa_cache = SubsetDfaCache::new(SUBSET_DFA_CACHE_CAPACITY);
+    let english_allowed_mask = if is_function_router {
+        Vec::new()
     } else {
-        (
-            Some(masker.with_shared_vocab(SchemaDfa::from_agent_decision_schema()?)),
-            build_english_allowed_mask(&tokenizer),
-        )
+        build_english_allowed_mask(&tokenizer)
     };
 
     let (backend, system_kv_tokens, system_kv_prefill_ms) = match arch.as_str() {
@@ -358,7 +504,7 @@ fn load_worker_state(
                 .map_err(|e| format!("failed to load gemma3 engine: {e}"))?;
             drop(gguf_view);
             let sys_text = if is_function_router {
-                tokenizer.format_user_prefix(gemma3_backend::STATIC_SYSTEM_PROMPT)
+                ROUTER_SYSTEM_PREFIX.to_string()
             } else {
                 format_conversational_system_prefix(&tokenizer)
             };
@@ -397,7 +543,8 @@ fn load_worker_state(
         WorkerState {
             tokenizer,
             masker,
-            agent_masker,
+            subset_dfa_cache,
+            fallback_registry,
             english_allowed_mask,
             is_function_router,
             pool,
@@ -445,7 +592,7 @@ fn format_conversational_system_prefix(tokenizer: &GemmaTokenizer) -> String {
         format!("{s}system\n{CONVERSATIONAL_AGENT_SYSTEM_PROMPT}{e}\n")
     } else {
         format!(
-            "{s}user\n{CONVERSATIONAL_AGENT_SYSTEM_PROMPT}\n\ninstall Alpine package htop{e}\n{s}model\n{{\"action\":\"tool\",\"tool\":{{\"tool\":\"install_package\",\"name\":\"htop\"}}}}{e}\n{s}user\nTool result: installed htop\nIf the user's request is now answered or complete, output {{\"action\":\"reply\"}}; otherwise invoke the next required tool.{e}\n{s}model\n{{\"action\":\"reply\"}}{e}\n{s}user\nhello!{e}\n{s}model\n{{\"action\":\"reply\"}}{e}\n"
+            "{s}user\n{CONVERSATIONAL_AGENT_SYSTEM_PROMPT}\n\ninstall htop{e}\n{s}model\ninstall_package(name=\"htop\"){e}\n{s}user\nTool result: installed htop\nEmit reply() or next <tool>(<arg>=<val>):{e}\n{s}model\nreply(){e}\n"
         )
     }
 }
@@ -477,6 +624,15 @@ impl LlmConstrainedEngine for GemmaLlmHarness {
         user_prompt: &str,
         recent_events: &[KernelEvent],
     ) -> Result<LlmInferenceOutcome, String> {
+        self.infer_tool_with_plugins(user_prompt, recent_events, &[])
+    }
+
+    fn infer_tool_with_plugins(
+        &self,
+        user_prompt: &str,
+        recent_events: &[KernelEvent],
+        candidate_plugins: &[PluginSpec],
+    ) -> Result<LlmInferenceOutcome, String> {
         let Some(worker) = &self.worker else {
             return Err(format!(
                 "LLM model not loaded at `{}` ({})",
@@ -497,6 +653,7 @@ impl LlmConstrainedEngine for GemmaLlmHarness {
                 .send(WorkerRequest::Infer {
                     user_prompt: user_prompt.to_string(),
                     recent_events: recent_events.to_vec(),
+                    candidate_plugins: candidate_plugins.to_vec(),
                     reply: reply_tx,
                 })
                 .map_err(|_| "inference worker thread terminated".to_string())?;
@@ -516,6 +673,16 @@ impl LlmConstrainedEngine for GemmaLlmHarness {
         history: &[ConversationTurn],
         recent_events: &[KernelEvent],
         step_index: usize,
+    ) -> Result<AgentStepOutcome, String> {
+        self.infer_agent_step_with_plugins(history, recent_events, step_index, &[])
+    }
+
+    fn infer_agent_step_with_plugins(
+        &self,
+        history: &[ConversationTurn],
+        recent_events: &[KernelEvent],
+        step_index: usize,
+        candidate_plugins: &[PluginSpec],
     ) -> Result<AgentStepOutcome, String> {
         let Some(worker) = &self.worker else {
             return Err(format!(
@@ -538,6 +705,7 @@ impl LlmConstrainedEngine for GemmaLlmHarness {
                     history: history.to_vec(),
                     recent_events: recent_events.to_vec(),
                     step_index,
+                    candidate_plugins: candidate_plugins.to_vec(),
                     reply: reply_tx,
                 })
                 .map_err(|_| "inference worker thread terminated".to_string())?;
@@ -641,33 +809,135 @@ fn format_dynamic_turn(user_prompt: &str, recent_events: &[KernelEvent]) -> Stri
     s
 }
 
+fn resolve_candidates(
+    fallback_registry: &PluginRegistry,
+    query: &str,
+    history: &[ConversationTurn],
+    recent_events: &[KernelEvent],
+    candidate_plugins: &[PluginSpec],
+) -> Vec<PluginSpec> {
+    if candidate_plugins.is_empty() {
+        fallback_registry.retrieve_top_k(query, history, recent_events, DEFAULT_TOP_K_PLUGINS)
+    } else {
+        candidate_plugins
+            .iter()
+            .filter(|p| p.enabled)
+            .cloned()
+            .collect()
+    }
+}
+
+fn validate_and_parse_tool(raw_call: &str, candidates: &[PluginSpec]) -> Result<SysAdminTool, String> {
+    let trimmed = raw_call.trim();
+    if let Ok(ParsedPythonicDecision::Call(call)) = parse_pythonic_decision(trimmed) {
+        let spec = candidates
+            .iter()
+            .find(|s| s.name == call.name)
+            .ok_or_else(|| format!("decoded tool `{}` not in candidate plugins", call.name))?;
+        spec.validate_call(&call)?;
+    }
+    let tool = parse_any_sysadmin_tool(trimmed, |name| {
+        candidates
+            .iter()
+            .find(|s| s.name == name && matches!(s.source, PluginSource::Package { .. }))
+            .map(|s| s.safety)
+    })?;
+    tool.validate()
+        .map_err(|e| format!("tool `{trimmed}` failed contract validation: {e}"))?;
+    Ok(tool)
+}
+
+fn validate_and_parse_agent_decision(
+    raw_call: &str,
+    candidates: &[PluginSpec],
+) -> Result<AgentDecision, String> {
+    let trimmed = raw_call.trim();
+    if let Ok(ParsedPythonicDecision::Call(call)) = parse_pythonic_decision(trimmed) {
+        let spec = candidates
+            .iter()
+            .find(|s| s.name == call.name)
+            .ok_or_else(|| format!("decoded tool `{}` not in candidate plugins", call.name))?;
+        spec.validate_call(&call)?;
+    }
+    let decision = parse_any_agent_decision(trimmed, |name| {
+        candidates
+            .iter()
+            .find(|s| s.name == name && matches!(s.source, PluginSource::Package { .. }))
+            .map(|s| s.safety)
+    })?;
+    if let AgentDecision::Tool { ref tool } = decision {
+        tool.validate()
+            .map_err(|e| format!("agent tool `{trimmed}` failed contract validation: {e}"))?;
+    }
+    Ok(decision)
+}
+
+fn format_router_suffix(
+    tokenizer: &GemmaTokenizer,
+    candidates: &[PluginSpec],
+    dynamic_turn: &str,
+) -> String {
+    let s = tokenizer.start_of_turn_token();
+    let e = tokenizer.end_of_turn_token();
+    let mut out = String::new();
+    for spec in candidates {
+        out.push_str(&spec.format_function_gemma_decl());
+    }
+    out.push_str(&format!("{e}\n{s}user\n{dynamic_turn}{e}\n{s}model\n"));
+    out
+}
+
+fn format_compact_tool_block(candidates: &[PluginSpec]) -> String {
+    if candidates.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("Tools:\n");
+    for spec in candidates {
+        out.push_str(&spec.format_compact_signature());
+        out.push('\n');
+    }
+    out
+}
+
 fn run_inference(
     state: &mut WorkerState,
     user_prompt: &str,
     recent_events: &[KernelEvent],
+    candidate_plugins: &[PluginSpec],
 ) -> Result<LlmInferenceOutcome, String> {
     let t0 = Instant::now();
+    let candidates = resolve_candidates(
+        &state.fallback_registry,
+        user_prompt,
+        &[],
+        recent_events,
+        candidate_plugins,
+    );
     let dynamic_turn = format_dynamic_turn(user_prompt, recent_events);
 
     let suffix = if state.is_function_router {
-        state.tokenizer.format_user_suffix(&dynamic_turn)
+        format_router_suffix(&state.tokenizer, &candidates, &dynamic_turn)
     } else {
-        state.tokenizer.format_chat_turn(&dynamic_turn)
+        let mut body = format_compact_tool_block(&candidates);
+        body.push_str(&dynamic_turn);
+        state.tokenizer.format_chat_turn(&body)
     };
-    let (raw_json, generated_tokens) = generate_engine_constrained_raw_suffix(
+
+    let masker = state
+        .subset_dfa_cache
+        .get_or_compile(&state.masker, &candidates, false)?;
+    let (raw_call, generated_tokens) = generate_engine_constrained_raw_suffix(
         &mut state.backend,
         &state.pool,
         &mut state.logit_pairs_buf,
         &state.tokenizer,
-        &mut state.masker,
+        masker,
         &suffix,
         DEFAULT_MAX_GEN_TOKENS,
     )?;
 
-    let tool: SysAdminTool = serde_json::from_str(raw_json.trim())
-        .map_err(|e| format!("grammar output `{raw_json}` failed SysAdminTool parse: {e}"))?;
-    tool.validate()
-        .map_err(|e| format!("tool `{raw_json}` failed contract validation: {e}"))?;
+    let tool = validate_and_parse_tool(&raw_call, &candidates)?;
+    let canonical = tool.format_pythonic();
 
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     let secs = t0.elapsed().as_secs_f32();
@@ -678,7 +948,7 @@ fn run_inference(
     };
 
     Ok(LlmInferenceOutcome {
-        raw_json,
+        raw_json: canonical,
         tool,
         generated_tokens,
         elapsed_ms,
@@ -691,11 +961,12 @@ fn run_agent_step(
     history: &[ConversationTurn],
     recent_events: &[KernelEvent],
     step_index: usize,
+    candidate_plugins: &[PluginSpec],
 ) -> Result<AgentStepOutcome, String> {
     if state.is_function_router {
         if step_index >= 1 {
             return Ok(AgentStepOutcome {
-                raw_json: r#"{"action":"reply"}"#.to_string(),
+                raw_json: AgentDecision::Reply.format_pythonic(),
                 decision: AgentDecision::Reply,
                 generated_tokens: 1,
                 elapsed_ms: 0,
@@ -703,10 +974,16 @@ fn run_agent_step(
             });
         }
         let router_query = build_router_query_from_history(history);
-        let out = run_inference(state, &router_query, recent_events)?;
-        let raw_json = format!(r#"{{"action":"tool","tool":{}}}"#, out.raw_json.trim());
+        let candidates = resolve_candidates(
+            &state.fallback_registry,
+            &router_query,
+            history,
+            recent_events,
+            candidate_plugins,
+        );
+        let out = run_inference(state, &router_query, recent_events, &candidates)?;
         return Ok(AgentStepOutcome {
-            raw_json,
+            raw_json: out.raw_json,
             decision: AgentDecision::Tool { tool: out.tool },
             generated_tokens: out.generated_tokens,
             elapsed_ms: out.elapsed_ms,
@@ -715,13 +992,26 @@ fn run_agent_step(
     }
 
     let t0 = Instant::now();
-    let suffix = format_conversational_agent_suffix(&state.tokenizer, history, recent_events);
+    let latest_query = history
+        .iter()
+        .rev()
+        .find(|t| t.role == TurnRole::User)
+        .map(|t| t.content.as_str())
+        .unwrap_or("");
+    let candidates = resolve_candidates(
+        &state.fallback_registry,
+        latest_query,
+        history,
+        recent_events,
+        candidate_plugins,
+    );
+    let suffix =
+        format_conversational_agent_suffix(&state.tokenizer, history, recent_events, &candidates);
     let agent_masker = state
-        .agent_masker
-        .as_mut()
-        .ok_or_else(|| "conversational agent_masker not initialized".to_string())?;
+        .subset_dfa_cache
+        .get_or_compile(&state.masker, &candidates, true)?;
 
-    let (raw_json, generated_tokens) = generate_engine_constrained_raw_suffix(
+    let (raw_call, generated_tokens) = generate_engine_constrained_raw_suffix(
         &mut state.backend,
         &state.pool,
         &mut state.logit_pairs_buf,
@@ -731,12 +1021,8 @@ fn run_agent_step(
         MAX_AGENT_STEP_TOKENS,
     )?;
 
-    let decision: AgentDecision = serde_json::from_str(raw_json.trim())
-        .map_err(|e| format!("agent grammar output `{raw_json}` failed AgentDecision parse: {e}"))?;
-    if let AgentDecision::Tool { ref tool } = decision {
-        tool.validate()
-            .map_err(|e| format!("agent tool `{raw_json}` failed contract validation: {e}"))?;
-    }
+    let decision = validate_and_parse_agent_decision(&raw_call, &candidates)?;
+    let canonical = decision.format_pythonic();
 
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     let secs = t0.elapsed().as_secs_f32();
@@ -747,7 +1033,7 @@ fn run_agent_step(
     };
 
     let outcome = AgentStepOutcome {
-        raw_json,
+        raw_json: canonical,
         decision,
         generated_tokens,
         elapsed_ms,
@@ -766,10 +1052,10 @@ pub fn apply_duplicate_tool_guard(
 ) -> AgentStepOutcome {
     if step_index >= 1 {
         if let AgentDecision::Tool { ref tool } = outcome.decision {
-            let prior_tools = extract_current_turn_tools(history);
+            let prior_tools = extract_current_turn_tools(history, Some(tool.safety_class()));
             if prior_tools.contains(tool) {
                 return AgentStepOutcome {
-                    raw_json: r#"{"action":"reply"}"#.to_string(),
+                    raw_json: AgentDecision::Reply.format_pythonic(),
                     decision: AgentDecision::Reply,
                     generated_tokens: outcome.generated_tokens,
                     elapsed_ms: outcome.elapsed_ms,
@@ -781,13 +1067,16 @@ pub fn apply_duplicate_tool_guard(
     outcome
 }
 
-fn extract_current_turn_tools(history: &[ConversationTurn]) -> Vec<SysAdminTool> {
+fn extract_current_turn_tools(
+    history: &[ConversationTurn],
+    ext_safety: Option<ToolSafetyClass>,
+) -> Vec<SysAdminTool> {
     let mut tools = Vec::new();
     for turn in history.iter().rev() {
         match turn.role {
             TurnRole::User => break,
             TurnRole::ToolCall => {
-                if let Some(t) = parse_tool_from_turn_content(&turn.content) {
+                if let Some(t) = parse_tool_from_turn_content_with_safety(&turn.content, ext_safety) {
                     tools.push(t);
                 }
             }
@@ -798,14 +1087,14 @@ fn extract_current_turn_tools(history: &[ConversationTurn]) -> Vec<SysAdminTool>
 }
 
 fn parse_tool_from_turn_content(content: &str) -> Option<SysAdminTool> {
-    let trimmed = content.trim();
-    if let Ok(t) = serde_json::from_str::<SysAdminTool>(trimmed) {
-        return Some(t);
-    }
-    if let Ok(AgentDecision::Tool { tool }) = serde_json::from_str::<AgentDecision>(trimmed) {
-        return Some(tool);
-    }
-    None
+    parse_tool_from_turn_content_with_safety(content, Some(ToolSafetyClass::ReadOnly))
+}
+
+fn parse_tool_from_turn_content_with_safety(
+    content: &str,
+    ext_safety: Option<ToolSafetyClass>,
+) -> Option<SysAdminTool> {
+    parse_any_sysadmin_tool(content.trim(), |_| ext_safety).ok()
 }
 
 /// Build a concise single-turn query for router-specialized `FunctionGemma-270M`, prepending
@@ -886,28 +1175,33 @@ fn bounded_history_slice(history: &[ConversationTurn]) -> &[ConversationTurn] {
     }
 }
 
-fn normalize_tool_call_json(raw: &str) -> String {
+fn normalize_tool_call_pythonic(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.starts_with(r#"{"action":"#) {
-        trimmed.to_string()
-    } else if trimmed.starts_with('{') {
-        format!(r#"{{"action":"tool","tool":{trimmed}}}"#)
-    } else {
-        format!(r#"{{"action":"tool","tool":{{"tool":"{trimmed}"}}}}"#)
+    if let Some(tool) = parse_tool_from_turn_content(trimmed) {
+        return tool.format_pythonic();
     }
+    if let Ok(dec) = parse_pythonic_decision(trimmed) {
+        return match dec {
+            ParsedPythonicDecision::Reply => "reply()".to_string(),
+            ParsedPythonicDecision::Call(call) => call.format_pythonic(),
+        };
+    }
+    trimmed.to_string()
 }
 
 fn format_conversational_agent_suffix(
     tokenizer: &GemmaTokenizer,
     history: &[ConversationTurn],
     recent_events: &[KernelEvent],
+    candidates: &[PluginSpec],
 ) -> String {
     let s = tokenizer.start_of_turn_token();
     let e = tokenizer.end_of_turn_token();
     let slice = bounded_history_slice(history);
+    let tools_block = format_compact_tool_block(candidates);
     if slice.is_empty() {
         let prompt = format_dynamic_turn("status", recent_events);
-        return format!("{s}user\n{prompt}{e}\n{s}model\n");
+        return format!("{s}user\n{tools_block}{prompt}{e}\n{s}model\n");
     }
 
     let last_user_idx = slice.iter().rposition(|t| t.role == TurnRole::User);
@@ -917,15 +1211,22 @@ fn format_conversational_agent_suffix(
     for (idx, turn) in slice.iter().enumerate() {
         match turn.role {
             TurnRole::User => {
-                let body = if Some(idx) == last_user_idx && !recent_events.is_empty() {
-                    format_dynamic_turn(&clip_chars(&turn.content, 500), recent_events)
+                let mut body = String::new();
+                if Some(idx) == last_user_idx {
+                    body.push_str(&tools_block);
+                }
+                if Some(idx) == last_user_idx && !recent_events.is_empty() {
+                    body.push_str(&format_dynamic_turn(
+                        &clip_chars(&turn.content, 500),
+                        recent_events,
+                    ));
                 } else {
-                    clip_chars(&turn.content, 500)
-                };
+                    body.push_str(&clip_chars(&turn.content, 500));
+                }
                 out.push_str(&format!("{s}user\n{body}{e}\n"));
             }
             TurnRole::ToolCall => {
-                let norm = normalize_tool_call_json(&turn.content);
+                let norm = normalize_tool_call_pythonic(&turn.content);
                 out.push_str(&format!("{s}model\n{norm}{e}\n"));
             }
             TurnRole::ToolResult => {
@@ -933,7 +1234,7 @@ fn format_conversational_agent_suffix(
                 let obs = clip_chars(turn.content.trim(), max_len);
                 if idx == last_idx {
                     out.push_str(&format!(
-                        "{s}user\nTool result: {obs}\nIf the user's request is now answered or complete, output {{\"action\":\"reply\"}}; otherwise invoke the next required tool.{e}\n"
+                        "{s}user\nTool result: {obs}\nIf the user's request is now answered or complete, emit reply(); otherwise emit the next required <tool>(<arg>=<val>).{e}\n"
                     ));
                 } else {
                     out.push_str(&format!("{s}user\nTool result: {obs}{e}\n"));
@@ -951,7 +1252,7 @@ fn format_conversational_agent_suffix(
         Some(TurnRole::ToolCall | TurnRole::Assistant)
     ) {
         out.push_str(&format!(
-            "{s}user\nDecide the next JSON step ({{\"action\":\"reply\"}} or {{\"action\":\"tool\",...}}):{e}\n"
+            "{s}user\nEmit reply() or the next <tool>(<arg>=<val>):{e}\n"
         ));
     }
 
@@ -991,7 +1292,7 @@ fn format_conversational_reply_suffix(
                 out.push_str(&format!("{s}user\n{body}{e}\n"));
             }
             TurnRole::ToolCall => {
-                let norm = normalize_tool_call_json(&turn.content);
+                let norm = normalize_tool_call_pythonic(&turn.content);
                 out.push_str(&format!("{s}model\n{norm}{e}\n"));
             }
             TurnRole::ToolResult => {
@@ -1511,6 +1812,39 @@ fn describe_structured_tool_result(tool: Option<&SysAdminTool>, tr: &ToolResult)
                 .collect();
             format!("Network interfaces: {}.", items.join("; "))
         }
+        Some(ToolOutput::PluginList(plugins)) => {
+            if plugins.is_empty() {
+                "No plugins are currently registered.".to_string()
+            } else {
+                let enabled_count = plugins.iter().filter(|p| p.enabled).count();
+                let preview: Vec<String> = plugins
+                    .iter()
+                    .take(6)
+                    .map(|p| format!("{} ({})", p.name, p.source))
+                    .collect();
+                format!(
+                    "{} plugin(s) registered ({enabled_count} enabled): {}.",
+                    plugins.len(),
+                    preview.join(", ")
+                )
+            }
+        }
+        Some(ToolOutput::Plugin {
+            plugin,
+            summary,
+            body,
+        }) => {
+            let sum = summary.trim();
+            let bod = body.trim();
+            if !sum.is_empty() {
+                ensure_period(&format!("Plugin '{plugin}': {sum}"))
+            } else if !bod.is_empty() {
+                let snippet = bod.lines().next().unwrap_or(bod).trim();
+                ensure_period(&format!("Plugin '{plugin}': {snippet}"))
+            } else {
+                format!("Plugin '{plugin}' completed successfully.")
+            }
+        }
         _ => describe_tool_result_in_english(tool, &tr.concise_summary()),
     }
 }
@@ -1765,7 +2099,7 @@ fn generate_engine_constrained_raw_suffix_timed(
     if !masker.is_complete(dfa_state) {
         let partial = tokenizer.decode(&generated, true);
         return Err(format!(
-            "decode reached max_gen_tokens ({max_gen_tokens}) before completing JSON: `{partial}`"
+            "decode reached max_gen_tokens ({max_gen_tokens}) before completing call: `{partial}`"
         ));
     }
 
@@ -1929,14 +2263,18 @@ fn run_inference_benchmark(
             } else {
                 tag.to_string()
             };
-            let (raw_json, timings) = if state.is_function_router {
-                let suffix = state.tokenizer.format_user_suffix(prompt);
+            let (raw_call, timings) = if state.is_function_router {
+                let candidates = resolve_candidates(&state.fallback_registry, prompt, &[], &[], &[]);
+                let suffix = format_router_suffix(&state.tokenizer, &candidates, prompt);
+                let masker = state
+                    .subset_dfa_cache
+                    .get_or_compile(&state.masker, &candidates, false)?;
                 generate_engine_constrained_raw_suffix_timed(
                     &mut state.backend,
                     &state.pool,
                     &mut state.logit_pairs_buf,
                     &state.tokenizer,
-                    &mut state.masker,
+                    masker,
                     &suffix,
                     DEFAULT_MAX_GEN_TOKENS,
                 )?
@@ -1945,11 +2283,13 @@ fn run_inference_benchmark(
                     role: TurnRole::User,
                     content: prompt.to_string(),
                 }];
-                let suffix = format_conversational_agent_suffix(&state.tokenizer, &history, &[]);
+                let candidates =
+                    resolve_candidates(&state.fallback_registry, prompt, &history, &[], &[]);
+                let suffix =
+                    format_conversational_agent_suffix(&state.tokenizer, &history, &[], &candidates);
                 let agent_masker = state
-                    .agent_masker
-                    .as_mut()
-                    .ok_or_else(|| "missing agent decision masker".to_string())?;
+                    .subset_dfa_cache
+                    .get_or_compile(&state.masker, &candidates, true)?;
                 generate_engine_constrained_raw_suffix_timed(
                     &mut state.backend,
                     &state.pool,
@@ -1961,7 +2301,7 @@ fn run_inference_benchmark(
                 )?
             };
 
-            let sample = timings_to_sample(&label, "constrained_tool", timings, raw_json);
+            let sample = timings_to_sample(&label, "constrained_tool", timings, raw_call);
             ttfts.push(sample.ttft_ms);
             decode_rates.push(sample.decode_tok_per_sec);
             samples.push(sample);
@@ -1975,7 +2315,7 @@ fn run_inference_benchmark(
         },
         ConversationTurn {
             role: TurnRole::ToolCall,
-            content: r#"{"tool":"get_memory_stats"}"#.to_string(),
+            content: "get_memory_stats()".to_string(),
         },
         ConversationTurn {
             role: TurnRole::ToolResult,
@@ -2213,7 +2553,11 @@ mod tests {
         let info = harness.model_info();
         assert!(info.loaded);
         assert_eq!(info.arch, "gemma3");
-        assert!(info.system_kv_tokens > 40);
+        assert!(
+            info.system_kv_tokens > 5 && info.system_kv_tokens < 30,
+            "expected minimal <30 token router KV prefix, got {}",
+            info.system_kv_tokens
+        );
         assert!(!info.pinned_idle_cpus.is_empty());
         assert!(info.pinned_idle_cpus.len() <= 2);
 
@@ -2286,7 +2630,7 @@ mod tests {
                 mode: abi_contract::RebootMode::PowerOff
             }
         );
-        let reparsed: SysAdminTool = serde_json::from_str(&outcome.raw_json).unwrap();
+        let reparsed = parse_any_sysadmin_tool(&outcome.raw_json, |_| None).unwrap();
         assert_eq!(reparsed, outcome.tool);
         assert!(outcome.tool.validate().is_ok());
 
@@ -2347,12 +2691,12 @@ mod tests {
                 tool: SysAdminTool::GetMemoryStats
             }
         );
-        let parsed_dec: AgentDecision = serde_json::from_str(&step0.raw_json).unwrap();
+        let parsed_dec = parse_any_agent_decision(&step0.raw_json, |_| None).unwrap();
         assert_eq!(parsed_dec, step0.decision);
 
         history.push(ConversationTurn {
             role: TurnRole::ToolCall,
-            content: r#"{"tool":"get_memory_stats"}"#.into(),
+            content: "get_memory_stats()".into(),
         });
         history.push(ConversationTurn {
             role: TurnRole::ToolResult,
@@ -2412,7 +2756,7 @@ mod tests {
     #[test]
     fn duplicate_tool_loop_guard_stops_repeated_tool_on_step_ge_1() {
         let mem_outcome = AgentStepOutcome {
-            raw_json: r#"{"action":"tool","tool":{"tool":"get_memory_stats"}}"#.into(),
+            raw_json: "get_memory_stats()".into(),
             decision: AgentDecision::Tool {
                 tool: SysAdminTool::GetMemoryStats,
             },
@@ -2429,7 +2773,7 @@ mod tests {
             },
             ConversationTurn {
                 role: TurnRole::ToolCall,
-                content: r#"{"tool":"get_memory_stats"}"#.into(),
+                content: "get_memory_stats()".into(),
             },
             ConversationTurn {
                 role: TurnRole::ToolResult,
@@ -2452,7 +2796,7 @@ mod tests {
             }
         );
 
-        // 2. Current turn ALREADY executed `get_memory_stats` (both raw SysAdminTool JSON and AgentDecision JSON forms):
+        // 2. Current turn ALREADY executed `get_memory_stats` (both Pythonic and legacy JSON forms):
         let mut history_dup = history_prev_turn;
         history_dup.push(ConversationTurn {
             role: TurnRole::ToolCall,
@@ -2463,13 +2807,19 @@ mod tests {
             content: "RAM 399 MiB available".into(),
         });
 
-        let guarded = apply_duplicate_tool_guard(1, &history_dup, mem_outcome);
+        let guarded = apply_duplicate_tool_guard(1, &history_dup, mem_outcome.clone());
         assert_eq!(guarded.decision, AgentDecision::Reply);
-        assert_eq!(guarded.raw_json, r#"{"action":"reply"}"#);
+        assert_eq!(guarded.raw_json, "reply()");
+
+        let mut history_dup_py = history_dup.clone();
+        history_dup_py[5].content = "get_memory_stats()".into();
+        let guarded_py = apply_duplicate_tool_guard(1, &history_dup_py, mem_outcome);
+        assert_eq!(guarded_py.decision, AgentDecision::Reply);
+        assert_eq!(guarded_py.raw_json, "reply()");
 
         // 3. A DIFFERENT tool on step 1 (e.g. `list_processes` after `get_memory_stats`) is allowed!
         let proc_outcome = AgentStepOutcome {
-            raw_json: r#"{"action":"tool","tool":{"tool":"list_processes","limit":5}}"#.into(),
+            raw_json: "list_processes(limit=5)".into(),
             decision: AgentDecision::Tool {
                 tool: SysAdminTool::ListProcesses { limit: Some(5) },
             },
@@ -2573,7 +2923,7 @@ mod tests {
         use tokenizer::{TOKEN_TYPE_BYTE, TOKEN_TYPE_CONTROL, TOKEN_TYPE_NORMAL};
 
         // Build a compact vocabulary with Gemma 4 `<|turn>`/`<turn|>` special tokens,
-        // JSON tokens (`{"action":"reply"}`), and English words so a synthetic 2-layer
+        // Pythonic `reply()` token, and English words so a synthetic 2-layer
         // conversational Gemma 4 GGUF (`is_function_router == false`) runs `infer_agent_step`
         // AND `stream_english_reply` end-to-end over `mpsc::channel<StreamEvent>`!
         let mut tokens = vec![
@@ -2583,7 +2933,7 @@ mod tests {
             "<unk>".to_string(),   // 3
             "<|turn>".to_string(), // 4
             "<turn|>".to_string(), // 5
-            "{\"action\":\"reply\"}".to_string(), // 6
+            "reply()".to_string(), // 6
             "▁Memory".to_string(), // 7
             "▁is".to_string(),     // 8
             "▁ok.".to_string(),    // 9
@@ -2790,7 +3140,7 @@ mod tests {
             },
             ConversationTurn {
                 role: TurnRole::ToolCall,
-                content: r#"{"tool":"get_memory_stats"}"#.into(),
+                content: "get_memory_stats()".into(),
             },
             ConversationTurn {
                 role: TurnRole::ToolResult,
@@ -2802,7 +3152,7 @@ mod tests {
             .infer_agent_step(&history, &[], 1)
             .expect("synth conversational infer_agent_step");
         assert_eq!(step.decision, AgentDecision::Reply);
-        assert_eq!(step.raw_json.trim(), r#"{"action":"reply"}"#);
+        assert_eq!(step.raw_json.trim(), "reply()");
 
         let mut streamed_pieces = Vec::new();
         let full = harness
@@ -2877,5 +3227,359 @@ mod tests {
         assert!(!reply.is_empty());
         assert!(chunks.len() >= 2);
         assert_eq!(chunks.concat(), reply);
+    }
+
+    fn make_test_apk_kv_put_spec() -> PluginSpec {
+        PluginSpec {
+            name: "kv_put".into(),
+            summary: "store key value in persistent kv".into(),
+            keywords: vec!["kv".into(), "store".into()],
+            safety: ToolSafetyClass::Reversible,
+            params: vec![
+                abi_contract::PluginParamSpec {
+                    name: "key".into(),
+                    ty: ParamType::Str {
+                        constraint: StringConstraint::SafeToken { max_len: 32 },
+                    },
+                    required: true,
+                    description: String::new(),
+                },
+                abi_contract::PluginParamSpec {
+                    name: "value".into(),
+                    ty: ParamType::Str {
+                        constraint: StringConstraint::SafeToken { max_len: 64 },
+                    },
+                    required: true,
+                    description: String::new(),
+                },
+            ],
+            tier0_alias: None,
+            timeout_ms: 1000,
+            enabled: true,
+            source: PluginSource::Package {
+                package: "svc0-kv".into(),
+                manifest_path: "/usr/lib/svc0/plugins/kv.plugin".into(),
+                sha256_verified: true,
+            },
+            exec: abi_contract::PluginExecSpec::Stdio {
+                binary: "/usr/bin/svc0-kv".into(),
+                snapshot_files: vec![],
+                probe_service: None,
+            },
+        }
+    }
+
+    #[test]
+    fn subset_dfa_lru_cache_eviction_and_signature_determinism() {
+        use tokenizer::{TOKEN_TYPE_BYTE, TOKEN_TYPE_CONTROL, TOKEN_TYPE_NORMAL};
+
+        let mut tokens = vec![
+            "<pad>".into(),
+            "<eos>".into(),
+            "<bos>".into(),
+            "<unk>".into(),
+            "<start_of_turn>".into(),
+            "<end_of_turn>".into(),
+            "reply()".into(),
+        ];
+        let mut types = vec![TOKEN_TYPE_CONTROL; 6];
+        types.push(TOKEN_TYPE_NORMAL);
+        let mut scores = vec![-100.0; 6];
+        scores.push(-1.0);
+        for b in 0x20u8..=0x7Eu8 {
+            tokens.push(format!("<0x{b:02X}>"));
+            types.push(TOKEN_TYPE_BYTE);
+            scores.push(-50.0);
+        }
+        let tok = GemmaTokenizer::from_parts(tokens, scores, types, 2, 1, 3, true, false).unwrap();
+
+        let base_spec = make_test_apk_kv_put_spec();
+        let base_dfa = SchemaDfa::from_plugin_specs(std::slice::from_ref(&base_spec), true).unwrap();
+        let base_masker = SysAdminToolMasker::from_dfa(base_dfa, &tok).unwrap();
+
+        let mut cache = SubsetDfaCache::new(SUBSET_DFA_CACHE_CAPACITY);
+        for i in 0..35u8 {
+            let mut spec = base_spec.clone();
+            spec.name = format!("tool_{i}");
+            let sig = fnv1a_plugin_specs_signature(std::slice::from_ref(&spec));
+            assert_ne!(sig, fnv1a_plugin_specs_signature(std::slice::from_ref(&base_spec)));
+            let m = cache
+                .get_or_compile(&base_masker, std::slice::from_ref(&spec), i % 2 == 0)
+                .unwrap();
+            assert!(m.dfa_state_count() > 2);
+        }
+        assert_eq!(cache.len(), SUBSET_DFA_CACHE_CAPACITY);
+
+        // Cache hit keeps size bounded at 32 and hits LRU entry
+        let mut hit_spec = base_spec.clone();
+        hit_spec.name = "tool_34".to_string();
+        assert!(cache
+            .get_or_compile(&base_masker, &[hit_spec], false)
+            .is_ok());
+        assert_eq!(cache.len(), SUBSET_DFA_CACHE_CAPACITY);
+    }
+
+    #[test]
+    fn pythonic_history_normalization_and_plugin_output_descriptions() {
+        // Pythonic + legacy JSON parsing in turn history
+        let py = parse_tool_from_turn_content(r#"kill_process(pid=42, signal="SIGTERM")"#).unwrap();
+        assert_eq!(
+            py,
+            SysAdminTool::KillProcess {
+                pid: 42,
+                signal: abi_contract::SignalKind::SIGTERM
+            }
+        );
+        let js = parse_tool_from_turn_content(r#"{"tool":"get_memory_stats"}"#).unwrap();
+        assert_eq!(js, SysAdminTool::GetMemoryStats);
+        assert_eq!(
+            normalize_tool_call_pythonic(r#"{"action":"tool","tool":{"tool":"get_memory_stats"}}"#),
+            "get_memory_stats()"
+        );
+        assert_eq!(
+            normalize_tool_call_pythonic(r#"kv_put(value="b", key="a")"#),
+            r#"kv_put(key="a", value="b")"#
+        );
+
+        // ToolOutput::Plugin and ToolOutput::PluginList formatting
+        let plugin_tr = ToolResult {
+            ok: true,
+            tool_name: "kv_put".into(),
+            safety_class: ToolSafetyClass::Reversible,
+            latency_us: 120,
+            output: Some(ToolOutput::Plugin {
+                plugin: "kv_put".into(),
+                summary: "stored key a=b".into(),
+                body: String::new(),
+            }),
+            error: None,
+        };
+        assert_eq!(
+            describe_structured_tool_result(None, &plugin_tr),
+            "Plugin 'kv_put': stored key a=b."
+        );
+
+        let list_tr = ToolResult {
+            ok: true,
+            tool_name: "list_plugins".into(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            latency_us: 42,
+            output: Some(ToolOutput::PluginList(vec![abi_contract::PluginSummary {
+                name: "kv_put".into(),
+                source: "apk/svc0-kv".into(),
+                safety: ToolSafetyClass::Reversible,
+                enabled: true,
+                tier0_alias: None,
+                summary: "store key value".into(),
+            }])),
+            error: None,
+        };
+        let list_desc = describe_structured_tool_result(None, &list_tr);
+        assert!(list_desc.contains("1 plugin(s) registered (1 enabled)"));
+        assert!(list_desc.contains("kv_put (apk/svc0-kv)"));
+    }
+
+    #[test]
+    fn synthetic_gemma4_infer_with_external_apk_plugin_spec() {
+        use candle_core::quantized::{GgmlDType, QTensor};
+        use candle_core::{Device, Tensor};
+        use std::fs::OpenOptions;
+        use std::io::Write;
+        use tokenizer::{TOKEN_TYPE_BYTE, TOKEN_TYPE_CONTROL, TOKEN_TYPE_NORMAL};
+
+        let mut tokens = vec![
+            "<pad>".to_string(),
+            "<eos>".to_string(),
+            "<bos>".to_string(),
+            "<unk>".to_string(),
+            "<|turn>".to_string(),
+            "<turn|>".to_string(),
+            r#"kv_put(key="a", value="b")"#.to_string(),
+        ];
+        let mut types = vec![TOKEN_TYPE_CONTROL; 6];
+        types.push(TOKEN_TYPE_NORMAL);
+        let mut scores = vec![-100.0f32; 6];
+        scores.push(-1.0);
+
+        for b in 0x0Au8..=0x7Eu8 {
+            tokens.push(format!("<0x{b:02X}>"));
+            types.push(TOKEN_TYPE_BYTE);
+            scores.push(-50.0);
+        }
+        while !tokens.len().is_multiple_of(8) {
+            tokens.push(format!("<unused{}>", tokens.len()));
+            types.push(tokenizer::TOKEN_TYPE_UNUSED);
+            scores.push(-1000.0);
+        }
+
+        let vocab = tokens.len();
+        let n_embd = 32usize;
+        let n_ff = 64usize;
+        let n_ple = 32usize;
+        let n_layers = 2usize;
+        let n_head = 2usize;
+        let n_head_kv = 1usize;
+        let key_swa = 32usize;
+        let key_full = 32usize;
+
+        let q_f32 = |data: Vec<f32>, dims: &[usize]| {
+            QTensor::quantize(&Tensor::from_vec(data, dims, &Device::Cpu).unwrap(), GgmlDType::F32)
+                .unwrap()
+        };
+        let q_q8 = |data: Vec<f32>, dims: &[usize]| {
+            QTensor::quantize(&Tensor::from_vec(data, dims, &Device::Cpu).unwrap(), GgmlDType::Q8_0)
+                .unwrap()
+        };
+
+        let mut emb_data = vec![0.01f32; vocab * n_embd];
+        for d in 0..n_embd {
+            emb_data[6 * n_embd + d] = 0.9; // `kv_put(key="a", value="b")`
+        }
+
+        let mut owned: Vec<(String, QTensor)> = vec![
+            ("token_embd.weight".into(), q_q8(emb_data, &[vocab, n_embd])),
+            (
+                "per_layer_token_embd.weight".into(),
+                q_q8(vec![0.01; vocab * n_layers * n_ple], &[vocab, n_layers * n_ple]),
+            ),
+            (
+                "per_layer_model_proj.weight".into(),
+                q_f32(vec![0.01; n_layers * n_ple * n_embd], &[n_layers * n_ple, n_embd]),
+            ),
+            ("per_layer_proj_norm.weight".into(), q_f32(vec![1.0; n_ple], &[n_ple])),
+            ("output_norm.weight".into(), q_f32(vec![1.0; n_embd], &[n_embd])),
+            ("rope_freqs.weight".into(), q_f32(vec![1.0; key_full / 2], &[key_full / 2])),
+        ];
+        for il in 0..n_layers {
+            let p = format!("blk.{il}");
+            let hd = if il == 0 { key_swa } else { key_full };
+            owned.push((format!("{p}.attn_norm.weight"), q_f32(vec![1.0; n_embd], &[n_embd])));
+            owned.push((format!("{p}.attn_q.weight"), q_q8(vec![0.01; n_head * hd * n_embd], &[n_head * hd, n_embd])));
+            owned.push((format!("{p}.attn_q_norm.weight"), q_f32(vec![1.0; hd], &[hd])));
+            owned.push((format!("{p}.attn_k.weight"), q_q8(vec![0.01; n_head_kv * hd * n_embd], &[n_head_kv * hd, n_embd])));
+            owned.push((format!("{p}.attn_k_norm.weight"), q_f32(vec![1.0; hd], &[hd])));
+            owned.push((format!("{p}.attn_v.weight"), q_q8(vec![0.01; n_head_kv * hd * n_embd], &[n_head_kv * hd, n_embd])));
+            owned.push((format!("{p}.attn_output.weight"), q_q8(vec![0.01; n_embd * n_head * hd], &[n_embd, n_head * hd])));
+            owned.push((format!("{p}.post_attention_norm.weight"), q_f32(vec![1.0; n_embd], &[n_embd])));
+            owned.push((format!("{p}.ffn_norm.weight"), q_f32(vec![1.0; n_embd], &[n_embd])));
+            owned.push((format!("{p}.ffn_gate.weight"), q_q8(vec![0.01; n_ff * n_embd], &[n_ff, n_embd])));
+            owned.push((format!("{p}.ffn_up.weight"), q_q8(vec![0.01; n_ff * n_embd], &[n_ff, n_embd])));
+            owned.push((format!("{p}.ffn_down.weight"), q_q8(vec![0.01; n_embd * n_ff], &[n_embd, n_ff])));
+            owned.push((format!("{p}.post_ffw_norm.weight"), q_f32(vec![1.0; n_embd], &[n_embd])));
+            owned.push((format!("{p}.inp_gate.weight"), q_q8(vec![0.01; n_ple * n_embd], &[n_ple, n_embd])));
+            owned.push((format!("{p}.proj.weight"), q_q8(vec![0.01; n_embd * n_ple], &[n_embd, n_ple])));
+            owned.push((format!("{p}.post_norm.weight"), q_f32(vec![1.0; n_embd], &[n_embd])));
+            owned.push((format!("{p}.layer_output_scale.weight"), q_f32(vec![1.0], &[1])));
+        }
+
+        let v_arch = gguf_file::Value::String("gemma4".into());
+        let v_name = gguf_file::Value::String("gemma-4-E2B-synth-plugin".into());
+        let v_bc = gguf_file::Value::U32(n_layers as u32);
+        let v_el = gguf_file::Value::U32(n_embd as u32);
+        let v_ple = gguf_file::Value::U32(n_ple as u32);
+        let v_hc = gguf_file::Value::U32(n_head as u32);
+        let v_hck = gguf_file::Value::U32(n_head_kv as u32);
+        let v_kl = gguf_file::Value::U32(key_full as u32);
+        let v_kls = gguf_file::Value::U32(key_swa as u32);
+        let v_sw = gguf_file::Value::U32(512);
+        let v_skv = gguf_file::Value::U32(0);
+        let v_eps = gguf_file::Value::F32(1e-6);
+        let v_sc = gguf_file::Value::F32(30.0);
+        let v_pat = gguf_file::Value::Array(vec![
+            gguf_file::Value::Bool(true),
+            gguf_file::Value::Bool(false),
+        ]);
+        let v_toks = gguf_file::Value::Array(
+            tokens.into_iter().map(gguf_file::Value::String).collect(),
+        );
+        let v_scores = gguf_file::Value::Array(
+            scores.into_iter().map(gguf_file::Value::F32).collect(),
+        );
+        let v_types = gguf_file::Value::Array(
+            types.into_iter().map(gguf_file::Value::U32).collect(),
+        );
+        let v_bos = gguf_file::Value::U32(2);
+        let v_eos = gguf_file::Value::U32(1);
+        let v_unk = gguf_file::Value::U32(3);
+        let v_add_bos = gguf_file::Value::Bool(true);
+
+        let metadata = [
+            ("general.architecture", &v_arch),
+            ("general.name", &v_name),
+            ("gemma4.block_count", &v_bc),
+            ("gemma4.embedding_length", &v_el),
+            ("gemma4.embedding_length_per_layer_input", &v_ple),
+            ("gemma4.attention.head_count", &v_hc),
+            ("gemma4.attention.head_count_kv", &v_hck),
+            ("gemma4.attention.key_length", &v_kl),
+            ("gemma4.attention.key_length_swa", &v_kls),
+            ("gemma4.attention.sliding_window", &v_sw),
+            ("gemma4.attention.shared_kv_layers", &v_skv),
+            ("gemma4.attention.layer_norm_rms_epsilon", &v_eps),
+            ("gemma4.final_logit_softcapping", &v_sc),
+            ("gemma4.attention.sliding_window_pattern", &v_pat),
+            ("tokenizer.ggml.tokens", &v_toks),
+            ("tokenizer.ggml.scores", &v_scores),
+            ("tokenizer.ggml.token_type", &v_types),
+            ("tokenizer.ggml.bos_token_id", &v_bos),
+            ("tokenizer.ggml.eos_token_id", &v_eos),
+            ("tokenizer.ggml.unknown_token_id", &v_unk),
+            ("tokenizer.ggml.add_bos_token", &v_add_bos),
+        ];
+        let tensor_refs: Vec<(&str, &QTensor)> =
+            owned.iter().map(|(n, t)| (n.as_str(), t)).collect();
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "svc0_plugin_gemma4_e2e_{}.gguf",
+            std::process::id()
+        ));
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&tmp_path)
+                .unwrap();
+            gguf_file::write(&mut f, &metadata, &tensor_refs).unwrap();
+            f.flush().unwrap();
+        }
+
+        let harness = GemmaLlmHarness::load_from_path(&tmp_path).expect("load synth plugin gemma4");
+        let _ = std::fs::remove_file(&tmp_path);
+
+        let kv_spec = make_test_apk_kv_put_spec();
+        let out = harness
+            .infer_tool_with_plugins("set a=b in kv", &[], std::slice::from_ref(&kv_spec))
+            .expect("infer_tool_with_plugins");
+        assert_eq!(out.raw_json, r#"kv_put(key="a", value="b")"#);
+        match out.tool {
+            SysAdminTool::InvokePlugin {
+                plugin,
+                args,
+                safety,
+            } => {
+                assert_eq!(plugin, "kv_put");
+                assert_eq!(safety, ToolSafetyClass::Reversible);
+                assert_eq!(args.get("key").and_then(|v| v.as_str()), Some("a"));
+                assert_eq!(args.get("value").and_then(|v| v.as_str()), Some("b"));
+            }
+            other => panic!("expected InvokePlugin, got {other:?}"),
+        }
+
+        let history = vec![ConversationTurn {
+            role: TurnRole::User,
+            content: "store a=b".into(),
+        }];
+        let step = harness
+            .infer_agent_step_with_plugins(&history, &[], 0, &[kv_spec])
+            .expect("infer_agent_step_with_plugins");
+        assert_eq!(step.raw_json, r#"kv_put(key="a", value="b")"#);
+        assert!(matches!(
+            step.decision,
+            AgentDecision::Tool {
+                tool: SysAdminTool::InvokePlugin { .. }
+            }
+        ));
     }
 }

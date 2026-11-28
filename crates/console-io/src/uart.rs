@@ -251,6 +251,7 @@ pub async fn run_uart_session<W: Write>(
                                             | "!wifi"
                                             | "!gpio"
                                             | "!i2c"
+                                            | "!ble"
                                             | "!script"
                                             | "!chaos"
                                             | "!prove-noshell"
@@ -361,7 +362,7 @@ pub async fn run_uart_repl(
 mod tests {
     use super::*;
     use crate::repl::test_support::make_test_context;
-    use abi_contract::PsiResource;
+    use abi_contract::{BleSensorTelemetry, PsiResource};
     use std::sync::{Arc, Mutex};
 
     #[derive(Clone)]
@@ -485,5 +486,76 @@ mod tests {
             read_bounded_line(&mut cursor, MAX_CONSOLE_LINE_BYTES).unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn uart_session_streams_ble_reflex_alerts_and_executes_ble_status() {
+        let (ctx, _exec, _reflex, _sys) =
+            make_test_context(abi_contract::SysAdminTool::BleStatus);
+        let (event_tx, event_rx) = broadcast::channel(16);
+        let (line_tx, line_rx) = mpsc::unbounded_channel();
+        let buf = SharedBuf(Arc::new(Mutex::new(Vec::new())));
+        let buf_read = buf.clone();
+
+        let task = tokio::spawn(async move {
+            run_uart_session(line_rx, buf, ctx, event_rx)
+                .await
+                .unwrap();
+        });
+
+        tokio::task::yield_now().await;
+        for ev in [
+            KernelEvent::BleAdvertisement {
+                bdaddr: "AA:BB:CC:DD:EE:FF".into(),
+                rssi_dbm: -50,
+                name: Some("bthome-th".into()),
+                adv_hex: "020106".into(),
+                sensor: Some(BleSensorTelemetry {
+                    format: "BTHome v2".into(),
+                    temperature_c: Some(22.5),
+                    humidity_pct: None,
+                    pressure_hpa: None,
+                    battery_pct: None,
+                    voltage_mv: None,
+                    illuminance_lux: None,
+                    motion: None,
+                    contact_open: None,
+                    button_event: None,
+                    extra: None,
+                }),
+            },
+            KernelEvent::BleGattNotification {
+                bdaddr: "AA:BB:CC:DD:EE:FF".into(),
+                uuid: "2a6e".into(),
+                handle: 0x0012,
+                value_hex: "ca08".into(),
+            },
+            KernelEvent::BleGattWrite {
+                peer_bdaddr: "12:34:56:78:9A:BC".into(),
+                uuid: "6e400002-b5a3-f393-e0a9-e50e24dcca9e".into(),
+                value_hex: "6f6b".into(),
+            },
+            KernelEvent::BlePairingEvent {
+                bdaddr: "AA:BB:CC:DD:EE:FF".into(),
+                authenticated: true,
+                status: "bonded (SC)".into(),
+            },
+        ] {
+            event_tx.send(ev).unwrap();
+        }
+        tokio::task::yield_now().await;
+
+        line_tx.send(Some("!ble\n".into())).unwrap();
+        line_tx.send(Some("!ble status\n".into())).unwrap();
+        line_tx.send(Some("!poweroff\n".into())).unwrap();
+        task.await.unwrap();
+
+        let output = String::from_utf8(buf_read.0.lock().unwrap().clone()).unwrap();
+        assert!(output.contains("[reflex] ble-adv AA:BB:CC:DD:EE:FF (bthome-th, -50 dBm) [BTHome v2]"));
+        assert!(output.contains("[reflex] ble-notify AA:BB:CC:DD:EE:FF 2a6e (0x0012) = 0xca08"));
+        assert!(output.contains("[reflex] ble-write from 12:34:56:78:9A:BC"));
+        assert!(output.contains("[reflex] ble-auth AA:BB:CC:DD:EE:FF (auth=true): bonded (SC)"));
+        assert_eq!(output.matches("[ok] ble_status").count(), 2);
+        assert!(output.contains("hci0: present=true"));
     }
 }

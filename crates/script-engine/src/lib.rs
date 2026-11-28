@@ -548,19 +548,19 @@ Turn gpio 4 high now.
 
         fn retrieve_top_k(
             &self,
-            _query: &str,
-            _history: &[abi_contract::ConversationTurn],
-            _recent_events: &[KernelEvent],
+            query: &str,
+            history: &[abi_contract::ConversationTurn],
+            recent_events: &[KernelEvent],
             k: usize,
         ) -> Vec<abi_contract::PluginSpec> {
-            self.specs
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|s| s.enabled)
-                .take(k)
-                .cloned()
-                .collect()
+            let guard = self.specs.lock().unwrap();
+            plugin_registry::TopKPluginRetriever::retrieve(
+                &guard,
+                query,
+                history,
+                recent_events,
+                k,
+            )
         }
 
         fn resolve_call(&self, call: &abi_contract::PluginCall) -> Result<SysAdminTool, String> {

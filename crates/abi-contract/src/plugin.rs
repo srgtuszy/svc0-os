@@ -143,6 +143,7 @@ impl StringConstraint {
                         .any(|prefix| s.starts_with(prefix))
                     || PROTECTED_FILE_PATHS.contains(&s)
                     || s.starts_with("/etc/apk/keys")
+                    || crate::is_protected_svc0_control_path(s)
                     || !s
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-'))

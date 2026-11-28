@@ -1250,7 +1250,7 @@ fn exec_natural_language_step<F: FnMut(&str)>(
 }
 
 fn execute_single_guarded_tool<F: FnMut(&str)>(
-    tool: &SysAdminTool,
+    raw_tool: &SysAdminTool,
     line: usize,
     ctx: &mut ExecState<'_>,
     executor: &dyn SyscallExecutor,
@@ -1258,6 +1258,16 @@ fn execute_single_guarded_tool<F: FnMut(&str)>(
     plugin_host: &dyn PluginHost,
     on_stream: &mut F,
 ) -> Result<String, String> {
+    let revalidated_plugin = match raw_tool {
+        SysAdminTool::InvokePlugin { plugin, args, .. } => {
+            Some(plugin_host.resolve_call(&abi_contract::PluginCall {
+                name: plugin.clone(),
+                args: args.clone(),
+            })?)
+        }
+        _ => None,
+    };
+    let tool = revalidated_plugin.as_ref().unwrap_or(raw_tool);
     tool.validate().map_err(|e| e.to_string())?;
 
     if ctx.dry_run {

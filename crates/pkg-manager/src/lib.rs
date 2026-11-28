@@ -15,8 +15,8 @@ pub mod transport;
 use crate::crypto::{verify_and_extract_apkindex, verify_apk_archive, KeyRing, VerifiedApkPayload};
 use crate::db::{
     extract_verified_data_tar, normalize_archive_rel_path, prescan_and_validate_data_tar,
-    prune_empty_dirs, verify_installed_binary, verify_owned_file_in_db, write_string_atomic,
-    InstalledPackageRecord, PkgDatabase,
+    prune_empty_dirs, verify_installed_binary, verify_owned_file_bytes_in_db,
+    verify_owned_file_in_db, write_string_atomic, InstalledPackageRecord, PkgDatabase,
 };
 use crate::index::{parse_apkindex, resolve_install_plan, search_entries, ApkIndexEntry};
 use crate::transport::fetch_repo_artifact;
@@ -452,6 +452,12 @@ impl ApkPackageManager {
     pub fn verify_owned_file(&self, path: &Path) -> Option<String> {
         let (db, _) = PkgDatabase::load_if_exists(&self.config.db_path).ok()?;
         verify_owned_file_in_db(&self.config.root_dir, &db, path, false)
+    }
+
+    /// Single-read TOCTOU-free variant verifying already-read `contents` for `path` against `pkgdb.json`.
+    pub fn verify_owned_file_bytes(&self, path: &Path, contents: &[u8]) -> Option<String> {
+        let (db, _) = PkgDatabase::load_if_exists(&self.config.db_path).ok()?;
+        verify_owned_file_bytes_in_db(&self.config.root_dir, &db, path, contents, false)
     }
 }
 

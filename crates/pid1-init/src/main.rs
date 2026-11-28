@@ -83,10 +83,14 @@ fn main() {
     }
 
     let pkg_for_plugin_verifier = Arc::clone(&pkg_manager);
+    let pkg_for_plugin_bytes = Arc::clone(&pkg_manager);
     let plugin_registry = Arc::new(plugin_registry::PluginRegistry::new(
         plugin_registry::PluginRegistryConfig {
             manifest_verifier: Some(Arc::new(move |path| {
                 pkg_for_plugin_verifier.verify_owned_file(path)
+            })),
+            manifest_bytes_verifier: Some(Arc::new(move |path, bytes| {
+                pkg_for_plugin_bytes.verify_owned_file_bytes(path, bytes)
             })),
             ..plugin_registry::PluginRegistryConfig::default()
         },

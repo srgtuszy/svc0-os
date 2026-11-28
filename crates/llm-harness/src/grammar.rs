@@ -1308,8 +1308,7 @@ impl SchemaDfa {
 
         let mut accept_set = BTreeSet::new();
         accept_set.insert(accept);
-        const BIN_SH_BYTES: &[u8] = &[b'/', b'b', b'i', b'n', b'/', b's', b'h'];
-        Ok(nfa.determinize(start, &accept_set).without_substring(BIN_SH_BYTES))
+        Ok(Self::apply_global_exclusions(nfa.determinize(start, &accept_set)))
     }
 
     /// Return `true` iff every reachable DFA state has a valid path to an accepting state.
@@ -1439,8 +1438,7 @@ impl SchemaDfa {
         let _ = AgentDecision::Reply;
         let mut accept_set = BTreeSet::new();
         accept_set.insert(accept);
-        const BIN_SH_BYTES: &[u8] = &[b'/', b'b', b'i', b'n', b'/', b's', b'h'];
-        Ok(nfa.determinize(start, &accept_set).without_substring(BIN_SH_BYTES))
+        Ok(Self::apply_global_exclusions(nfa.determinize(start, &accept_set)))
     }
     /// Compile `abi_contract::SysAdminTool::json_schema()` into a minimal reachable byte DFA.
     pub fn from_sysadmin_schema() -> Result<Self, String> {
@@ -1519,8 +1517,7 @@ impl SchemaDfa {
 
         let mut accept_set = BTreeSet::new();
         accept_set.insert(accept);
-        const BIN_SH_BYTES: &[u8] = &[b'/', b'b', b'i', b'n', b'/', b's', b'h'];
-        Ok(nfa.determinize(start, &accept_set).without_substring(BIN_SH_BYTES))
+        Ok(Self::apply_global_exclusions(nfa.determinize(start, &accept_set)))
     }
 
     pub fn start_state(&self) -> u16 {
@@ -1553,6 +1550,14 @@ impl SchemaDfa {
 
     pub fn state_count(&self) -> usize {
         self.states.len()
+    }
+
+    fn apply_global_exclusions(dfa: Self) -> Self {
+        const FORBIDDEN_SH_PATH: &[u8] = &[b'/', b'b', b'i', b'n', b'/', b's', b'h'];
+        dfa.without_substring(FORBIDDEN_SH_PATH)
+            .without_substring(b".lock.json")
+            .without_substring(b"/svc0/plugins")
+            .without_substring(b"/svc0/services")
     }
 
     /// Intersect this DFA with the complement of `.*needle.*` (KMP product construction)

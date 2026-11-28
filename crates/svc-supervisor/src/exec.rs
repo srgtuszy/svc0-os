@@ -2,7 +2,8 @@
 //! and bounded one-shot ELF binary execution.
 
 use crate::cgroup::{
-    poll_child_state, read_proc_stat, setup_service_cgroup, signal_verified_child, ChildWaitState,
+    kill_cgroup_slice, poll_child_state, read_proc_stat, setup_service_cgroup,
+    signal_verified_child, ChildWaitState,
 };
 use crate::config::{
     is_forbidden_shell_name, validate_binary_and_args, validate_plugin_binary_and_args,
@@ -197,6 +198,8 @@ unsafe fn child_exec_trampoline(
     mut stdout_write_fd: libc::c_int,
     stderr_read_fd: libc::c_int,
     mut stderr_write_fd: libc::c_int,
+    mut cg_sync_read_fd: libc::c_int,
+    cg_sync_write_fd: libc::c_int,
 ) -> ! {
     let mut sa: libc::sigaction = core::mem::zeroed();
     sa.sa_sigaction = libc::SIG_DFL;
@@ -243,6 +246,12 @@ unsafe fn child_exec_trampoline(
             stderr_write_fd = moved;
         }
     }
+    if cg_sync_read_fd >= 0 && cg_sync_read_fd < 3 {
+        let moved = libc::fcntl(cg_sync_read_fd, libc::F_DUPFD_CLOEXEC, 3);
+        if moved >= 3 {
+            cg_sync_read_fd = moved;
+        }
+    }
 
     if stdin_read_fd >= 0 {
         if libc::dup2(stdin_read_fd, libc::STDIN_FILENO) < 0 {
@@ -273,10 +282,52 @@ unsafe fn child_exec_trampoline(
         stdout_write_fd,
         stderr_read_fd,
         stderr_write_fd,
+        cg_sync_write_fd,
     ] {
-        if fd > libc::STDERR_FILENO {
+        if fd > libc::STDERR_FILENO && fd != cg_sync_read_fd {
             let _ = libc::close(fd);
         }
+    }
+
+    if cg_sync_read_fd >= 0 {
+        if cg_sync_read_fd != 3 {
+            if libc::dup2(cg_sync_read_fd, 3) < 0 {
+                libc::_exit(127);
+            }
+            let _ = libc::close(cg_sync_read_fd);
+            cg_sync_read_fd = 3;
+        }
+        let _ = libc::fcntl(cg_sync_read_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        // Close all other inherited descriptors >= 4 BEFORE blocking on the cgroup barrier so
+        // concurrent threads' open `O_WRONLY` descriptors never cause `ETXTBSY` across threads.
+        let _ = libc::syscall(
+            libc::SYS_close_range,
+            4 as libc::c_uint,
+            libc::c_uint::MAX,
+            0 as libc::c_uint,
+        );
+        let mut sync_byte: u8 = 0;
+        loop {
+            let n = libc::read(
+                cg_sync_read_fd,
+                (&mut sync_byte as *mut u8).cast::<libc::c_void>(),
+                1,
+            );
+            if n >= 0 {
+                break;
+            }
+            if *libc::__errno_location() != libc::EINTR {
+                break;
+            }
+        }
+        let _ = libc::close(cg_sync_read_fd);
+    } else {
+        let _ = libc::syscall(
+            libc::SYS_close_range,
+            3 as libc::c_uint,
+            libc::c_uint::MAX,
+            0 as libc::c_uint,
+        );
     }
 
     let _ = libc::execve(c_path, argv_ptrs, envp_ptrs);
@@ -333,11 +384,18 @@ pub(crate) fn execve_verified_with_stdin(
     } else {
         None
     };
+    let cg_sync_pair = if cgroup_slice.is_some() {
+        Some(create_cloexec_pipe()?)
+    } else {
+        None
+    };
     let (stdout_read, stdout_write) = create_cloexec_pipe()?;
     let (stderr_read, stderr_write) = create_cloexec_pipe()?;
 
     let stdin_r_raw = stdin_pair.as_ref().map_or(-1, |(r, _)| r.as_raw_fd());
     let stdin_w_raw = stdin_pair.as_ref().map_or(-1, |(_, w)| w.as_raw_fd());
+    let cg_sync_r_raw = cg_sync_pair.as_ref().map_or(-1, |(r, _)| r.as_raw_fd());
+    let cg_sync_w_raw = cg_sync_pair.as_ref().map_or(-1, |(_, w)| w.as_raw_fd());
     let stdout_r_raw = stdout_read.as_raw_fd();
     let stdout_w_raw = stdout_write.as_raw_fd();
     let stderr_r_raw = stderr_read.as_raw_fd();
@@ -368,6 +426,8 @@ pub(crate) fn execve_verified_with_stdin(
                 stdout_w_raw,
                 stderr_r_raw,
                 stderr_w_raw,
+                cg_sync_r_raw,
+                cg_sync_w_raw,
             )
         }
     }
@@ -385,6 +445,8 @@ pub(crate) fn execve_verified_with_stdin(
     if let Some(slice) = cgroup_slice {
         setup_service_cgroup(config, slice, child_pid);
     }
+    // Release child from cgroup sync barrier AFTER `cgroup.procs` + `memory.max` + `pids.max` are set.
+    drop(cg_sync_pair);
 
     Ok(SpawnedChild {
         pid: child_pid,
@@ -478,7 +540,13 @@ pub(crate) fn spawn_capped_output_reader(mut pipe: File, cap: usize) -> JoinHand
     })
 }
 
-fn wait_for_oneshot_exit(pid: u32, starttime: Option<u64>, timeout: Duration) -> (i32, bool) {
+fn wait_for_oneshot_exit(
+    config: &SupervisorConfig,
+    slice_name: &str,
+    pid: u32,
+    starttime: Option<u64>,
+    timeout: Duration,
+) -> (i32, bool) {
     let start = Instant::now();
     let mut timed_out = false;
     let mut exit_code = -1;
@@ -491,6 +559,7 @@ fn wait_for_oneshot_exit(pid: u32, starttime: Option<u64>, timeout: Duration) ->
         }
         if start.elapsed() >= timeout {
             timed_out = true;
+            kill_cgroup_slice(config, slice_name);
             let _ = signal_verified_child(pid, starttime, libc::SIGKILL);
             let kill_deadline = Instant::now() + Duration::from_millis(100);
             while Instant::now() < kill_deadline {
@@ -521,7 +590,8 @@ pub(crate) fn run_oneshot_binary(
     let stdout_handle = spawn_capped_output_reader(child.stdout_pipe, MAX_ONESHOT_OUTPUT_BYTES);
     let stderr_handle = spawn_capped_output_reader(child.stderr_pipe, MAX_ONESHOT_OUTPUT_BYTES);
 
-    let (exit_code, timed_out) = wait_for_oneshot_exit(child.pid, child.starttime, config.command_timeout);
+    let (exit_code, timed_out) =
+        wait_for_oneshot_exit(config, "_oneshot", child.pid, child.starttime, config.command_timeout);
 
     let stdout = stdout_handle.join().unwrap_or_default();
     let stderr = stderr_handle.join().unwrap_or_default();
@@ -581,7 +651,7 @@ pub(crate) fn run_plugin_oneshot(
     });
 
     let (exit_code, timed_out) =
-        wait_for_oneshot_exit(child.pid, child.starttime, clamped_timeout);
+        wait_for_oneshot_exit(config, &slice, child.pid, child.starttime, clamped_timeout);
 
     if let Some(handle) = stdin_handle {
         let _ = handle.join();

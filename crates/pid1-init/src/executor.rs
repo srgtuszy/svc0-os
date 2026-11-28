@@ -129,6 +129,7 @@ impl CompositeSyscallExecutor {
         &self,
         plugin: &str,
         args: &BTreeMap<String, PluginValue>,
+        claimed_safety: ToolSafetyClass,
     ) -> Result<PluginSpec, String> {
         let spec = self
             .plugin_host
@@ -136,6 +137,23 @@ impl CompositeSyscallExecutor {
             .ok_or_else(|| format!("unknown plugin '{plugin}'"))?;
         if !spec.enabled {
             return Err(format!("plugin '{plugin}' is disabled"));
+        }
+        if matches!(
+            spec.source,
+            PluginSource::Package {
+                sha256_verified: false,
+                ..
+            }
+        ) {
+            return Err(format!(
+                "plugin '{plugin}' manifest is not SHA-256 verified against pkgdb"
+            ));
+        }
+        if spec.safety != claimed_safety {
+            return Err(format!(
+                "plugin '{plugin}' safety class mismatch: manifest requires {:?}, call claimed {:?}",
+                spec.safety, claimed_safety
+            ));
         }
         let call = PluginCall {
             name: plugin.to_string(),
@@ -165,8 +183,9 @@ impl CompositeSyscallExecutor {
         &self,
         plugin: &str,
         args: &BTreeMap<String, PluginValue>,
+        claimed_safety: ToolSafetyClass,
     ) -> Result<ToolOutput, String> {
-        let spec = self.lookup_enabled_plugin(plugin, args)?;
+        let spec = self.lookup_enabled_plugin(plugin, args, claimed_safety)?;
         let timeout = Duration::from_millis(spec.timeout_ms);
 
         match &spec.exec {
@@ -405,9 +424,11 @@ impl CompositeSyscallExecutor {
                 self.reflex.as_ref(),
                 None,
             ),
-            SysAdminTool::InvokePlugin { plugin, args, .. } => {
-                Some(self.execute_invoke_plugin(plugin, args))
-            }
+            SysAdminTool::InvokePlugin {
+                plugin,
+                args,
+                safety,
+            } => Some(self.execute_invoke_plugin(plugin, args, *safety)),
             _ => None,
         }
     }
@@ -442,8 +463,12 @@ impl SyscallExecutor for CompositeSyscallExecutor {
             SysAdminTool::ConnectWifi { .. } => {
                 self.wifi.snapshot_before_connect(&self.supervisor).map(Some)
             }
-            SysAdminTool::InvokePlugin { plugin, args, .. } => {
-                let spec = self.lookup_enabled_plugin(plugin, args)?;
+            SysAdminTool::InvokePlugin {
+                plugin,
+                args,
+                safety,
+            } => {
+                let spec = self.lookup_enabled_plugin(plugin, args, *safety)?;
                 if spec.safety != ToolSafetyClass::Reversible {
                     return Ok(None);
                 }
@@ -660,10 +685,24 @@ fn expand_argv_template(
             if !key.is_empty() && !key.contains('{') && !key.contains('}') {
                 match args.get(key) {
                     Some(PluginValue::StrList(items)) => {
-                        out.extend(items.iter().cloned());
+                        for item in items {
+                            if item.starts_with('-') {
+                                return Err(format!(
+                                    "leading '-' disallowed in argv parameter '{key}' for plugin '{}'",
+                                    spec.name
+                                ));
+                            }
+                            out.push(item.clone());
+                        }
                     }
                     Some(val) => {
                         if let Some(s) = format_scalar_plugin_value(val) {
+                            if s.starts_with('-') {
+                                return Err(format!(
+                                    "leading '-' disallowed in argv parameter '{key}' for plugin '{}'",
+                                    spec.name
+                                ));
+                            }
                             out.push(s);
                         }
                     }
@@ -740,9 +779,26 @@ fn plugin_args_to_script_kv(args: &BTreeMap<String, PluginValue>) -> Vec<String>
 }
 
 fn resolve_snapshot_disk_path(root_dir: &Path, raw_path: &str) -> Result<PathBuf, String> {
+    abi_contract::StringConstraint::ManagedFilePath.validate_str(raw_path)?;
     let rel_str = raw_path.trim_start_matches('/');
     let rel_path = normalize_archive_rel_path(Path::new(rel_str))?
         .ok_or_else(|| format!("empty snapshot_file path '{raw_path}'"))?;
+    let mut cursor = root_dir.to_path_buf();
+    if let Some(parent) = rel_path.parent() {
+        for comp in parent.components() {
+            if let std::path::Component::Normal(seg) = comp {
+                cursor.push(seg);
+                if let Ok(meta) = fs::symlink_metadata(&cursor) {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "snapshot_file '{raw_path}' traverses symlink directory '{}'",
+                            cursor.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
     Ok(root_dir.join(rel_path))
 }
 
@@ -750,6 +806,12 @@ fn backup_snapshot_files(
     root_dir: &Path,
     snapshot_files: &[String],
 ) -> Result<Vec<(String, Option<Vec<u8>>, u32)>, String> {
+    if snapshot_files.len() > 8 {
+        return Err(format!(
+            "too many snapshot_files ({} > 8)",
+            snapshot_files.len()
+        ));
+    }
     let mut backups = Vec::with_capacity(snapshot_files.len());
     for raw_path in snapshot_files {
         let disk_path = resolve_snapshot_disk_path(root_dir, raw_path)?;
@@ -760,6 +822,14 @@ fn backup_snapshot_files(
                         "snapshot_file '{}' ('{}') is not a regular file",
                         raw_path,
                         disk_path.display()
+                    ));
+                }
+                if meta.len() > abi_contract::MAX_MANAGED_FILE_BYTES as u64 {
+                    return Err(format!(
+                        "snapshot_file '{}' ({} bytes) exceeds {} byte cap",
+                        raw_path,
+                        meta.len(),
+                        abi_contract::MAX_MANAGED_FILE_BYTES
                     ));
                 }
                 let bytes = fs::read(&disk_path).map_err(|e| {
@@ -791,8 +861,22 @@ fn restore_snapshot_files(
     root_dir: &Path,
     backed_up_files: &[(String, Option<Vec<u8>>, u32)],
 ) -> Result<(), String> {
+    if backed_up_files.len() > 8 {
+        return Err(format!(
+            "too many backed_up_files ({} > 8)",
+            backed_up_files.len()
+        ));
+    }
     for (raw_path, prev_bytes, mode) in backed_up_files {
         let disk_path = resolve_snapshot_disk_path(root_dir, raw_path)?;
+        if let Ok(meta) = fs::symlink_metadata(&disk_path) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to restore snapshot_file '{raw_path}' over symlink '{}'",
+                    disk_path.display()
+                ));
+            }
+        }
         match prev_bytes {
             Some(bytes) => {
                 if let Some(parent) = disk_path.parent() {
@@ -803,22 +887,39 @@ fn restore_snapshot_files(
                         )
                     })?;
                 }
-                fs::write(&disk_path, bytes).map_err(|e| {
+                let tmp_name = format!(
+                    ".{}.svc0-restore.tmp",
+                    disk_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("file")
+                );
+                let tmp_path = disk_path.with_file_name(tmp_name);
+                fs::write(&tmp_path, bytes).map_err(|e| {
                     format!(
-                        "failed restoring snapshot_file '{}' ('{}'): {e}",
-                        raw_path,
-                        disk_path.display()
+                        "failed writing temp restore file '{}' for '{}': {e}",
+                        tmp_path.display(),
+                        raw_path
                     )
                 })?;
-                fs::set_permissions(&disk_path, fs::Permissions::from_mode(mode & 0o777)).map_err(
+                fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode & 0o777)).map_err(
                     |e| {
+                        let _ = fs::remove_file(&tmp_path);
                         format!(
                             "failed restoring permissions on '{}' ('{}'): {e}",
                             raw_path,
-                            disk_path.display()
+                            tmp_path.display()
                         )
                     },
                 )?;
+                fs::rename(&tmp_path, &disk_path).map_err(|e| {
+                    let _ = fs::remove_file(&tmp_path);
+                    format!(
+                        "failed atomically renaming restore file '{}' -> '{}': {e}",
+                        tmp_path.display(),
+                        disk_path.display()
+                    )
+                })?;
             }
             None => match fs::remove_file(&disk_path) {
                 Ok(()) => {}

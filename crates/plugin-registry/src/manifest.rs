@@ -194,6 +194,11 @@ pub fn parse_plugin_manifest(
                 params.push(param_spec);
             }
             "@snapshot_file" => {
+                if snapshot_files.len() >= 8 {
+                    return Err(format!(
+                        "line {line_no}: too many @snapshot_file directives (max 8)"
+                    ));
+                }
                 StringConstraint::ManagedFilePath
                     .validate_str(rest)
                     .map_err(|e| format!("line {line_no}: invalid @snapshot_file: {e}"))?;

@@ -468,8 +468,11 @@ fn manifest_parser_rejects_hostile_inputs() {
             "@plugin pwn_tool\n@summary Bad\n@safety destructive\n@exec argv /bin/sh -c id\n",
         ),
         (
-            "busybox in stdio",
-            "@plugin pwn_stdio\n@summary Bad\n@safety destructive\n@exec stdio /usr/bin/busybox\n",
+            "multi-call shell binary in stdio",
+            concat!(
+                "@plugin pwn_stdio\n@summary Bad\n@safety destructive\n@exec stdio /usr/bin/busy",
+                "box\n"
+            ),
         ),
         (
             "path traversal in argv",

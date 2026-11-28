@@ -25,6 +25,9 @@ pub use retriever::TopKPluginRetriever;
 /// returning `Some(owning_package_name)` when verified.
 pub type ManifestVerifier = Arc<dyn Fn(&Path) -> Option<String> + Send + Sync>;
 
+/// Single-read TOCTOU-free callback verifying already-read `raw_bytes` for `path` against `pkgdb.json`.
+pub type ManifestBytesVerifier = Arc<dyn Fn(&Path, &[u8]) -> Option<String> + Send + Sync>;
+
 /// Configuration for [`PluginRegistry`].
 #[derive(Clone)]
 pub struct PluginRegistryConfig {
@@ -32,6 +35,7 @@ pub struct PluginRegistryConfig {
     pub plugin_dirs: Vec<PathBuf>,
     pub state_file: PathBuf,
     pub manifest_verifier: Option<ManifestVerifier>,
+    pub manifest_bytes_verifier: Option<ManifestBytesVerifier>,
 }
 
 impl std::fmt::Debug for PluginRegistryConfig {
@@ -40,7 +44,10 @@ impl std::fmt::Debug for PluginRegistryConfig {
             .field("root_dir", &self.root_dir)
             .field("plugin_dirs", &self.plugin_dirs)
             .field("state_file", &self.state_file)
-            .field("has_verifier", &self.manifest_verifier.is_some())
+            .field(
+                "has_verifier",
+                &(self.manifest_verifier.is_some() || self.manifest_bytes_verifier.is_some()),
+            )
             .finish()
     }
 }
@@ -55,6 +62,7 @@ impl Default for PluginRegistryConfig {
             ],
             state_file: PathBuf::from("/etc/svc0/plugins-state.json"),
             manifest_verifier: None,
+            manifest_bytes_verifier: None,
         }
     }
 }
@@ -262,21 +270,48 @@ impl PluginHost for PluginRegistry {
             paths.sort();
 
             for disk_path in paths {
-                let (pkg_name, sha256_verified) = if let Some(ref verify) = self.config.manifest_verifier {
-                    let Some(pkg) = verify(&disk_path) else {
-                        continue;
-                    };
-                    (pkg, true)
-                } else {
-                    let fallback_pkg = disk_path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("local")
-                        .to_string();
-                    (fallback_pkg, false)
+                let Ok(meta) = fs::symlink_metadata(&disk_path) else {
+                    continue;
                 };
+                if meta.len() > 65_536 {
+                    continue;
+                }
+                let Ok(raw_bytes) = fs::read(&disk_path) else {
+                    continue;
+                };
+                if raw_bytes.len() > 65_536 {
+                    continue;
+                }
 
-                let Ok(raw) = fs::read_to_string(&disk_path) else {
+                let (pkg_name, sha256_verified) =
+                    if let Some(ref verify_bytes) = self.config.manifest_bytes_verifier {
+                        let Some(pkg) = verify_bytes(&disk_path, &raw_bytes) else {
+                            continue;
+                        };
+                        (pkg, true)
+                    } else if let Some(ref verify) = self.config.manifest_verifier {
+                        use sha2::Digest as _;
+                        let digest_before = sha2::Sha256::digest(&raw_bytes);
+                        let Some(pkg) = verify(&disk_path) else {
+                            continue;
+                        };
+                        let Ok(recheck) = fs::read(&disk_path) else {
+                            continue;
+                        };
+                        if sha2::Sha256::digest(&recheck) != digest_before {
+                            continue;
+                        }
+                        (pkg, true)
+                    } else {
+                        let fallback_pkg = disk_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("local")
+                            .to_string();
+                        (fallback_pkg, false)
+                    };
+
+                let Ok(raw) = String::from_utf8(raw_bytes) else {
                     continue;
                 };
                 let manifest_path_str = disk_path.to_string_lossy().into_owned();

@@ -54,8 +54,24 @@ pub const PROTECTED_FILE_PATHS: &[&str] = &[
     "/data/etc/ssh/ssh_host_ed25519_key",
     "/etc/wpa_supplicant/wpa_supplicant.conf",
     "/data/etc/wpa_supplicant/wpa_supplicant.conf",
+    "/etc/svc0/plugins-state.json",
+    "/data/etc/svc0/plugins-state.json",
     "/boot/wifi.conf",
 ];
+
+/// Returns `true` if `p` targets `svc0` plugin manifests, service specs, state files,
+/// or `.svc0.lock.json` compiled lockfiles that must never be mutated via `WriteManagedFile`.
+pub fn is_protected_svc0_control_path(p: &str) -> bool {
+    p == "/etc/svc0/plugins"
+        || p.starts_with("/etc/svc0/plugins/")
+        || p == "/data/etc/svc0/plugins"
+        || p.starts_with("/data/etc/svc0/plugins/")
+        || p == "/etc/svc0/services"
+        || p.starts_with("/etc/svc0/services/")
+        || p == "/data/etc/svc0/services"
+        || p.starts_with("/data/etc/svc0/services/")
+        || p.ends_with(".lock.json")
+}
 
 /// 3-tier safety classification governing execution and watchdog rollback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -324,7 +340,10 @@ fn is_valid_managed_file_path(p: &str) -> bool {
     {
         return false;
     }
-    if PROTECTED_FILE_PATHS.contains(&p) || p.starts_with("/etc/apk/keys") {
+    if PROTECTED_FILE_PATHS.contains(&p)
+        || p.starts_with("/etc/apk/keys")
+        || is_protected_svc0_control_path(p)
+    {
         return false;
     }
     p.bytes()

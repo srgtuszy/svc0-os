@@ -90,6 +90,25 @@ pub(crate) fn setup_service_cgroup(config: &SupervisorConfig, slice_name: &str, 
     }
 }
 
+/// Best-effort cgroup-wide kill (`cgroup.kill` + `cgroup.procs` `SIGKILL`) on plugin/oneshot timeout
+/// so detached grandchildren cannot hold stdout/stderr pipes open indefinitely.
+pub(crate) fn kill_cgroup_slice(config: &SupervisorConfig, slice_name: &str) {
+    let slice_dir = config.cgroup_root.join(slice_name);
+    let _ = fs::write(slice_dir.join("cgroup.kill"), "1");
+    if let Ok(procs) = fs::read_to_string(slice_dir.join("cgroup.procs")) {
+        for line in procs.lines() {
+            if let Ok(p) = line.trim().parse::<u32>() {
+                if p > 1 && p <= i32::MAX as u32 {
+                    // SAFETY: `p > 1` is an active PID inside our dedicated child cgroup slice.
+                    unsafe {
+                        let _ = libc::kill(p as libc::pid_t, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Read live service memory usage in KiB from `cgroup v2` `memory.current` or `/proc/<pid>/status` `VmRSS`.
 pub(crate) fn read_service_memory_kib(
     config: &SupervisorConfig,

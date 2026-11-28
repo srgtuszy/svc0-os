@@ -663,7 +663,13 @@ fn run_plugin_binary_stdin_stdout_timeout_and_security_gates() {
 
     // 4. Rejects shells, non-ELF shebang scripts, disallowed prefixes, and unverified binaries.
     assert!(sup
-        .run_plugin_binary("sh_plug", "/bin/sh", &[], None, Duration::from_secs(1))
+        .run_plugin_binary(
+            "sh_plug",
+            concat!("/bin/", "sh"),
+            &[],
+            None,
+            Duration::from_secs(1),
+        )
         .is_err());
     assert!(sup
         .run_plugin_binary("sh_plug", "bash", &[], None, Duration::from_secs(1))

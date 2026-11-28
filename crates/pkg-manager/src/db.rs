@@ -600,6 +600,27 @@ pub fn verify_owned_file_in_db(
     path: &Path,
     require_executable: bool,
 ) -> Option<String> {
+    verify_owned_file_inner(root_dir, db, path, None, require_executable)
+}
+
+/// Verify an already-read `contents` buffer for `path` against `pkgdb.json` without re-reading disk.
+pub fn verify_owned_file_bytes_in_db(
+    root_dir: &Path,
+    db: &PkgDatabase,
+    path: &Path,
+    contents: &[u8],
+    require_executable: bool,
+) -> Option<String> {
+    verify_owned_file_inner(root_dir, db, path, Some(contents), require_executable)
+}
+
+fn verify_owned_file_inner(
+    root_dir: &Path,
+    db: &PkgDatabase,
+    path: &Path,
+    preloaded_bytes: Option<&[u8]>,
+    require_executable: bool,
+) -> Option<String> {
     let raw_rel = if let Ok(stripped) = path.strip_prefix(root_dir) {
         stripped
     } else if let Ok(stripped) = path.strip_prefix("/") {
@@ -671,10 +692,15 @@ pub fn verify_owned_file_in_db(
         return None;
     }
 
-    let Ok(bytes) = fs::read(&disk_path) else {
-        return None;
+    let actual_sha256 = match preloaded_bytes {
+        Some(buf) => sha256_hex(buf),
+        None => {
+            let Ok(bytes) = fs::read(&disk_path) else {
+                return None;
+            };
+            sha256_hex(&bytes)
+        }
     };
-    let actual_sha256 = sha256_hex(&bytes);
     owners
         .into_iter()
         .find(|(_, expected)| actual_sha256.eq_ignore_ascii_case(expected))

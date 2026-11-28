@@ -1,12 +1,19 @@
-//! Non-blocking forked `SCHED_IDLE` Gemma model worker (`LazyGemmaEngine`).
+//! Non-blocking forked `SCHED_IDLE` Gemma model worker (`LazyGemmaEngine`) with scoped
+//! kernel BPF `seccomp` (`SYS_execve` / `SYS_execveat` -> `EPERM`) and live IPC token streaming.
 //!
 //! Forks a dedicated `gemma-worker` child process (without `execve`) while `PID 1` is still
 //! single-threaded so:
 //! 1. `SVC0_READY` and Tier-0 `!` commands start in `< 400 ms` without waiting on GGUF loading.
-//! 2. Any GGUF memory overcommit hits the OOM-killable `gemma-worker` child rather than triggering
-//!    a `PID 1` kernel panic, and transitions `LazyGemmaEngine` cleanly to `Failed(...)`.
+//! 2. `gemma-worker` permanently locks `execve`/`execveat` via BPF `seccomp` (`Seccomp: 2`),
+//!    isolating probabilistic ML inference from process spawning while `PID 1` supervises
+//!    cryptographically verified ELF packages.
+//! 3. Any GGUF memory overcommit hits the OOM-killable `gemma-worker` child (`oom_score_adj=500`)
+//!    rather than triggering a `PID 1` kernel panic.
 
-use abi_contract::{KernelEvent, LlmConstrainedEngine, LlmInferenceOutcome, ModelRuntimeInfo};
+use abi_contract::{
+    AgentStepOutcome, ConversationTurn, KernelEvent, LlmConstrainedEngine, LlmInferenceOutcome,
+    ModelRuntimeInfo,
+};
 use llm_harness::{GemmaLlmHarness, DEFAULT_MODEL_PATH};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::fs::File;
@@ -22,13 +29,28 @@ enum WorkerRequest {
         user_prompt: String,
         recent_events: Vec<KernelEvent>,
     },
+    InferAgentStep {
+        history: Vec<ConversationTurn>,
+        recent_events: Vec<KernelEvent>,
+        step_index: usize,
+    },
+    StreamEnglishReply {
+        history: Vec<ConversationTurn>,
+        recent_events: Vec<KernelEvent>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 enum WorkerResponse {
-    InitReady(ModelRuntimeInfo),
+    InitReady {
+        info: ModelRuntimeInfo,
+        seccomp_locked: bool,
+    },
     InitFailed(String),
     InferResult(Result<LlmInferenceOutcome, String>),
+    AgentStepResult(Result<AgentStepOutcome, String>),
+    ReplyToken(String),
+    ReplyDone(Result<String, String>),
 }
 
 struct PipeClient {
@@ -55,6 +77,7 @@ enum EngineState {
     Unloaded(ModelRuntimeInfo),
     Ready {
         info: ModelRuntimeInfo,
+        seccomp_locked: bool,
         client: Arc<Mutex<PipeClient>>,
     },
     Failed(String),
@@ -74,8 +97,8 @@ impl Drop for NotifyOnDrop<'_> {
     }
 }
 
-/// Asynchronous background-loading wrapper around a forked `gemma-worker` running
-/// [`GemmaLlmHarness`] and implementing [`abi_contract::LlmConstrainedEngine`].
+/// Asynchronous background-loading wrapper around a forked, `seccomp`-locked `gemma-worker`
+/// running [`GemmaLlmHarness`] and implementing [`abi_contract::LlmConstrainedEngine`].
 pub struct LazyGemmaEngine {
     state: Arc<LazyGemmaState>,
 }
@@ -111,7 +134,7 @@ impl LazyGemmaEngine {
         }
 
         // SAFETY: Called during single-threaded PID 1 startup (or test setup) to isolate
-        // Gemma memory allocations inside an OOM-killable child process without `execve`.
+        // Gemma memory allocations and `seccomp` `execve=EPERM` inside an OOM-killable child.
         let pid = unsafe { libc::fork() };
         if pid < 0 {
             // SAFETY: Reading thread-local errno after failed `fork`.
@@ -151,7 +174,10 @@ impl LazyGemmaEngine {
                 let _notify_guard = NotifyOnDrop(&bg_state);
                 let init_outcome = read_frame::<WorkerResponse>(&mut resp_rx);
                 match init_outcome {
-                    Ok(Some(WorkerResponse::InitReady(info))) if info.loaded => {
+                    Ok(Some(WorkerResponse::InitReady {
+                        info,
+                        seccomp_locked,
+                    })) if info.loaded => {
                         let client = Arc::new(Mutex::new(PipeClient {
                             child_pid: pid,
                             req_tx,
@@ -159,16 +185,17 @@ impl LazyGemmaEngine {
                         }));
                         if let Ok(mut guard) = bg_state.inner.lock() {
                             if matches!(*guard, EngineState::WarmingUp { .. }) {
-                                *guard = EngineState::Ready { info, client };
-                            } else {
-                                // Shutdown raced with startup; terminate worker cleanly.
-                                if let Ok(c) = client.lock() {
-                                    c.terminate_and_reap();
-                                }
+                                *guard = EngineState::Ready {
+                                    info,
+                                    seccomp_locked,
+                                    client,
+                                };
+                            } else if let Ok(c) = client.lock() {
+                                c.terminate_and_reap();
                             }
                         }
                     }
-                    Ok(Some(WorkerResponse::InitReady(info))) => {
+                    Ok(Some(WorkerResponse::InitReady { info, .. })) => {
                         drop(req_tx);
                         drop(resp_rx);
                         reap_child_pid(pid);
@@ -186,7 +213,7 @@ impl LazyGemmaEngine {
                             *guard = EngineState::Failed(reason);
                         }
                     }
-                    Ok(Some(WorkerResponse::InferResult(_))) => {
+                    Ok(Some(_)) => {
                         drop(req_tx);
                         drop(resp_rx);
                         terminate_pid(pid);
@@ -236,6 +263,16 @@ impl LazyGemmaEngine {
                 ready_cv: Condvar::new(),
                 model_path,
             }),
+        }
+    }
+
+    /// Returns whether a live `gemma-worker` process has confirmed its BPF `seccomp` lock.
+    #[allow(dead_code)]
+    pub fn is_worker_seccomp_locked(&self) -> Option<bool> {
+        let guard = self.state.inner.lock().ok()?;
+        match &*guard {
+            EngineState::Ready { seccomp_locked, .. } => Some(*seccomp_locked),
+            _ => None,
         }
     }
 
@@ -292,6 +329,13 @@ impl LazyGemmaEngine {
             EngineState::WarmingUp { .. } => unreachable!(),
         }
     }
+
+    fn mark_failed(&self, reason: String) -> String {
+        if let Ok(mut st) = self.state.inner.lock() {
+            *st = EngineState::Failed(reason.clone());
+        }
+        reason
+    }
 }
 
 impl Drop for LazyGemmaEngine {
@@ -317,12 +361,8 @@ impl LlmConstrainedEngine for LazyGemmaEngine {
         };
         if let Err(err) = write_frame(&mut guard.req_tx, &req) {
             guard.terminate_and_reap();
-            let reason = format!("gemma-worker IPC write failed: {err}");
             drop(guard);
-            if let Ok(mut st) = self.state.inner.lock() {
-                *st = EngineState::Failed(reason.clone());
-            }
-            return Err(reason);
+            return Err(self.mark_failed(format!("gemma-worker IPC write failed: {err}")));
         }
 
         match read_frame::<WorkerResponse>(&mut guard.resp_rx) {
@@ -330,21 +370,105 @@ impl LlmConstrainedEngine for LazyGemmaEngine {
             Ok(Some(_)) => Err("unexpected response variant from gemma-worker".to_string()),
             Ok(None) => {
                 let status_desc = wait_and_describe_exit(guard.child_pid);
-                let reason = format!("gemma-worker terminated during inference ({status_desc})");
                 drop(guard);
-                if let Ok(mut st) = self.state.inner.lock() {
-                    *st = EngineState::Failed(reason.clone());
-                }
-                Err(reason)
+                Err(self.mark_failed(format!(
+                    "gemma-worker terminated during inference ({status_desc})"
+                )))
             }
             Err(err) => {
                 guard.terminate_and_reap();
-                let reason = format!("gemma-worker IPC read failed: {err}");
                 drop(guard);
-                if let Ok(mut st) = self.state.inner.lock() {
-                    *st = EngineState::Failed(reason.clone());
+                Err(self.mark_failed(format!("gemma-worker IPC read failed: {err}")))
+            }
+        }
+    }
+
+    fn infer_agent_step(
+        &self,
+        history: &[ConversationTurn],
+        recent_events: &[KernelEvent],
+        step_index: usize,
+    ) -> Result<AgentStepOutcome, String> {
+        let client = self.acquire_ready()?;
+        let mut guard = client
+            .lock()
+            .map_err(|_| "gemma-worker IPC mutex poisoned".to_string())?;
+
+        let req = WorkerRequest::InferAgentStep {
+            history: history.to_vec(),
+            recent_events: recent_events.to_vec(),
+            step_index,
+        };
+        if let Err(err) = write_frame(&mut guard.req_tx, &req) {
+            guard.terminate_and_reap();
+            drop(guard);
+            return Err(self.mark_failed(format!("gemma-worker IPC write failed: {err}")));
+        }
+
+        match read_frame::<WorkerResponse>(&mut guard.resp_rx) {
+            Ok(Some(WorkerResponse::AgentStepResult(res))) => res,
+            Ok(Some(_)) => Err("unexpected response variant from gemma-worker".to_string()),
+            Ok(None) => {
+                let status_desc = wait_and_describe_exit(guard.child_pid);
+                drop(guard);
+                Err(self.mark_failed(format!(
+                    "gemma-worker terminated during agent step ({status_desc})"
+                )))
+            }
+            Err(err) => {
+                guard.terminate_and_reap();
+                drop(guard);
+                Err(self.mark_failed(format!("gemma-worker IPC read failed: {err}")))
+            }
+        }
+    }
+
+    fn stream_english_reply(
+        &self,
+        history: &[ConversationTurn],
+        recent_events: &[KernelEvent],
+        on_token: &mut dyn FnMut(&str),
+    ) -> Result<String, String> {
+        let client = self.acquire_ready()?;
+        let mut guard = client
+            .lock()
+            .map_err(|_| "gemma-worker IPC mutex poisoned".to_string())?;
+
+        let req = WorkerRequest::StreamEnglishReply {
+            history: history.to_vec(),
+            recent_events: recent_events.to_vec(),
+        };
+        if let Err(err) = write_frame(&mut guard.req_tx, &req) {
+            guard.terminate_and_reap();
+            drop(guard);
+            return Err(self.mark_failed(format!("gemma-worker IPC write failed: {err}")));
+        }
+
+        loop {
+            match read_frame::<WorkerResponse>(&mut guard.resp_rx) {
+                Ok(Some(WorkerResponse::ReplyToken(chunk))) => {
+                    on_token(&chunk);
                 }
-                Err(reason)
+                Ok(Some(WorkerResponse::ReplyDone(res))) => {
+                    return res;
+                }
+                Ok(Some(_)) => {
+                    return Err("unexpected response variant during reply stream".to_string());
+                }
+                Ok(None) => {
+                    let status_desc = wait_and_describe_exit(guard.child_pid);
+                    drop(guard);
+                    return Err(self.mark_failed(format!(
+                        "gemma-worker terminated during reply stream ({status_desc})"
+                    )));
+                }
+                Err(err) => {
+                    guard.terminate_and_reap();
+                    drop(guard);
+                    return Err(self.mark_failed(format!(
+                        "gemma-worker IPC read failed during reply stream: {err}"
+                    )));
+                }
             }
         }
     }
@@ -396,6 +520,9 @@ where
     // Prefer OOM-killing `gemma-worker` before any other userland state if memory is exhausted.
     let _ = std::fs::write("/proc/self/oom_score_adj", "500");
 
+    // Permanently lock `SYS_execve` and `SYS_execveat` (`EPERM`) inside `gemma-worker`.
+    let seccomp_locked = crate::seccomp::install_execve_seccomp_lock().is_ok();
+
     // SAFETY: `req_read_fd` and `resp_write_fd` are uniquely owned pipe FDs in the child.
     let mut req_rx = unsafe { File::from_raw_fd(req_read_fd) };
     // SAFETY: `resp_write_fd` is a uniquely owned write-end pipe FD in the child.
@@ -415,7 +542,15 @@ where
 
     let info = harness.model_info();
     let is_loaded = info.loaded;
-    if write_frame(&mut resp_tx, &WorkerResponse::InitReady(info)).is_err() {
+    if write_frame(
+        &mut resp_tx,
+        &WorkerResponse::InitReady {
+            info,
+            seccomp_locked,
+        },
+    )
+    .is_err()
+    {
         std::process::exit(1);
     }
     if !is_loaded {
@@ -435,6 +570,47 @@ where
                     Err(_) => Err("gemma-worker panicked during inference".to_string()),
                 };
                 if write_frame(&mut resp_tx, &WorkerResponse::InferResult(res)).is_err() {
+                    break;
+                }
+            }
+            WorkerRequest::InferAgentStep {
+                history,
+                recent_events,
+                step_index,
+            } => {
+                let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    harness.infer_agent_step(&history, &recent_events, step_index)
+                })) {
+                    Ok(r) => r,
+                    Err(_) => Err("gemma-worker panicked during agent step".to_string()),
+                };
+                if write_frame(&mut resp_tx, &WorkerResponse::AgentStepResult(res)).is_err() {
+                    break;
+                }
+            }
+            WorkerRequest::StreamEnglishReply {
+                history,
+                recent_events,
+            } => {
+                let mut stream_err = false;
+                let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    harness.stream_english_reply(&history, &recent_events, &mut |chunk| {
+                        if !stream_err
+                            && write_frame(
+                                &mut resp_tx,
+                                &WorkerResponse::ReplyToken(chunk.to_string()),
+                            )
+                            .is_err()
+                        {
+                            stream_err = true;
+                        }
+                    })
+                })) {
+                    Ok(r) => r,
+                    Err(_) => Err("gemma-worker panicked during reply synthesis".to_string()),
+                };
+                if stream_err || write_frame(&mut resp_tx, &WorkerResponse::ReplyDone(res)).is_err()
+                {
                     break;
                 }
             }
@@ -597,16 +773,11 @@ mod tests {
         write_frame(&mut buf, &req).unwrap();
         let mut cursor = io::Cursor::new(buf);
         let decoded: WorkerRequest = read_frame(&mut cursor).unwrap().unwrap();
-        assert_eq!(decoded.user_prompt_for_test(), "check memory");
-        assert!(read_frame::<WorkerRequest>(&mut cursor).unwrap().is_none());
-    }
-
-    impl WorkerRequest {
-        fn user_prompt_for_test(&self) -> &str {
-            match self {
-                Self::Infer { user_prompt, .. } => user_prompt,
-            }
+        match decoded {
+            WorkerRequest::Infer { user_prompt, .. } => assert_eq!(user_prompt, "check memory"),
+            other => panic!("unexpected variant: {other:?}"),
         }
+        assert!(read_frame::<WorkerRequest>(&mut cursor).unwrap().is_none());
     }
 
     #[test]
@@ -641,7 +812,6 @@ mod tests {
         assert!(err.contains("failed"), "unexpected err: {err}");
         assert_eq!(engine.model_info().arch, "failed");
 
-        // Also test abrupt `_exit(9)` (simulating OOM kill before InitReady).
         let oom_engine = LazyGemmaEngine::spawn_forked_with_loader("/models/oom.gguf", || {
             // SAFETY: Simulating sudden OOM termination inside child process only.
             unsafe { libc::_exit(137) };
@@ -649,7 +819,10 @@ mod tests {
         let err2 = oom_engine
             .infer_tool("show memory", &[])
             .expect_err("abrupt exit must fail cleanly");
-        assert!(err2.contains("terminated") || err2.contains("failed"), "unexpected err2: {err2}");
+        assert!(
+            err2.contains("terminated") || err2.contains("failed"),
+            "unexpected err2: {err2}"
+        );
         assert_eq!(oom_engine.model_info().arch, "failed");
         let _ = SysAdminTool::GetMemoryStats;
     }

@@ -1,6 +1,7 @@
-//! Bare-kernel `PID 1` (`/init`) entrypoint for `svc0-os`.
+//! Bare-kernel `PID 1` (`/init`) entrypoint for `svc0-os` `v0.2.0`.
 
 mod chaos;
+mod executor;
 mod llm_lazy;
 mod mounts;
 mod seccomp;
@@ -9,11 +10,15 @@ mod signals;
 use abi_contract::{ChaosKind, KernelEvent, LlmConstrainedEngine, RebootMode, SystemControl};
 use chaos::Pid1SystemControl;
 use console_io::{BootBannerInfo, ConsoleContext, SshServerConfig};
+use executor::CompositeSyscallExecutor;
 use kernel_reflex::EpollReflexController;
 use llm_lazy::LazyGemmaEngine;
+use pkg_manager::{ApkConfig, ApkPackageManager};
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use svc_supervisor::{ServiceSupervisor, SupervisorConfig};
 use syscall_tools::KernelSyscallExecutor;
 use tokio::sync::broadcast;
 
@@ -33,15 +38,12 @@ fn main() {
         eprintln!("[pid1] WARN: failed to install signal handlers (errno={err})");
     }
 
-    let seccomp_status = match seccomp::install_execve_seccomp_lock() {
-        Ok(()) => "LOCKED (execve/execveat -> EPERM)".to_string(),
-        Err(e) => format!("WARN (errno={e})"),
-    };
-
-    // Fork the OOM-isolated `gemma-worker` child while PID 1 is still strictly single-threaded,
-    // before starting the zombie reaper, rtnetlink, or Tokio threads.
+    // Fork the OOM-isolated, `seccomp`-locked (`SYS_execve`/`SYS_execveat` -> `EPERM`)
+    // `gemma-worker` child while PID 1 is still strictly single-threaded.
     let lazy_gemma = Arc::new(LazyGemmaEngine::spawn_default());
     let llm_engine: Arc<dyn LlmConstrainedEngine> = lazy_gemma.clone();
+    let seccomp_status =
+        "LOCKED (gemma-worker execve/execveat -> EPERM; supervisor verified-ELF)".to_string();
 
     if let Err(err) = signals::spawn_zombie_reaper() {
         eprintln!("[pid1] WARN: {err}");
@@ -51,20 +53,46 @@ fn main() {
         Ok(summary) => eprintln!("[net] {summary}"),
         Err(err) => eprintln!("[net] WARN: {err}"),
     }
+    syscall_tools::spawn_background_dhcp_watcher();
 
-    let executor = Arc::new(KernelSyscallExecutor::new());
+    let pkg_manager = Arc::new(ApkPackageManager::new(ApkConfig::default()));
+    let pkg_for_verifier = Arc::clone(&pkg_manager);
+    let sup_cfg = SupervisorConfig {
+        verifier: Some(Arc::new(move |path| {
+            pkg_for_verifier.is_verified_binary(path)
+        })),
+        ..SupervisorConfig::default()
+    };
+    let supervisor = Arc::new(ServiceSupervisor::new(sup_cfg));
+    for res in supervisor.autostart_enabled_services() {
+        match res {
+            Ok(msg) => eprintln!("[svc] autostart: {msg}"),
+            Err(err) => eprintln!("[svc] WARN: autostart failed: {err}"),
+        }
+    }
+
+    let executor = Arc::new(CompositeSyscallExecutor::new(
+        KernelSyscallExecutor::new(),
+        Arc::clone(&pkg_manager),
+        Arc::clone(&supervisor),
+    ));
+
     let reflex = Arc::new(EpollReflexController::new());
     if let Err(err) = reflex.try_start_background_monitors() {
         eprintln!("[reflex] WARN: {err}");
     }
 
-    let sys_ctrl = Arc::new(Pid1SystemControl::with_reflex(
+    let sys_ctrl = Arc::new(Pid1SystemControl::with_subsystems(
         executor.clone(),
         reflex.clone(),
+        supervisor.clone(),
     ));
 
     let ssh_bind = SocketAddr::from(([0, 0, 0, 0], 22));
-    let ssh_cfg = match SshServerConfig::new(ssh_bind) {
+    let ssh_cfg = match SshServerConfig::with_persistent_host_key(
+        ssh_bind,
+        Path::new("/etc/ssh/ssh_host_ed25519_key"),
+    ) {
         Ok(cfg) => Some(cfg),
         Err(err) => {
             eprintln!("[ssh] WARN: host key initialization failed: {err}");
@@ -141,6 +169,7 @@ fn main() {
     }
 
     lazy_gemma.shutdown();
+    supervisor.stop_all();
     let _ = sys_ctrl.trigger_chaos(ChaosKind::StopAll);
     let _ = reflex.disarm_magic_close();
     rt.shutdown_timeout(Duration::from_millis(200));

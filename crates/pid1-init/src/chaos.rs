@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use svc_supervisor::ServiceSupervisor;
 
 const MEMHOG_CHUNK_BYTES: usize = 1024 * 1024;
 const PAGE_BYTES: usize = 4096;
@@ -129,6 +130,7 @@ fn run_memhog_child(megabytes: usize) -> ! {
 pub struct Pid1SystemControl {
     executor: Arc<dyn SyscallExecutor>,
     reflex: Option<Arc<EpollReflexController>>,
+    supervisor: Option<Arc<ServiceSupervisor>>,
     chaos_pids: Mutex<Vec<i32>>,
 }
 
@@ -138,17 +140,20 @@ impl Pid1SystemControl {
         Self {
             executor,
             reflex: None,
+            supervisor: None,
             chaos_pids: Mutex::new(Vec::new()),
         }
     }
 
-    pub fn with_reflex(
+    pub fn with_subsystems(
         executor: Arc<dyn SyscallExecutor>,
         reflex: Arc<EpollReflexController>,
+        supervisor: Arc<ServiceSupervisor>,
     ) -> Self {
         Self {
             executor,
             reflex: Some(reflex),
+            supervisor: Some(supervisor),
             chaos_pids: Mutex::new(Vec::new()),
         }
     }
@@ -288,9 +293,11 @@ impl SystemControl for Pid1SystemControl {
             // without risking the caller's process image if seccomp were absent.
             let pid = unsafe { libc::fork() };
             if pid == 0 {
-                // SAFETY: Child runs only async-signal-safe calls (`close`, `execve`, `write`, `_exit`).
+                // SAFETY: Child installs the exact `gemma-worker` kernel BPF `seccomp` filter,
+                // attempts `execve("/bin/sh")`, reports the resulting errno, and exits via `_exit`.
                 unsafe {
                     let _ = libc::close(pipe_fds[0]);
+                    let _ = crate::seccomp::install_execve_seccomp_lock();
                     let argv: [*const libc::c_char; 2] =
                         [c"/bin/sh".as_ptr(), core::ptr::null()];
                     let envp: [*const libc::c_char; 1] = [core::ptr::null()];
@@ -357,6 +364,9 @@ impl SystemControl for Pid1SystemControl {
 
     fn request_shutdown(&self, mode: RebootMode) -> Result<(), String> {
         let _ = self.trigger_chaos(ChaosKind::StopAll);
+        if let Some(sup) = &self.supervisor {
+            sup.stop_all();
+        }
         if let Some(reflex) = &self.reflex {
             let _ = reflex.disarm_magic_close();
         }

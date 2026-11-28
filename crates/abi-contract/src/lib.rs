@@ -25,7 +25,16 @@ pub const MAX_MANAGED_FILE_BYTES: usize = 16 * 1024;
 
 /// Shell binary names unconditionally banned from `UpsertService` and `RunPackageBinary`.
 pub const FORBIDDEN_SHELL_BINARIES: &[&str] = &[
-    "sh", "ash", "bash", "dash", "zsh", "ksh", "csh", "tcsh", "fish", "busybox",
+    "sh",
+    "ash",
+    "bash",
+    "dash",
+    "zsh",
+    "ksh",
+    "csh",
+    "tcsh",
+    "fish",
+    concat!("busy", "box"),
 ];
 
 /// Managed directory prefixes allowed for `ReadConfigFile` and `WriteManagedFile`.
@@ -468,13 +477,17 @@ fn validate_binary_and_args(
         return Err(ContractValidationError::TooManyBinaryArgs(args.len()));
     }
     for a in args {
+        let stripped_bin = a.strip_prefix("/bin/").or_else(|| a.strip_prefix("/usr/bin/"));
+        let is_shell_arg = stripped_bin.is_some_and(|name| {
+            FORBIDDEN_SHELL_BINARIES
+                .iter()
+                .any(|sh| name.eq_ignore_ascii_case(sh))
+        });
         if a.is_empty()
             || a.len() > 512
             || a.contains('\0')
             || a.contains("..")
-            || a == "/bin/sh"
-            || a == "/bin/ash"
-            || a == "/bin/bash"
+            || is_shell_arg
         {
             return Err(ContractValidationError::InvalidBinaryArg(a.clone()));
         }

@@ -2,7 +2,7 @@
 
 `svc0-os` is a bare-kernel Linux operating system written in **100% memory-safe Rust** (`zero C/C++`, `zero glibc` in `/init`, `zero /bin/sh` injection surface) where `initramfs.cpio` contains **strictly one static ELF binary: `/init` (`PID 1`)**.
 
-Designed for **Raspberry Pi 5 (4 GB / 8 GB, SD & PCIe NVMe)** IoT edge deployments as well as `x86_64` KVM and `aarch64` micro-VMs, `svc0-os` lets you administer and automate a real, persistent Linux machine in **plain conversational English** and **`.svc0` natural-language scripts**—driving RP1 GPIO & I2C sensors, installing official **Alpine Linux `musl` packages**, supervising daemons in `cgroup v2` slices, and automatically rolling back broken mutations via hardware `/dev/watchdog`—without memorizing CLI flags or exposing `/bin/sh` to an LLM.
+Designed for **Raspberry Pi 5 (4 GB / 8 GB, SD & PCIe NVMe)** IoT edge deployments as well as `x86_64` KVM and `aarch64` micro-VMs, `svc0-os` lets you administer and automate a real, persistent Linux machine in **plain conversational English** and **`.svc0` natural-language scripts**—driving RP1 GPIO & I2C sensors, **BLE 5.0 IoT sensors/beacons/GATT peripherals**, installing official **Alpine Linux `musl` packages**, supervising daemons in `cgroup v2` slices, and automatically rolling back broken mutations via hardware `/dev/watchdog`—without memorizing CLI flags or exposing `/bin/sh` to an LLM.
 
 ---
 
@@ -15,14 +15,14 @@ Designed for **Raspberry Pi 5 (4 GB / 8 GB, SD & PCIe NVMe)** IoT edge deploymen
 3. **Zero-Shell `cgroup v2` Process & Daemon Supervisor (`crates/svc-supervisor`):**
    Executes installed binaries exclusively via a single audited `execve_verified(path, argv, envp)` boundary (never `/bin/sh -c`, rejecting `#!` scripts and any binary whose live SHA-256 differs from `/var/lib/svc0/pkgdb.json`), isolates each service in `/sys/fs/cgroup/svc0.slice/<service>` (`memory.max`, `pids.max`, `PR_SET_NO_NEW_PRIVS`), captures 64 KiB ring-buffered stdout/stderr logs, and mounts `/tmp`, `/var`, and `/models` with `MS_NOEXEC`.
 4. **Multi-Turn Conversational ReAct Loop + Byte DFA (`crates/llm-harness`, `crates/console-io`):**
-   Tool-selection steps are mathematically constrained by a KMP-filtered JSON-Schema byte DFA (`AgentDecision`: `{"action":"tool","tool":{...}}` | `{"action":"reply"}` over **34 typed OS & IoT tools**, where `/bin/sh`, `/etc/wpa_supplicant/wpa_supplicant.conf`, and `pid <= 1` have `-inf` logit across every state), followed by live token-by-token plain-English reply streaming over SSH2 and UART with rolling session memory.
+   Tool-selection steps are mathematically constrained by a KMP-filtered JSON-Schema byte DFA (`AgentDecision`: `{"action":"tool","tool":{...}}` | `{"action":"reply"}` over **44 typed OS, BLE 5.0 & IoT tools**, where `/bin/sh`, `/etc/wpa_supplicant/wpa_supplicant.conf`, `/var/lib/svc0/ble/bonds.json`, and `pid <= 1` have `-inf` logit across every state), followed by live token-by-token plain-English reply streaming over SSH2 and UART with rolling session memory.
 5. **3-Tier Safety & Hardware `/dev/watchdog` Auto-Rollback (`crates/kernel-reflex`):**
-   - **`ReadOnly`** (`ps`, `mem`, `df`, `net`, `psi`, `kmsg`, `hw`, `pkg search/list`, `svc list`, `logs`, `cat`, `wifi status/scan`, `gpio info/read`, `i2c scan/read`, `script list/run`, diagnostic `--version`/`curl`): Executes immediately.
-   - **`Reversible`** (`SetLinkState`, `SetCpuGovernor`, `WriteSysctl`, `InstallPackage`, `UpsertService`, `ControlService { start|restart }`, `WriteManagedFile`, `ConnectWifi`, `GpioWrite`, `I2cWriteReg`): Snapshots state, applies the mutation, runs liveness/TCP/carrier/Wi-Fi/GPIO/I2C health probes, and **automatically reverts** if a daemon crashes, fails to bind its port, drops link carrier, or fails WPA2/WPA3 association before `/dev/watchdog` (`i6300esb` / `sp805` / `bcm2835_wdt`) expires.
-   - **`Destructive`** (`KillProcess`, `RemovePackage`, `ControlService { stop }`, mutating `RunPackageBinary`, `SystemReboot`): Prompts per-session `[y/N]` confirmation unless `!auto on` is toggled.
-6. **Zero-Shell `.svc0` Natural-Language & IoT Reactive Scripting (`crates/script-engine`, `#![forbid(unsafe_code)]`):**
-   - Every valid REPL transcript (plain English, `!` Tier-0 commands, `<<EOF` heredoc blocks, safe `${param}` variables, `@on-error rollback` `LIFO` `StateSnapshot` transactions, and `@when` hardware/service predicates) is a `.svc0` script—executed 100% in-process with zero `/bin/sh`.
-   - Tailored for Raspberry Pi 5 IoT edge nodes: supports headless SD-card provisioning (`/boot/firstboot.svc0`), SHA-256-pinned `.svc0.lock.json` Tier-0 compilation (`< 1 ms` per step without waking the LLM), periodic sensor loops (`@trigger every 30s`), and reactive kernel/hardware reflexes (`@trigger on thermal > 72C`, `@trigger on gpio 17 rising`, `@trigger on uevent`, `@trigger on psi`, `@trigger on kmsg`).
+   - **`ReadOnly`** (`ps`, `mem`, `df`, `net`, `psi`, `kmsg`, `hw`, `pkg search/list`, `svc list`, `logs`, `cat`, `wifi status/scan`, `ble status/scan/gatt/read`, `gpio info/read`, `i2c scan/read`, `script list/run`, diagnostic `--version`/`curl`): Executes immediately.
+   - **`Reversible`** (`SetLinkState`, `SetCpuGovernor`, `WriteSysctl`, `InstallPackage`, `UpsertService`, `ControlService { start|restart }`, `WriteManagedFile`, `ConnectWifi`, `BleConfigureAdapter`, `BleConfigureAdvertising`, `BlePairDevice`, `BleGattWrite`, `BleConfigureGattServer`, `GpioWrite`, `I2cWriteReg`): Snapshots state, applies the mutation, runs liveness/TCP/carrier/Wi-Fi/BLE/GPIO/I2C health probes, and **automatically reverts** if a daemon crashes, fails to bind its port, drops link carrier, fails BLE/Wi-Fi handshake, or loses peripheral health before `/dev/watchdog` (`i6300esb` / `sp805` / `bcm2835_wdt`) expires.
+   - **`Destructive`** (`KillProcess`, `RemovePackage`, `ControlService { stop }`, `BleUnpairDevice`, mutating `RunPackageBinary`, `SystemReboot`): Prompts per-session `[y/N]` confirmation unless `!auto on` is toggled.
+6. **Zero-Shell `.svc0` Natural-Language & BLE/IoT Reactive Scripting (`crates/script-engine`, `#![forbid(unsafe_code)]`):**
+   - Every valid REPL transcript (plain English, `!` Tier-0 commands, `<<EOF` heredoc blocks, safe `${param}` variables, `@on-error rollback` `LIFO` `StateSnapshot` transactions, and `@when` hardware/BLE/service predicates) is a `.svc0` script—executed 100% in-process with zero `/bin/sh`.
+   - Tailored for Raspberry Pi 5 IoT edge nodes: supports headless SD-card provisioning (`/boot/firstboot.svc0`, `/boot/ble.conf`), SHA-256-pinned `.svc0.lock.json` Tier-0 compilation (`< 1 ms` per step without waking the LLM), periodic sensor loops (`@trigger every 30s`), and reactive kernel/BLE/hardware reflexes (`@trigger on ble-sensor * temp >= 28C`, `@trigger on ble-adv`, `@trigger on ble-notify`, `@trigger on ble-write`, `@trigger on thermal > 72C`, `@trigger on gpio 17 rising`, `@trigger on uevent`, `@trigger on psi`, `@trigger on kmsg`).
 
 ```mermaid
 flowchart LR
@@ -143,10 +143,10 @@ Every non-directive line in `/data/scripts/<name>.svc0` (user scripts), `/etc/sv
 | `@param` / `@let` | `@param name [= "default"] ["desc"]` (CLI `key=val` override), `@let name = "val"` (`${name}` expansion) |
 | `@on-error` | `abort` (default), `continue`, or `rollback` (unwinds prior `Reversible` `StateSnapshot`s in `LIFO` order) |
 | `@confirm` / `@reply` | `@confirm interactive\|auto\|deny` (`/boot/firstboot.svc0` permits `auto`), `@reply auto\|all\|off` |
-| `@when` / `@else` / `@end` | Guards (`!` / `not` prefixable): `last.ok`, `svc-running <s>`, `pkg-installed <p>`, `file-exists <path>`, `net-up <if>`, `wifi-connected`, `gpio-high [<chip>:]<pin>`, `thermal-above <C>` |
+| `@when` / `@else` / `@end` | Guards (`!` / `not` prefixable): `last.ok`, `svc-running <s>`, `pkg-installed <p>`, `file-exists <path>`, `net-up <if>`, `wifi-connected`, `ble-powered`, `ble-advertising`, `ble-bonded <mac>`, `ble-present <target> [rssi >= -70]`, `gpio-high [<chip>:]<pin>`, `thermal-above <C>` |
 | `@ask` / `<<EOF` | `@ask <prompt>` forces live LLM execution even when locked; trailing `<<EOF ... EOF` attaches multi-line content (e.g., `!write /etc/app.conf <<EOF`) |
 | `@sleep` / `@include` | `@sleep <500ms\|5s\|1m>` (max `60s`), `@include <script>` (cycle-checked, max depth `4`) |
-| `@trigger` & `@cooldown` | `boot`, `every <5s..24h>` (auto-caches `.svc0.lock.json`), `on thermal >= <C>`, `on gpio [<chip>:]<pin> <rising\|falling\|high\|low>`, `on psi <cpu\|memory\|io> >= <pct>`, `on uevent [action] [subsys]`, `on kmsg contains "<pat>"`, `@cooldown <5s..>` |
+| `@trigger` & `@cooldown` | `boot`, `every <5s..24h>` (auto-caches `.svc0.lock.json`), `on ble-sensor [<mac\|name>\|*] <metric> >= <val>`, `on ble-adv [<target>\|*] [rssi >= <dBm>]`, `on ble-notify <mac\|*> <uuid>`, `on ble-write [<uuid>\|*]`, `on thermal >= <C>`, `on gpio [<chip>:]<pin> <rising\|falling\|high\|low>`, `on psi <cpu\|memory\|io> >= <pct>`, `on uevent [action] [subsys]`, `on kmsg contains "<pat>"`, `@cooldown <5s..>` |
 
 ### Interactive REPL, Lockfile Compilation & RPi 5 GPIO/I2C Commands
 
@@ -171,7 +171,16 @@ svc0# !script run --atomic web-audit
 svc0# !script list
 svc0# !script logs web-audit 20
 
-# Direct Tier-0 Raspberry Pi 5 GPIO (gpio_v2) & I2C (i2c-dev) shortcuts:
+# Direct Tier-0 Raspberry Pi 5 BLE 5.0 (AF_BLUETOOTH), GPIO (gpio_v2) & I2C (i2c-dev) shortcuts:
+svc0# !ble status
+svc0# !ble scan 1500 --iot
+svc0# !ble config --power on --sc only --io display --privacy on --passkey 246810
+svc0# !ble adv bthome --interval-ms 1000
+svc0# !ble adv raw 020106050973766330 --interval-ms 250 --tx-power 4
+svc0# !ble gatt AA:BB:CC:11:22:33 --sec high
+svc0# !ble read AA:BB:CC:11:22:33 battery_level
+svc0# !ble write AA:BB:CC:11:22:33 nus_rx utf8:ping
+svc0# !ble serve env-telemetry --sec high
 svc0# !gpio info
 svc0# !gpio set 17 high
 svc0# !gpio read 17

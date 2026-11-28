@@ -15,9 +15,11 @@ use crate::grammar::SysAdminToolMasker;
 use crate::quantized_gemma4::LazyMmapTable;
 use crate::tokenizer::GemmaTokenizer;
 
-/// Static system prompt evaluated once at load time and cached in the KV prefix.
+/// Static system prompt evaluated once at load time and cached in the KV prefix for
+/// `FunctionGemma-270M` (`is_function_router == true`).
 /// Uses compact FunctionGemma `<start_of_turn>developer` + `<start_function_declaration>`
-/// framing (~320 tokens) so `RssAnon` stays <320 MiB while preserving intent routing.
+/// framing so `RssAnon` stays well under 350 MiB while routing all `v0.2.0` telemetry,
+/// network, package, service, and managed-file intents.
 pub const STATIC_SYSTEM_PROMPT: &str = "\
 <start_of_turn>developer
 Output JSON {\"tool\":...} matching one declaration:
@@ -28,6 +30,17 @@ Output JSON {\"tool\":...} matching one declaration:
 <start_function_declaration>declaration:get_psi_pressure{description:<escape>read CPU memory IO pressure stall<escape>,parameters:{type:<escape>OBJECT<escape>}}<end_function_declaration>\
 <start_function_declaration>declaration:read_kernel_logs{description:<escape>read recent kernel dmesg logs<escape>,parameters:{properties:{lines:{type:<escape>INTEGER<escape>}},type:<escape>OBJECT<escape>}}<end_function_declaration>\
 <start_function_declaration>declaration:get_hardware_telemetry{description:<escape>read CPU governor and temperatures<escape>,parameters:{type:<escape>OBJECT<escape>}}<end_function_declaration>\
+<start_function_declaration>declaration:search_packages{description:<escape>search Alpine packages by keyword<escape>,parameters:{properties:{query:{type:<escape>STRING<escape>}},required:[<escape>query<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>\
+<start_function_declaration>declaration:list_installed_packages{description:<escape>list installed Alpine packages<escape>,parameters:{type:<escape>OBJECT<escape>}}<end_function_declaration>\
+<start_function_declaration>declaration:install_package{description:<escape>install Alpine package by name<escape>,parameters:{properties:{name:{type:<escape>STRING<escape>}},required:[<escape>name<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>\
+<start_function_declaration>declaration:remove_package{description:<escape>remove installed Alpine package<escape>,parameters:{properties:{name:{type:<escape>STRING<escape>}},required:[<escape>name<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>\
+<start_function_declaration>declaration:list_services{description:<escape>list supervised services<escape>,parameters:{type:<escape>OBJECT<escape>}}<end_function_declaration>\
+<start_function_declaration>declaration:read_service_logs{description:<escape>read logs for a service<escape>,parameters:{properties:{service:{type:<escape>STRING<escape>}},required:[<escape>service<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>\
+<start_function_declaration>declaration:upsert_service{description:<escape>create or start daemon service with binary on port<escape>,parameters:{properties:{binary:{type:<escape>STRING<escape>},port:{type:<escape>INTEGER<escape>},service:{type:<escape>STRING<escape>}},required:[<escape>binary<escape>,<escape>service<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>\
+<start_function_declaration>declaration:control_service{description:<escape>start stop or restart service<escape>,parameters:{properties:{action:{enum:[<escape>start<escape>,<escape>stop<escape>,<escape>restart<escape>],type:<escape>STRING<escape>},service:{type:<escape>STRING<escape>}},required:[<escape>action<escape>,<escape>service<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>\
+<start_function_declaration>declaration:run_package_binary{description:<escape>run installed binary command<escape>,parameters:{properties:{binary:{type:<escape>STRING<escape>}},required:[<escape>binary<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>\
+<start_function_declaration>declaration:read_config_file{description:<escape>read config file path<escape>,parameters:{properties:{file_path:{type:<escape>STRING<escape>}},required:[<escape>file_path<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>\
+<start_function_declaration>declaration:write_managed_file{description:<escape>write content to managed file path<escape>,parameters:{properties:{content:{type:<escape>STRING<escape>},file_path:{type:<escape>STRING<escape>}},required:[<escape>content<escape>,<escape>file_path<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>\
 <start_function_declaration>declaration:set_link_state{description:<escape>set link state up or down for network interface eth0<escape>,parameters:{properties:{iface:{type:<escape>STRING<escape>},up:{type:<escape>BOOLEAN<escape>}},required:[<escape>iface<escape>,<escape>up<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>\
 <start_function_declaration>declaration:set_cpu_governor{description:<escape>set CPU scaling governor<escape>,parameters:{properties:{governor:{enum:[<escape>performance<escape>,<escape>schedutil<escape>,<escape>powersave<escape>],type:<escape>STRING<escape>}},required:[<escape>governor<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>\
 <start_function_declaration>declaration:write_sysctl{description:<escape>write kernel sysctl key=value<escape>,parameters:{properties:{key:{type:<escape>STRING<escape>},value:{type:<escape>STRING<escape>}},required:[<escape>key<escape>,<escape>value<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>\
@@ -242,6 +255,21 @@ enum OutputHead {
 }
 
 impl OutputHead {
+    fn forward_dense(&self, x: &Tensor) -> Result<Vec<f32>> {
+        match self {
+            Self::LazyTied(tbl) => tbl
+                .matvec_f32(x)?
+                .squeeze(0)?
+                .to_dtype(DType::F32)?
+                .to_vec1::<f32>(),
+            Self::Owned(qm) => x
+                .apply(qm)?
+                .squeeze(0)?
+                .to_dtype(DType::F32)?
+                .to_vec1::<f32>(),
+        }
+    }
+
     fn forward_subset(&self, x: &Tensor, allowed_ids: &[u32]) -> Result<Vec<(u32, f32)>> {
         match self {
             Self::LazyTied(tbl) => tbl.matvec_subset(x, allowed_ids),
@@ -371,6 +399,11 @@ impl LazyGemma3Model {
         Ok(())
     }
 
+    fn forward_dense(&mut self, x: &Tensor, index_pos: usize) -> Result<Vec<f32>> {
+        let normed = self.forward_hidden(x, index_pos)?;
+        self.output.forward_dense(&normed)
+    }
+
     fn forward_subset(
         &mut self,
         x: &Tensor,
@@ -416,18 +449,30 @@ pub struct Gemma3Backend {
 }
 
 impl Gemma3Backend {
-    /// Load lazy `Gemma3` weights over `mmap` and evaluate the static system prompt once.
+    /// Load lazy `Gemma3` weights over `mmap` and evaluate `STATIC_SYSTEM_PROMPT` once.
     pub fn from_gguf(
         mmap: Arc<Mmap>,
         ct: &gguf_file::Content,
         cursor: &mut Cursor<&[u8]>,
         tokenizer: &GemmaTokenizer,
     ) -> std::result::Result<Self, String> {
+        let sys_text = tokenizer.format_user_prefix(STATIC_SYSTEM_PROMPT);
+        Self::from_gguf_with_prefix_text(mmap, ct, cursor, tokenizer, &sys_text)
+    }
+
+    /// Load lazy `Gemma3` weights over `mmap` and evaluate an explicit formatted prefix string
+    /// (used for general conversational `Gemma 3 1B/4B` models when `is_function_router == false`).
+    pub fn from_gguf_with_prefix_text(
+        mmap: Arc<Mmap>,
+        ct: &gguf_file::Content,
+        cursor: &mut Cursor<&[u8]>,
+        tokenizer: &GemmaTokenizer,
+        sys_text: &str,
+    ) -> std::result::Result<Self, String> {
         let mut base_model = LazyGemma3Model::from_gguf(mmap, ct, cursor, &Device::Cpu)
             .map_err(|e| format!("failed to load gemma3 weights: {e}"))?;
 
-        let sys_text = tokenizer.format_user_prefix(STATIC_SYSTEM_PROMPT);
-        let sys_tokens = tokenizer.encode(&sys_text, tokenizer.add_bos_token());
+        let sys_tokens = tokenizer.encode(sys_text, tokenizer.add_bos_token());
         let system_kv_tokens = sys_tokens.len();
 
         let sys_tensor = Tensor::new(sys_tokens.as_slice(), &Device::Cpu)
@@ -448,7 +493,8 @@ impl Gemma3Backend {
         self.system_kv_tokens
     }
 
-    /// Run a grammar-constrained decode session starting from the cached system-prompt KV prefix.
+    /// Run a grammar-constrained decode session starting from the cached `STATIC_SYSTEM_PROMPT`
+    /// open user turn (`format_user_suffix`).
     pub fn generate_constrained(
         &self,
         tokenizer: &GemmaTokenizer,
@@ -456,11 +502,23 @@ impl Gemma3Backend {
         dynamic_user_turn: &str,
         max_gen_tokens: usize,
     ) -> std::result::Result<(String, usize), String> {
+        let suffix_text = tokenizer.format_user_suffix(dynamic_user_turn);
+        self.generate_constrained_raw_suffix(tokenizer, masker, &suffix_text, max_gen_tokens)
+    }
+
+    /// Run a grammar-constrained decode session over an already turn-formatted suffix string
+    /// starting at `self.system_kv_tokens`.
+    pub fn generate_constrained_raw_suffix(
+        &self,
+        tokenizer: &GemmaTokenizer,
+        masker: &mut SysAdminToolMasker,
+        suffix_text: &str,
+        max_gen_tokens: usize,
+    ) -> std::result::Result<(String, usize), String> {
         // O(1) Arc refcount clone of weights + cached system KV tensors.
         let mut session = self.base_model.clone();
 
-        let suffix_text = tokenizer.format_user_suffix(dynamic_user_turn);
-        let suffix_tokens = tokenizer.encode(&suffix_text, false);
+        let suffix_tokens = tokenizer.encode(suffix_text, false);
         if suffix_tokens.is_empty() {
             return Err("encoded user turn suffix is empty".to_string());
         }
@@ -517,4 +575,66 @@ impl Gemma3Backend {
 
         Ok((tokenizer.decode(&generated, true), generated.len()))
     }
+
+    /// Run greedy unconstrained plain-English token generation starting at `self.system_kv_tokens`,
+    /// masking non-stop control/special tokens (`allowed_mask[id] == false`) to `-inf` and invoking
+    /// `on_token_id` live as each token is decoded.
+    pub fn stream_unconstrained_raw_suffix<F>(
+        &self,
+        tokenizer: &GemmaTokenizer,
+        suffix_text: &str,
+        max_gen_tokens: usize,
+        allowed_mask: &[bool],
+        stop_ids: &[u32],
+        mut on_token_id: F,
+    ) -> std::result::Result<(), String>
+    where
+        F: FnMut(u32),
+    {
+        let mut session = self.base_model.clone();
+        let suffix_tokens = tokenizer.encode(suffix_text, false);
+        if suffix_tokens.is_empty() {
+            return Err("encoded reply suffix is empty".to_string());
+        }
+
+        let suffix_tensor = Tensor::new(suffix_tokens.as_slice(), &Device::Cpu)
+            .and_then(|t| t.unsqueeze(0))
+            .map_err(|e| format!("tensor error: {e}"))?;
+        let mut logits = session
+            .forward_dense(&suffix_tensor, self.system_kv_tokens)
+            .map_err(|e| format!("gemma3 reply prefill failed: {e}"))?;
+        let mut pos = self.system_kv_tokens + suffix_tokens.len();
+
+        for _step in 0..max_gen_tokens {
+            let Some(next_tok_u32) = select_masked_argmax(&logits, allowed_mask) else {
+                break;
+            };
+            if stop_ids.contains(&next_tok_u32) {
+                break;
+            }
+            on_token_id(next_tok_u32);
+
+            let input = Tensor::new(&[next_tok_u32], &Device::Cpu)
+                .and_then(|t| t.unsqueeze(0))
+                .map_err(|e| format!("tensor error: {e}"))?;
+            logits = session
+                .forward_dense(&input, pos)
+                .map_err(|e| format!("gemma3 reply decode step failed: {e}"))?;
+            pos += 1;
+        }
+
+        Ok(())
+    }
+}
+
+pub(crate) fn select_masked_argmax(logits: &[f32], allowed_mask: &[bool]) -> Option<u32> {
+    let mut best_id: Option<u32> = None;
+    let mut best_val = f32::NEG_INFINITY;
+    for (i, &val) in logits.iter().enumerate() {
+        if allowed_mask.get(i).copied().unwrap_or(false) && val.is_finite() && val > best_val {
+            best_val = val;
+            best_id = Some(i as u32);
+        }
+    }
+    best_id
 }

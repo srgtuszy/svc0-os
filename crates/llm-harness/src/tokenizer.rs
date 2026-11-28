@@ -19,12 +19,13 @@ const SPIECE_UNDERLINE: char = '\u{2581}'; // '▁'
 /// Pure-Rust SentencePiece BPE tokenizer loaded from GGUF metadata.
 #[derive(Debug, Clone)]
 pub struct GemmaTokenizer {
-    tokens: Vec<String>,
+    token_data: String,
+    token_spans: Vec<(u32, u16)>,
     scores: Vec<f32>,
     token_types: Vec<u32>,
-    /// Decoded raw byte sequence for non-special tokens (Normal, UserDefined, Byte).
-    /// `None` for Control/Unknown/Unused tokens.
-    piece_bytes: Vec<Option<Vec<u8>>>,
+    /// Contiguous arena of decoded raw bytes for non-special tokens (`len == 0` for Control/Unknown/Unused).
+    piece_data: Vec<u8>,
+    piece_spans: Vec<(u32, u16)>,
     bos_token_id: u32,
     eos_token_id: u32,
     unk_token_id: u32,
@@ -180,21 +181,31 @@ impl GemmaTokenizer {
         add_space_prefix: bool,
     ) -> Result<Self, String> {
         let vocab_size = tokens.len();
-        let mut piece_bytes = vec![None; vocab_size];
+        let mut token_data = String::with_capacity(vocab_size * 6);
+        let mut token_spans = Vec::with_capacity(vocab_size);
+        let mut piece_data = Vec::with_capacity(vocab_size * 6);
+        let mut piece_spans = Vec::with_capacity(vocab_size);
         let mut byte_tokens = [None; 256];
         let mut vocab_map: HashMap<String, u32> = HashMap::with_capacity(vocab_size);
         let mut special_map: HashMap<String, u32> = HashMap::new();
 
-        for id in 0..vocab_size {
-            let tok = &tokens[id];
+        for (id, tok) in tokens.into_iter().enumerate() {
             let ty = token_types[id];
             let id_u32 = id as u32;
 
+            let t_start = token_data.len() as u32;
+            let t_len = tok.len().min(u16::MAX as usize);
+            token_data.push_str(&tok[..t_len]);
+            token_spans.push((t_start, t_len as u16));
+
+            let mut p_span = (0u32, 0u16);
             match ty {
                 TOKEN_TYPE_BYTE => {
-                    if let Some(b) = parse_byte_token(tok) {
+                    if let Some(b) = parse_byte_token(&tok) {
                         byte_tokens[b as usize].get_or_insert(id_u32);
-                        piece_bytes[id] = Some(vec![b]);
+                        let p_start = piece_data.len() as u32;
+                        piece_data.push(b);
+                        p_span = (p_start, 1);
                     }
                 }
                 TOKEN_TYPE_NORMAL | TOKEN_TYPE_USER_DEFINED => {
@@ -203,26 +214,34 @@ impl GemmaTokenizer {
                             && tok.starts_with('<')
                             && tok.ends_with('>')
                             && tok.len() >= 3
-                            && parse_byte_token(tok).is_none()
+                            && parse_byte_token(&tok).is_none()
                         {
-                            special_map.entry(tok.clone()).or_insert(id_u32);
+                            special_map.entry(tok).or_insert(id_u32);
                         } else {
                             let decoded = tok.replace(SPIECE_UNDERLINE, " ");
-                            piece_bytes[id] = Some(decoded.into_bytes());
-                            vocab_map.entry(tok.clone()).or_insert(id_u32);
+                            let d_bytes = decoded.as_bytes();
+                            if d_bytes.len() <= u16::MAX as usize {
+                                let p_start = piece_data.len() as u32;
+                                piece_data.extend_from_slice(d_bytes);
+                                p_span = (p_start, d_bytes.len() as u16);
+                            }
+                            vocab_map.entry(tok).or_insert(id_u32);
                         }
                     }
                 }
                 TOKEN_TYPE_CONTROL => {
                     if !tok.is_empty() && !tok.starts_with("<unused") {
-                        special_map.entry(tok.clone()).or_insert(id_u32);
+                        special_map.entry(tok).or_insert(id_u32);
                     }
                 }
                 _ => {
                     // TOKEN_TYPE_UNKNOWN | TOKEN_TYPE_UNUSED -> excluded from piece_bytes and vocab_map
                 }
             }
+            piece_spans.push(p_span);
         }
+        token_data.shrink_to_fit();
+        piece_data.shrink_to_fit();
 
         // Detect Gemma 4 (`<|turn>`/`<turn|>`) vs Gemma 2/3 (`<start_of_turn>`/`<end_of_turn>`)
         let (start_of_turn_token, end_of_turn_token, end_of_turn_id) =
@@ -237,9 +256,11 @@ impl GemmaTokenizer {
                     Some(e),
                 )
             } else {
-                let e = tokens
-                    .iter()
-                    .position(|t| t == "<end_of_turn>")
+                let e = (0..token_spans.len())
+                    .find(|&i| {
+                        let (st, ln) = token_spans[i];
+                        &token_data[st as usize..st as usize + ln as usize] == "<end_of_turn>"
+                    })
                     .map(|i| i as u32);
                 (
                     "<start_of_turn>".to_string(),
@@ -252,10 +273,12 @@ impl GemmaTokenizer {
         special_literals.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
 
         Ok(Self {
-            tokens,
+            token_data,
+            token_spans,
             scores,
             token_types,
-            piece_bytes,
+            piece_data,
+            piece_spans,
             bos_token_id,
             eos_token_id,
             unk_token_id,
@@ -271,7 +294,7 @@ impl GemmaTokenizer {
     }
 
     pub fn vocab_size(&self) -> usize {
-        self.tokens.len()
+        self.token_spans.len()
     }
 
     pub fn bos_token_id(&self) -> u32 {
@@ -310,7 +333,9 @@ impl GemmaTokenizer {
     }
 
     pub fn token_str(&self, id: u32) -> Option<&str> {
-        self.tokens.get(id as usize).map(|s| s.as_str())
+        let &(st, ln) = self.token_spans.get(id as usize)?;
+        let s = st as usize;
+        Some(&self.token_data[s..s + ln as usize])
     }
 
     pub fn token_type(&self, id: u32) -> Option<u32> {
@@ -320,7 +345,13 @@ impl GemmaTokenizer {
     /// Raw UTF-8/byte piece emitted by `id` for normal/user-defined/byte tokens.
     /// Returns `None` for control, unknown, pad, and unused tokens.
     pub fn piece_bytes(&self, id: usize) -> Option<&[u8]> {
-        self.piece_bytes.get(id).and_then(|o| o.as_deref())
+        let &(st, ln) = self.piece_spans.get(id)?;
+        if ln == 0 {
+            None
+        } else {
+            let s = st as usize;
+            Some(&self.piece_data[s..s + ln as usize])
+        }
     }
 
     /// Format a Gemma chat prompt (`user` turn + open `model` turn).
@@ -552,10 +583,10 @@ impl GemmaTokenizer {
         let mut bytes = Vec::with_capacity(ids.len() * 4);
         for &id in ids {
             let idx = id as usize;
-            if let Some(Some(piece)) = self.piece_bytes.get(idx) {
+            if let Some(piece) = self.piece_bytes(idx) {
                 bytes.extend_from_slice(piece);
             } else if !skip_special {
-                if let Some(tok) = self.tokens.get(idx) {
+                if let Some(tok) = self.token_str(id) {
                     bytes.extend_from_slice(tok.as_bytes());
                 }
             }
@@ -675,7 +706,9 @@ mod tests {
         assert_eq!(tok.piece_bytes(7), Some(b" memory".as_slice()));
         assert_eq!(tok.piece_bytes(16), Some(b"get_memory_stats".as_slice()));
         // Byte token for '{' (0x7B)
-        let brace_byte_id = tok.tokens.iter().position(|t| t == "<0x7B>").unwrap();
+        let brace_byte_id = (0..tok.vocab_size())
+            .find(|&i| tok.token_str(i as u32) == Some("<0x7B>"))
+            .unwrap();
         assert_eq!(tok.piece_bytes(brace_byte_id), Some(b"{".as_slice()));
     }
 }

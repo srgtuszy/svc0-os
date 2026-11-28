@@ -189,6 +189,7 @@ dependencies = [
  "critical-section",
  "futures",
  "libc",
+ "plugin-registry",
  "rand 0.10.4",
  "rustix 0.38.44",
  "script-engine",
@@ -951,6 +952,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugin-registry"
+version = "0.2.0"
+dependencies = [
+ "abi-contract",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+]
+
+[[package]]
 name = "poly1305"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1181,6 +1193,7 @@ name = "script-engine"
 version = "0.2.0"
 dependencies = [
  "abi-contract",
+ "plugin-registry",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1636,6 +1649,8 @@ dependencies = [
  "console-io",
  "kernel-reflex",
  "pkg-manager",
+ "plugin-registry",
+ "script-engine",
  "svc-supervisor",
  "syscall-tools",
 ]

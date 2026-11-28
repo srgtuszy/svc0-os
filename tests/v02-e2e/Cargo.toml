@@ -13,6 +13,8 @@ abi-contract = { path = "../../crates/abi-contract" }
 console-io = { path = "../../crates/console-io" }
 kernel-reflex = { path = "../../crates/kernel-reflex" }
 pkg-manager = { path = "../../crates/pkg-manager" }
+plugin-registry = { path = "../../crates/plugin-registry" }
+script-engine = { path = "../../crates/script-engine" }
 svc-supervisor = { path = "../../crates/svc-supervisor" }
 syscall-tools = { path = "../../crates/syscall-tools" }
 

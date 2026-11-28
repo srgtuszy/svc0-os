@@ -12,13 +12,18 @@ case "$PROFILE" in
         NAME="FunctionGemma-270M-IT-Q8_0"
         ARCH="gemma3"
         ;;
+    gemma3-1b)
+        URL="https://huggingface.co/ggml-org/gemma-3-1b-it-GGUF/resolve/main/gemma-3-1b-it-Q8_0.gguf"
+        NAME="Gemma-3-1B-IT-Q8_0"
+        ARCH="gemma3"
+        ;;
     gemma4)
         URL="https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_0.gguf"
         NAME="Gemma-4-E2B-IT-Q4_0"
         ARCH="gemma4"
         ;;
     *)
-        echo "Unknown model profile '$PROFILE' (expected 'tiny' or 'gemma4')" >&2
+        echo "Unknown model profile '$PROFILE' (expected 'tiny', 'gemma3-1b', or 'gemma4')" >&2
         exit 1
         ;;
 esac

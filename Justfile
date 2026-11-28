@@ -13,10 +13,14 @@ builder:
 kernels:
     ./scripts/podman-run.sh ./scripts/build-kernels.sh
 
-# Download Gemma GGUFs and build read-only ext4 virtio-blk model disks
+# Download Gemma GGUFs and build read-only ext4 virtio-blk model disks (tiny | gemma3-1b | gemma4)
 models profile="tiny":
     ./scripts/podman-run.sh ./scripts/fetch-models.sh {{profile}}
     ./scripts/podman-run.sh ./scripts/mk-model-disk.sh {{profile}}
+
+# Build rootless persistent writable ext4 data disk (svc0-data) for OverlayFS packages & services
+data-disk:
+    ./scripts/podman-run.sh ./scripts/mk-data-disk.sh
 
 # Check both musl targets across the workspace
 check:
@@ -37,14 +41,26 @@ build:
 smoke: build
     ./scripts/podman-run.sh ./scripts/qemu-smoke.sh
 
-# Boot interactive x86_64 KVM VM with FunctionGemma-270M (512 MB RAM)
-boot: build (models "tiny")
+# Boot interactive x86_64 KVM VM with FunctionGemma-270M (512 MB RAM + persistent data disk)
+boot: build (models "tiny") data-disk
     SVC0_INTERACTIVE=1 ./scripts/podman-run.sh ./scripts/boot-interactive.sh x86_64 tiny
 
-# Boot interactive x86_64 KVM VM with Gemma 4 E2B PLE mmap profile (4 GB RAM)
-boot-gemma4: build (models "gemma4")
+# Boot interactive x86_64 KVM VM with conversational Gemma 3 1B-IT (2 GB RAM + persistent data disk)
+boot-gemma3: build (models "gemma3-1b") data-disk
+    SVC0_INTERACTIVE=1 ./scripts/podman-run.sh ./scripts/boot-interactive.sh x86_64 gemma3-1b
+
+# Boot interactive x86_64 KVM VM with Gemma 4 E2B PLE mmap profile (4 GB RAM + persistent data disk)
+boot-gemma4: build (models "gemma4") data-disk
     SVC0_INTERACTIVE=1 ./scripts/podman-run.sh ./scripts/boot-interactive.sh x86_64 gemma4
 
 # Boot interactive ARM64 QEMU TCG VM with FunctionGemma-270M
-boot-arm64: build (models "tiny")
+boot-arm64: build (models "tiny") data-disk
     SVC0_INTERACTIVE=1 ./scripts/podman-run.sh ./scripts/boot-interactive.sh aarch64 tiny
+
+# Compile stripped 4K-page CONFIG_MODULES=n Raspberry Pi 5 (BCM2712 + RP1) kernel and DTBs
+rpi5-kernel:
+    ./scripts/podman-run.sh ./scripts/build-kernel-rpi5.sh
+
+# Build rootless flashable Raspberry Pi 5 SD/NVMe image (default profile: gemma3-1b)
+rpi5-image profile="gemma3-1b": build rpi5-kernel (models profile)
+    ./scripts/podman-run.sh ./scripts/mk-rpi5-image.sh {{profile}}

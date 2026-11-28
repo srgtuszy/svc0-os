@@ -17,9 +17,19 @@ if [[ -f "$ARTIFACTS_DIR/model-${PROFILE}.ext4" ]]; then
     DRIVE_ARGS+=(-drive "file=$ARTIFACTS_DIR/model-${PROFILE}.ext4,format=raw,readonly=on,if=virtio")
 fi
 
+if [[ "${SVC0_EPHEMERAL:-0}" != "1" ]]; then
+    DATA_DISK="${SVC0_DATA_DISK:-$ARTIFACTS_DIR/data.ext4}"
+    if [[ ! -f "$DATA_DISK" ]]; then
+        "$REPO_ROOT/scripts/mk-data-disk.sh" "$DATA_DISK"
+    fi
+    DRIVE_ARGS+=(-drive "file=$DATA_DISK,format=raw,readonly=off,if=virtio")
+fi
+
 MEM="512M"
 if [[ "$PROFILE" == "gemma4" ]]; then
     MEM="4G"
+elif [[ "$PROFILE" == "gemma3-1b" ]]; then
+    MEM="2G"
 elif [[ "$ARCH" == "aarch64" ]]; then
     MEM="1G"
 fi

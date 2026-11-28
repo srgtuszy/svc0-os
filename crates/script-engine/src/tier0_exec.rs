@@ -1,8 +1,10 @@
 //! Stateless Tier-0 `!` command parser shared across `.svc0` script steps.
 
+use std::collections::BTreeMap;
+
 use abi_contract::{
-    BenchOptions, BenchScope, ChaosKind, CpuGovernor, RebootMode, ServiceAction, SignalKind,
-    SysAdminTool, MAX_PROCESS_ROWS,
+    BenchOptions, BenchScope, ChaosKind, CpuGovernor, PluginCall, PluginSpec, PluginValue,
+    RebootMode, ServiceAction, SignalKind, SysAdminTool, MAX_BINARY_ARGS, MAX_PROCESS_ROWS,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +25,7 @@ pub enum ScriptTier0Action {
     Bench { opts: BenchOptions, json: bool },
     Shutdown(RebootMode),
     Tool(SysAdminTool),
+    PluginCall(PluginCall),
 }
 
 pub fn parse_u8_dec_or_hex(raw: &str, label: &str) -> Result<u8, String> {
@@ -419,6 +422,7 @@ pub fn parse_script_tier0_line(line: &str) -> Result<ScriptTier0Action, String> 
         }
         "!gpio" => parse_gpio_cli(rest).map(ScriptTier0Action::Tool),
         "!i2c" => parse_i2c_cli(rest).map(ScriptTier0Action::Tool),
+        "!plugin" => parse_plugin_script_cli(rest).map(ScriptTier0Action::PluginCall),
         "!prove-noshell" => Ok(ScriptTier0Action::ProveNoShell),
         "!chaos" => {
             let parts: Vec<&str> = rest.split_whitespace().collect();
@@ -489,4 +493,248 @@ pub fn parse_script_tier0_line(line: &str) -> Result<ScriptTier0Action, String> 
         ),
         other => Err(format!("unknown Tier-0 command '{other}'")),
     }
+}
+
+fn parse_plugin_script_cli(rest: &str) -> Result<PluginCall, String> {
+    let trimmed = rest.trim();
+    let Some((sub, tail)) = trimmed.split_once(char::is_whitespace) else {
+        return Err("usage: !plugin call <name> [key=val ...]".to_string());
+    };
+    if !sub.eq_ignore_ascii_case("call") {
+        return Err(format!(
+            "unsupported !plugin subcommand '{sub}' in script (expected 'call')"
+        ));
+    }
+    let tail = tail.trim();
+    let (name, args_rest) = match tail.split_once(char::is_whitespace) {
+        Some((n, r)) => (n, r.trim()),
+        None => (tail, ""),
+    };
+    parse_plugin_call_tokens(name, args_rest)
+}
+
+/// Parse `<name>` and whitespace-separated `key=val` tokens into a [`PluginCall`].
+pub fn parse_plugin_call_tokens(name: &str, rest: &str) -> Result<PluginCall, String> {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() {
+        return Err("usage: !plugin call <name> [key=val ...]".to_string());
+    }
+    let args = parse_plugin_kv_args(rest)?;
+    Ok(PluginCall {
+        name: trimmed_name.to_string(),
+        args,
+    })
+}
+
+/// Parse argument tokens for a dynamic `@tier0` `!alias` invocation.
+///
+/// Accepts `key=val` tokens, or if `rest` is a single positional value and `spec.params`
+/// declares exactly one parameter, binds that value to `spec.params[0].name`.
+pub fn parse_plugin_alias_args(spec: &PluginSpec, rest: &str) -> Result<PluginCall, String> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return Ok(PluginCall {
+            name: spec.name.clone(),
+            args: BTreeMap::new(),
+        });
+    }
+
+    if spec.params.len() == 1
+        && (trimmed.starts_with('"') || trimmed.starts_with('[') || !starts_with_kv_key(trimmed))
+    {
+        let (val, next) = parse_cli_plugin_value(trimmed, 0)?;
+        if !trimmed[next..].trim().is_empty() {
+            return Err(format!(
+                "expected a single positional value or key=val arguments for '{}'",
+                spec.tier0_alias.as_deref().unwrap_or(&spec.name)
+            ));
+        }
+        let mut args = BTreeMap::new();
+        args.insert(spec.params[0].name.clone(), val);
+        return Ok(PluginCall {
+            name: spec.name.clone(),
+            args,
+        });
+    }
+
+    let args = parse_plugin_kv_args(trimmed)?;
+    Ok(PluginCall {
+        name: spec.name.clone(),
+        args,
+    })
+}
+
+fn starts_with_kv_key(src: &str) -> bool {
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    i > 0 && i < bytes.len() && bytes[i] == b'='
+}
+
+/// Parse whitespace-separated `key=val` tokens supporting quoted strings (`key="hello world"`),
+/// list literals (`args=["a","b"]`), booleans (`true`/`false`), `u64` integers, and bare strings.
+pub fn parse_plugin_kv_args(rest: &str) -> Result<BTreeMap<String, PluginValue>, String> {
+    let mut args = BTreeMap::new();
+    let bytes = rest.as_bytes();
+    let mut pos = 0usize;
+
+    while pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+
+        let key_start = pos;
+        while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+            pos += 1;
+        }
+        if pos == key_start {
+            return Err(format!(
+                "expected key=val parameter near '{}'",
+                &rest[key_start..]
+            ));
+        }
+        let key = &rest[key_start..pos];
+        if pos >= bytes.len() || bytes[pos] != b'=' {
+            return Err(format!(
+                "expected '=' after parameter '{key}' (use key=val syntax)"
+            ));
+        }
+        pos += 1;
+        if pos >= bytes.len() || bytes[pos].is_ascii_whitespace() {
+            return Err(format!("missing value for parameter '{key}'"));
+        }
+
+        let (val, next_pos) = parse_cli_plugin_value(rest, pos)?;
+        if args.insert(key.to_string(), val).is_some() {
+            return Err(format!("duplicate parameter '{key}'"));
+        }
+        pos = next_pos;
+    }
+
+    Ok(args)
+}
+
+fn parse_cli_plugin_value(src: &str, mut pos: usize) -> Result<(PluginValue, usize), String> {
+    let bytes = src.as_bytes();
+    match bytes[pos] {
+        b'"' => {
+            let (s, next) = parse_quoted_str(src, pos)?;
+            if next < bytes.len() && !bytes[next].is_ascii_whitespace() {
+                return Err(format!(
+                    "unexpected trailing characters near '{}'",
+                    &src[next..]
+                ));
+            }
+            Ok((PluginValue::Str(s), next))
+        }
+        b'[' => {
+            pos += 1;
+            let mut items = Vec::new();
+            loop {
+                while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                    pos += 1;
+                }
+                if pos >= bytes.len() {
+                    return Err("unterminated list '['".to_string());
+                }
+                if bytes[pos] == b']' {
+                    pos += 1;
+                    break;
+                }
+                if bytes[pos] != b'"' {
+                    return Err(format!(
+                        "expected quoted string inside list near '{}'",
+                        &src[pos..]
+                    ));
+                }
+                let (item, next) = parse_quoted_str(src, pos)?;
+                items.push(item);
+                pos = next;
+                while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                    pos += 1;
+                }
+                if pos < bytes.len() && bytes[pos] == b',' {
+                    pos += 1;
+                } else if pos < bytes.len() && bytes[pos] == b']' {
+                    pos += 1;
+                    break;
+                } else {
+                    return Err(format!(
+                        "expected ',' or ']' inside list near '{}'",
+                        &src[pos..]
+                    ));
+                }
+            }
+            if items.len() > MAX_BINARY_ARGS {
+                return Err(format!(
+                    "list length {} exceeds maximum {MAX_BINARY_ARGS}",
+                    items.len()
+                ));
+            }
+            if pos < bytes.len() && !bytes[pos].is_ascii_whitespace() {
+                return Err(format!(
+                    "unexpected trailing characters after list near '{}'",
+                    &src[pos..]
+                ));
+            }
+            Ok((PluginValue::StrList(items), pos))
+        }
+        _ => {
+            let start = pos;
+            while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            let tok = &src[start..pos];
+            if tok == "true" {
+                Ok((PluginValue::Bool(true), pos))
+            } else if tok == "false" {
+                Ok((PluginValue::Bool(false), pos))
+            } else if tok.bytes().all(|b| b.is_ascii_digit())
+                && !(tok.len() > 1 && tok.starts_with('0'))
+            {
+                let n = tok
+                    .parse::<u64>()
+                    .map_err(|_| format!("integer '{tok}' overflows u64"))?;
+                Ok((PluginValue::Uint(n), pos))
+            } else {
+                Ok((PluginValue::Str(tok.to_string()), pos))
+            }
+        }
+    }
+}
+
+fn parse_quoted_str(src: &str, start_quote: usize) -> Result<(String, usize), String> {
+    let bytes = src.as_bytes();
+    let mut out = String::new();
+    let mut i = start_quote + 1;
+    while i < bytes.len() {
+        let ch = src[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+        if ch == '"' {
+            return Ok((out, i));
+        }
+        if ch == '\\' {
+            if i >= bytes.len() {
+                return Err("unterminated escape sequence in string".to_string());
+            }
+            let esc = src[i..].chars().next().unwrap();
+            i += esc.len_utf8();
+            match esc {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Err("unterminated string literal".to_string())
 }

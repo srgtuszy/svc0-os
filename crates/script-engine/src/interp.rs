@@ -11,10 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use abi_contract::{
-    AgentDecision, ConversationTurn, GuardedExecutionOutcome, LlmConstrainedEngine,
+    AgentDecision, ConversationTurn, GuardedExecutionOutcome, LlmConstrainedEngine, PluginHost,
     ReflexController, ScriptRunReport, ScriptSummary, StateSnapshot, SysAdminTool,
-    SyscallExecutor, SystemControl, ToolOutput, TurnRole,
+    SyscallExecutor, SystemControl, ToolOutput, TurnRole, DEFAULT_TOP_K_PLUGINS,
 };
+use plugin_registry::PluginRegistry;
 
 use crate::ast::{
     ConfirmPolicy, OnErrorPolicy, ParsedScript, ReplyPolicy, ScriptLockfile, ScriptStmt,
@@ -62,18 +63,31 @@ pub enum ScriptRunOutcome {
 /// Thread-safe `.svc0` script manager, interpreter, and lockfile compiler.
 pub struct ScriptEngine {
     config: ScriptEngineConfig,
+    plugin_host: Arc<dyn PluginHost>,
     disabled_triggers: Mutex<BTreeSet<String>>,
     logs: Mutex<BTreeMap<String, VecDeque<String>>>,
 }
 
 impl ScriptEngine {
     pub fn new(config: ScriptEngineConfig) -> Self {
+        Self::with_plugin_host(config, Arc::new(PluginRegistry::with_core_plugins()))
+    }
+
+    pub fn with_plugin_host(
+        config: ScriptEngineConfig,
+        plugin_host: Arc<dyn PluginHost>,
+    ) -> Self {
         let disabled = load_disabled_set(&config.root_dir);
         Self {
             config,
+            plugin_host,
             disabled_triggers: Mutex::new(disabled),
             logs: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    pub fn plugin_host(&self) -> &Arc<dyn PluginHost> {
+        &self.plugin_host
     }
 
     pub fn root_dir(&self) -> &Path {
@@ -371,6 +385,24 @@ impl ScriptEngine {
         llm_engine: &dyn LlmConstrainedEngine,
         reflex: &dyn ReflexController,
     ) -> Result<String, String> {
+        self.compile_script_with_plugins(
+            target,
+            args,
+            llm_engine,
+            reflex,
+            Some(self.plugin_host.as_ref()),
+        )
+    }
+
+    /// Compile natural-language lines in `target` with explicit Top-K [`PluginHost`] retrieval.
+    pub fn compile_script_with_plugins(
+        &self,
+        target: &str,
+        args: &[String],
+        llm_engine: &dyn LlmConstrainedEngine,
+        reflex: &dyn ReflexController,
+        plugin_host: Option<&dyn PluginHost>,
+    ) -> Result<String, String> {
         let (script_name, vpath, host) = self.resolve_script_target(target)?;
         let src = fs::read_to_string(&host)
             .map_err(|e| format!("failed reading '{vpath}': {e}"))?;
@@ -380,12 +412,21 @@ impl ScriptEngine {
         let mut vars = resolved_params.clone();
         let mut line_tools: BTreeMap<usize, Vec<SysAdminTool>> = BTreeMap::new();
         let events = reflex.recent_events(5);
+        let fallback_registry;
+        let effective_host: &dyn PluginHost = match plugin_host {
+            Some(h) => h,
+            None => {
+                fallback_registry = PluginRegistry::with_core_plugins();
+                &fallback_registry
+            }
+        };
 
         compile_stmts_recursive(
             &parsed.statements,
             &mut vars,
             &events,
             llm_engine,
+            effective_host,
             &mut line_tools,
         )?;
 
@@ -415,8 +456,42 @@ impl ScriptEngine {
         llm_engine: &dyn LlmConstrainedEngine,
         reflex: &dyn ReflexController,
         system_control: Option<&dyn SystemControl>,
+        on_stream: F,
+    ) -> ScriptRunOutcome {
+        self.run_script_streaming_with_plugins(
+            target,
+            opts,
+            executor,
+            llm_engine,
+            reflex,
+            system_control,
+            Some(self.plugin_host.as_ref()),
+            on_stream,
+        )
+    }
+
+    /// Execute a `.svc0` script end-to-end with an explicit [`PluginHost`] for `!plugin call`
+    /// resolution and Top-K plugin candidate retrieval.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_script_streaming_with_plugins<F: FnMut(&str)>(
+        &self,
+        target: &str,
+        opts: &RunOptions,
+        executor: &dyn SyscallExecutor,
+        llm_engine: &dyn LlmConstrainedEngine,
+        reflex: &dyn ReflexController,
+        system_control: Option<&dyn SystemControl>,
+        plugin_host: Option<&dyn PluginHost>,
         mut on_stream: F,
     ) -> ScriptRunOutcome {
+        let fallback_registry;
+        let effective_host: &dyn PluginHost = match plugin_host {
+            Some(h) => h,
+            None => {
+                fallback_registry = PluginRegistry::with_core_plugins();
+                &fallback_registry
+            }
+        };
         let mut visited = BTreeSet::new();
         self.run_script_inner(
             target,
@@ -425,6 +500,7 @@ impl ScriptEngine {
             llm_engine,
             reflex,
             system_control,
+            effective_host,
             &mut on_stream,
             &mut visited,
             0,
@@ -440,6 +516,7 @@ impl ScriptEngine {
         llm_engine: &dyn LlmConstrainedEngine,
         reflex: &dyn ReflexController,
         system_control: Option<&dyn SystemControl>,
+        plugin_host: &dyn PluginHost,
         on_stream: &mut F,
         visited: &mut BTreeSet<String>,
         depth: usize,
@@ -560,6 +637,7 @@ impl ScriptEngine {
             llm_engine,
             reflex,
             system_control,
+            plugin_host,
             on_stream,
             visited,
             depth,
@@ -672,6 +750,7 @@ impl ScriptEngine {
         llm_engine: &dyn LlmConstrainedEngine,
         reflex: &dyn ReflexController,
         system_control: Option<&dyn SystemControl>,
+        plugin_host: &dyn PluginHost,
         on_stream: &mut F,
         visited: &mut BTreeSet<String>,
         depth: usize,
@@ -712,6 +791,7 @@ impl ScriptEngine {
                         llm_engine,
                         reflex,
                         system_control,
+                        plugin_host,
                         on_stream,
                         visited,
                         depth + 1,
@@ -745,6 +825,7 @@ impl ScriptEngine {
                         llm_engine,
                         reflex,
                         system_control,
+                        plugin_host,
                         on_stream,
                         visited,
                         depth,
@@ -781,6 +862,7 @@ impl ScriptEngine {
                         llm_engine,
                         reflex,
                         system_control,
+                        plugin_host,
                         on_stream,
                     ) {
                         ctx.last_ok = false;
@@ -823,6 +905,7 @@ impl ScriptEngine {
                         executor,
                         llm_engine,
                         reflex,
+                        plugin_host,
                         on_stream,
                     ) {
                         ctx.last_ok = false;
@@ -871,6 +954,7 @@ fn exec_tier0_action<F: FnMut(&str)>(
     llm_engine: &dyn LlmConstrainedEngine,
     reflex: &dyn ReflexController,
     system_control: Option<&dyn SystemControl>,
+    plugin_host: &dyn PluginHost,
     on_stream: &mut F,
 ) -> Result<(), String> {
     match action {
@@ -997,7 +1081,17 @@ fn exec_tier0_action<F: FnMut(&str)>(
             sc.request_shutdown(mode)
         }
         ScriptTier0Action::Tool(tool) => {
-            execute_single_guarded_tool(&tool, line, ctx, executor, reflex, on_stream).map(|_| ())
+            execute_single_guarded_tool(&tool, line, ctx, executor, reflex, plugin_host, on_stream)
+                .map(|_| ())
+        }
+        ScriptTier0Action::PluginCall(call) => {
+            let tool = if plugin_host.get_plugin(&call.name).is_some() {
+                plugin_host.resolve_call(&call)?
+            } else {
+                SysAdminTool::from_plugin_call(&call, None)?
+            };
+            execute_single_guarded_tool(&tool, line, ctx, executor, reflex, plugin_host, on_stream)
+                .map(|_| ())
         }
     }
 }
@@ -1011,6 +1105,7 @@ fn exec_natural_language_step<F: FnMut(&str)>(
     executor: &dyn SyscallExecutor,
     llm_engine: &dyn LlmConstrainedEngine,
     reflex: &dyn ReflexController,
+    plugin_host: &dyn PluginHost,
     on_stream: &mut F,
 ) -> Result<(), String> {
     ctx.history.push(ConversationTurn {
@@ -1024,14 +1119,21 @@ fn exec_natural_language_step<F: FnMut(&str)>(
         if let Some(locked_tools) = ctx.active_lock.and_then(|l| l.line_tools.get(&line)) {
             let mut summaries = Vec::new();
             for tool in locked_tools {
-                let json = serde_json::to_string(tool).unwrap_or_else(|_| tool.name().to_string());
-                let hdr = format!("[locked] {json}\n");
+                let call_str = tool.format_pythonic();
+                let hdr = format!("[locked] {call_str}\n");
                 emit_both(&mut ctx.transcript, on_stream, &hdr);
-                let summary =
-                    execute_single_guarded_tool(tool, line, ctx, executor, reflex, on_stream)?;
+                let summary = execute_single_guarded_tool(
+                    tool,
+                    line,
+                    ctx,
+                    executor,
+                    reflex,
+                    plugin_host,
+                    on_stream,
+                )?;
                 ctx.history.push(ConversationTurn {
                     role: TurnRole::ToolCall,
-                    content: json,
+                    content: call_str,
                 });
                 ctx.history.push(ConversationTurn {
                     role: TurnRole::ToolResult,
@@ -1051,25 +1153,42 @@ fn exec_natural_language_step<F: FnMut(&str)>(
     let mut step_tools = Vec::new();
 
     for step_idx in 0..MAX_SCRIPT_REACT_STEPS {
-        let step_out = llm_engine.infer_agent_step(&ctx.history, &events, step_idx)?;
+        let candidates = plugin_host.retrieve_top_k(
+            prompt,
+            &ctx.history,
+            &events,
+            DEFAULT_TOP_K_PLUGINS,
+        );
+        let step_out = llm_engine.infer_agent_step_with_plugins(
+            &ctx.history,
+            &events,
+            step_idx,
+            &candidates,
+        )?;
         match step_out.decision {
             AgentDecision::Reply => break,
             AgentDecision::Tool { tool } => {
-                let tool_json =
-                    serde_json::to_string(&tool).unwrap_or_else(|_| step_out.raw_json.clone());
+                let call_str = tool.format_pythonic();
                 let hdr = format!(
-                    "[gemma] {tool_json} ({} tok, {} ms)\n",
+                    "[gemma] {call_str} ({} tok, {} ms)\n",
                     step_out.generated_tokens, step_out.elapsed_ms
                 );
                 emit_both(&mut ctx.transcript, on_stream, &hdr);
 
-                let summary =
-                    execute_single_guarded_tool(&tool, line, ctx, executor, reflex, on_stream)?;
+                let summary = execute_single_guarded_tool(
+                    &tool,
+                    line,
+                    ctx,
+                    executor,
+                    reflex,
+                    plugin_host,
+                    on_stream,
+                )?;
                 step_tools.push(tool);
 
                 ctx.history.push(ConversationTurn {
                     role: TurnRole::ToolCall,
-                    content: tool_json,
+                    content: call_str,
                 });
                 ctx.history.push(ConversationTurn {
                     role: TurnRole::ToolResult,
@@ -1136,18 +1255,19 @@ fn execute_single_guarded_tool<F: FnMut(&str)>(
     ctx: &mut ExecState<'_>,
     executor: &dyn SyscallExecutor,
     reflex: &dyn ReflexController,
+    plugin_host: &dyn PluginHost,
     on_stream: &mut F,
 ) -> Result<String, String> {
     tool.validate().map_err(|e| e.to_string())?;
 
     if ctx.dry_run {
-        let json = serde_json::to_string(tool).unwrap_or_else(|_| tool.name().to_string());
+        let call_str = tool.format_pythonic();
         let msg = format!(
-            "  [dry-run] {:?}: {json}\n",
+            "  [dry-run] {:?}: {call_str}\n",
             tool.safety_class()
         );
         emit_both(&mut ctx.transcript, on_stream, &msg);
-        return Ok(format!("dry-run {}", tool.name()));
+        return Ok(format!("dry-run {}", tool.display_name()));
     }
 
     let pre_tx_snapshot = if ctx.on_error == OnErrorPolicy::Rollback
@@ -1163,13 +1283,26 @@ fn execute_single_guarded_tool<F: FnMut(&str)>(
             let rendered = res.to_string();
             emit_both(&mut ctx.transcript, on_stream, &rendered);
             if res.ok {
+                if matches!(
+                    tool,
+                    SysAdminTool::InstallPackage { .. } | SysAdminTool::RemovePackage { .. }
+                ) {
+                    let _ = plugin_host.reload_external_plugins();
+                }
                 if let Some(snap) = pre_tx_snapshot {
-                    ctx.committed_snapshots
-                        .push((format!("{} (L{line})", tool.name()), snap));
+                    let label = match &snap {
+                        StateSnapshot::ExternalPlugin { plugin, package, .. } => {
+                            format!("{plugin} (apk/{package}, L{line})")
+                        }
+                        _ => format!("{} (L{line})", tool.display_name()),
+                    };
+                    ctx.committed_snapshots.push((label, snap));
                 }
                 Ok(res.concise_summary())
             } else {
-                Err(res.error.unwrap_or_else(|| format!("{} failed", tool.name())))
+                Err(res
+                    .error
+                    .unwrap_or_else(|| format!("{} failed", tool.display_name())))
             }
         }
         GuardedExecutionOutcome::RolledBack {
@@ -1184,12 +1317,12 @@ fn execute_single_guarded_tool<F: FnMut(&str)>(
             emit_both(&mut ctx.transcript, on_stream, &rendered);
             Err(format!(
                 "{} failed health probe ({probe_error}); step auto-reverted ({restored_summary})",
-                tool.name()
+                tool.display_name()
             ))
         }
         GuardedExecutionOutcome::ConfirmationRequired { prompt, .. } => Err(format!(
             "destructive tool '{}' blocked ({prompt}) — pass --yes, toggle !auto on, or declare '@confirm auto'",
-            tool.name()
+            tool.display_name()
         )),
         GuardedExecutionOutcome::Rejected(reason) => Err(format!("rejected: {reason}")),
     }
@@ -1200,6 +1333,7 @@ fn compile_stmts_recursive(
     vars: &mut BTreeMap<String, String>,
     events: &[abi_contract::KernelEvent],
     llm_engine: &dyn LlmConstrainedEngine,
+    plugin_host: &dyn PluginHost,
     out: &mut BTreeMap<usize, Vec<SysAdminTool>>,
 ) -> Result<(), String> {
     for stmt in stmts {
@@ -1217,9 +1351,29 @@ fn compile_stmts_recursive(
                     continue;
                 }
                 let expanded = expand_multiline_vars(prompt, vars, *line)?;
-                let res = llm_engine.infer_tool(&expanded, events)?;
-                res.tool.validate().map_err(|e| e.to_string())?;
-                out.insert(*line, vec![res.tool]);
+                let candidates = plugin_host.retrieve_top_k(
+                    &expanded,
+                    &[],
+                    events,
+                    DEFAULT_TOP_K_PLUGINS,
+                );
+                let turns = [ConversationTurn {
+                    role: TurnRole::User,
+                    content: expanded.clone(),
+                }];
+                let step_out =
+                    llm_engine.infer_agent_step_with_plugins(&turns, events, 0, &candidates)?;
+                match step_out.decision {
+                    AgentDecision::Tool { tool } => {
+                        tool.validate().map_err(|e| e.to_string())?;
+                        out.insert(*line, vec![tool]);
+                    }
+                    AgentDecision::Reply => {
+                        return Err(format!(
+                            "line {line}: natural-language line '{expanded}' resolved to reply() instead of a tool"
+                        ));
+                    }
+                }
             }
             ScriptStmt::When {
                 then_body,
@@ -1228,8 +1382,22 @@ fn compile_stmts_recursive(
             } => {
                 let mut then_vars = vars.clone();
                 let mut else_vars = vars.clone();
-                compile_stmts_recursive(then_body, &mut then_vars, events, llm_engine, out)?;
-                compile_stmts_recursive(else_body, &mut else_vars, events, llm_engine, out)?;
+                compile_stmts_recursive(
+                    then_body,
+                    &mut then_vars,
+                    events,
+                    llm_engine,
+                    plugin_host,
+                    out,
+                )?;
+                compile_stmts_recursive(
+                    else_body,
+                    &mut else_vars,
+                    events,
+                    llm_engine,
+                    plugin_host,
+                    out,
+                )?;
             }
             _ => {}
         }

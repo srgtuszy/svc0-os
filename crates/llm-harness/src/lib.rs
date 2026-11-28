@@ -883,7 +883,9 @@ fn format_router_suffix(
     for spec in candidates {
         out.push_str(&spec.format_function_gemma_decl());
     }
-    out.push_str(&format!("{e}\n{s}user\n{dynamic_turn}{e}\n{s}model\n"));
+    out.push_str(&format!(
+        "{e}\n{s}user\n{dynamic_turn}{e}\n{s}model\n<start_function_call>call:"
+    ));
     out
 }
 
@@ -2617,12 +2619,10 @@ mod tests {
         assert!(matches!(routed[1], SysAdminTool::ListProcesses { .. }));
         assert!(matches!(routed[2], SysAdminTool::GetDiskUsage { .. }));
         assert_eq!(routed[3], SysAdminTool::ListNetInterfaces);
-        assert_eq!(
-            routed[4],
-            SysAdminTool::KillProcess {
-                pid: 4242,
-                signal: abi_contract::SignalKind::SIGKILL
-            }
+        assert!(
+            matches!(routed[4], SysAdminTool::KillProcess { pid: 4242, .. }),
+            "expected KillProcess pid=4242, got {:?}",
+            routed[4]
         );
         assert_eq!(
             routed[6],

@@ -71,6 +71,7 @@ FATAL = (
 )
 
 HOST_KEY_ALIAS = "svc0-v02-e2e-appliance"
+BLE_TEMPLATES = ("ble-thermostat-guard", "ble-health-beacon", "ble-secure-gatt")
 
 
 def fail(msg: str) -> "NoReturn":  # type: ignore[name-defined]
@@ -374,6 +375,23 @@ def run_interactive_ssh_session(
     return transcript
 
 
+def extract_mk_data_disk_ble_templates() -> dict[str, str]:
+    """Parse the `cat > .../etc/svc0/scripts/ble-*.svc0 <<'EOF'` heredocs from mk-data-disk.sh."""
+    src = (pathlib.Path(__file__).resolve().parent.parent / "scripts/mk-data-disk.sh").read_text(encoding="utf-8")
+    templates = {
+        m.group(1): m.group(2)
+        for m in re.finditer(
+            r"cat > \"\$STAGE/overlay/lower/etc/svc0/scripts/(ble-[a-z0-9-]+)\.svc0\" <<'EOF'\n(.*?)\nEOF\n",
+            src,
+            re.DOTALL,
+        )
+    }
+    for required in BLE_TEMPLATES:
+        if required not in templates:
+            fail(f"scripts/mk-data-disk.sh no longer ships built-in BLE template {required!r}: {sorted(templates)}")
+    return {k: v + "\n" for k, v in templates.items()}
+
+
 def build_seeded_data_ext4(
     data_img: pathlib.Path,
     repo_dir: pathlib.Path,
@@ -392,14 +410,22 @@ def build_seeded_data_ext4(
         "overlay/lower/etc/apk/keys",
         "overlay/lower/etc/ssh",
         "overlay/lower/etc/svc0/services",
+        "overlay/lower/etc/svc0/scripts",
         "overlay/lower/var/cache/apk",
         "overlay/lower/var/lib/svc0",
+        "overlay/lower/var/lib/svc0/ble",
         "overlay/lower/var/www",
         "overlay/upper",
         "overlay/work",
         "apps",
     ):
         (stage / rel).mkdir(parents=True, exist_ok=True)
+
+    # Seed the exact built-in BLE `.svc0` templates shipped by scripts/mk-data-disk.sh (single
+    # source of truth) so the live guest can list/check them. triggers.json is deliberately NOT
+    # copied: the e2e must stay deterministic without background BLE triggers.
+    for name, body in extract_mk_data_disk_ble_templates().items():
+        (stage / "overlay/lower/etc/svc0/scripts" / f"{name}.svc0").write_text(body, encoding="utf-8")
 
     shutil.copyfile(repo_dir / key_name, stage / "overlay/lower/etc/apk/keys" / key_name)
     (stage / "overlay/lower/etc/apk/repositories").write_text(
@@ -510,6 +536,7 @@ def verify_rpi5_image_layout(repo_root: pathlib.Path, artifacts_dir: pathlib.Pat
             "initramfs-aarch64.cpio",
             "bcm2712-rpi-5-b.dtb",
             "wifi.conf.example",
+            "ble.conf.example",
         ]
         for req in required_files:
             if req.lower() not in fat_lower:
@@ -530,6 +557,14 @@ def verify_rpi5_image_layout(repo_root: pathlib.Path, artifacts_dir: pathlib.Pat
         )
         if "kernel=Image-rpi5" not in config_txt or "initramfs initramfs-aarch64.cpio followkernel" not in config_txt:
             fail(f"unexpected RPi5 config.txt: {config_txt!r}")
+
+        ble_conf_example = subprocess.check_output(
+            ["mtype", "-i", boot_target, "::/ble.conf.example"], text=True
+        )
+        if "powered=true" not in ble_conf_example or "sc_mode=" not in ble_conf_example:
+            fail(f"unexpected RPi5 ble.conf.example: {ble_conf_example!r}")
+        if "ble.conf" in fat_lower:
+            fail("RPi5 bootfs must not ship an active /boot/ble.conf unless SVC0_BLE_* is set")
 
         print(
             f"PASS (rpi5-image): 3-partition MBR verified, FAT32 bootfs entries={sorted(fat_entries)}, "
@@ -836,6 +871,52 @@ def main() -> None:
             rc_w, out_w, _ = ssh_exec(ssh_port1, known_hosts, bad_wifi_cmd, vm=vm1)
             if rc_w == 0 or ("[rejected]" not in out_w and "[err]" not in out_w):
                 vm1.abort(f"expected {bad_wifi_cmd!r} to be rejected, got rc={rc_w} out={out_w!r}")
+
+        # 11. BLE 5.0 stack on the live KVM guest (CONFIG_BT=y, CONFIG_BT_LE=y, CONFIG_BT_HCIVHCI=y).
+        #     /dev/vhci existence is probed via statvfs (`!df`), with a negative control so the probe
+        #     cannot pass vacuously.
+        rc, df_vhci, _ = ssh_exec(ssh_port1, known_hosts, "!df /dev/vhci", vm=vm1)
+        if rc != 0 or "[ok] get_disk_usage" not in df_vhci:
+            vm1.abort(f"/dev/vhci missing in guest (CONFIG_BT_HCIVHCI=y?): rc={rc} out={df_vhci!r}")
+        rc, df_neg, _ = ssh_exec(ssh_port1, known_hosts, "!df /dev/svc0-no-such-vhci", vm=vm1)
+        if rc == 0 or "[ok] get_disk_usage" in df_neg:
+            vm1.abort(f"!df negative control unexpectedly succeeded: rc={rc} out={df_neg!r}")
+
+        ble_metrics: dict[str, object] = {}
+        for ble_cmd in ("!ble status", "!ble"):
+            rc, ble_out, ble_err = ssh_exec(ssh_port1, known_hosts, ble_cmd, vm=vm1)
+            if rc != 0 or "[ok] ble_status" not in ble_out:
+                vm1.abort(f"{ble_cmd!r} failed on live guest: rc={rc} out={ble_out!r} err={ble_err!r}")
+            if "panicked" in ble_out or "panicked" in vm1.text:
+                vm1.abort(f"{ble_cmd!r} triggered a Rust panic:\n{ble_out}")
+            ble_metrics[ble_cmd] = ble_out.strip().splitlines()[-1][:160]
+
+        for bad_ble in (
+            "!ble pair C0:FF:EE:77:88",
+            "!ble write C0:FF:EE:77:88:99 nus_rx abc",
+            "!ble adv raw 0509ff",
+            "!cat /data/var/lib/svc0/ble/bonds.json",
+            "!cat /data/overlay/upper/var/lib/svc0/ble/bonds.json",
+            "!write /data/var/lib/svc0/ble/bonds.json {}",
+        ):
+            rc_b, out_b, _ = ssh_exec(ssh_port1, known_hosts, bad_ble, vm=vm1)
+            if rc_b == 0 or not any(tok in out_b for tok in ("[rejected]", "[err]", "usage", "invalid")):
+                vm1.abort(f"expected {bad_ble!r} to be rejected, got rc={rc_b} out={out_b!r}")
+
+        rc, script_list, _ = ssh_exec(ssh_port1, known_hosts, "!script list", vm=vm1)
+        if rc != 0 or any(t not in script_list for t in BLE_TEMPLATES):
+            vm1.abort(f"!script list missing built-in BLE templates {BLE_TEMPLATES}: rc={rc} out={script_list!r}")
+        for tmpl in ("ble-thermostat-guard", "ble-secure-gatt", "ble-health-beacon"):
+            rc, chk, _ = ssh_exec(ssh_port1, known_hosts, f"!script check {tmpl}", vm=vm1)
+            if rc != 0 or f"[ok] script check '/etc/svc0/scripts/{tmpl}.svc0': valid" not in chk:
+                vm1.abort(f"!script check {tmpl} failed: rc={rc} out={chk!r}")
+            ble_metrics[tmpl] = chk.strip()[:200]
+
+        # PID 1 must still be fully responsive after the BLE probes.
+        rc, ping_out, _ = ssh_exec(ssh_port1, known_hosts, "!ping", vm=vm1)
+        if rc != 0 or "panicked" in vm1.text:
+            vm1.abort(f"PID 1 unhealthy after BLE checks: rc={rc} out={ping_out!r}")
+        print(f"PASS (boot1-ble): /dev/vhci present, !ble status clean, BLE templates valid: {json.dumps(ble_metrics)}")
 
         vm1.clean_poweroff()
         print("PASS (boot1): OverlayFS, APK tamper/install, cgroup supervisor, live service rollback, and conversational ReAct verified.")

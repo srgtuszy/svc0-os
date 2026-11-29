@@ -61,17 +61,31 @@ See [docs/scripting.md](docs/scripting.md) and [examples/scripts/](examples/scri
 Read [docs/architecture.md](docs/architecture.md) for the full technical deep dive.
 
 ```mermaid
-flowchart LR
-    OP["Operator & Boot<br/>(UART / SSH / BOOTFS)"]
-    subgraph Guest["Monolithic Linux Kernel (CONFIG_MODULES=n)"]
-        PID1["/init (PID 1 — Pure-Rust Static Binary)<br/>REPL · .svc0 Scripts · Safety & Rollback · APK · cgroup v2 Supervisor"]
-        GW["gemma-worker (Kernel-Isolated LLM)<br/>FunctionGemma-270M (tiny) / Gemma 4 E2B (gemma4)"]
-        SVC["Verified Alpine Daemons & Hardware<br/>(cgroup v2 · Wi-Fi · BLE 5.0 · GPIO · I2C)"]
-    end
+flowchart TD
+    OP(["Operator & .svc0"])
+    PID1["/init (PID 1)"]
+    GW["gemma-worker (LLM)"]
+    SYS["Apps & Hardware"]
+    KERN[("Linux Kernel")]
 
-    OP <--> PID1
-    PID1 <--> GW
-    PID1 --> SVC
+    OP <-->|"Prompts & !cmds (SSH / UART)"| PID1
+    PID1 <-->|"Typed Tools"| GW
+    PID1 -->|"Syscalls + Rollback"| SYS
+    GW -.->|"seccomp: no shell"| KERN
+    PID1 ---|"Watchdog"| KERN
+    SYS ---|"cgroup v2"| KERN
+
+    classDef operator fill:#e8f1fb,stroke:#2563eb,stroke-width:2px,color:#0f172a
+    classDef core fill:#ecfdf5,stroke:#059669,stroke-width:2px,color:#064e3b
+    classDef llm fill:#fef3c7,stroke:#d97706,stroke-width:2px,color:#78350f
+    classDef hw fill:#f3e8ff,stroke:#7c3aed,stroke-width:2px,color:#3b0764
+    classDef kernel fill:#f1f5f9,stroke:#475569,stroke-width:2px,color:#0f172a
+
+    class OP operator
+    class PID1 core
+    class GW llm
+    class SYS hw
+    class KERN kernel
 ```
 
 ---

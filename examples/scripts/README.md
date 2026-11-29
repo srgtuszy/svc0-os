@@ -25,7 +25,7 @@ Read [docs/scripting.md](../../docs/scripting.md) for the full syntax reference.
 svc0# !script check fan-guard-thermal
 ```
 
-3. Compile plain-English steps into a SHA-256-pinned `.svc0.lock.json` file for `< 1 ms` Tier-0 replay:
+3. Compile plain-English lines into saved tool calls in `.svc0.lock.json` so later runs skip the LLM:
 
 ```text
 svc0# !script compile fan-guard-thermal

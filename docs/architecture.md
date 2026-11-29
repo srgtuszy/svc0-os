@@ -101,7 +101,7 @@ Supported hardware watchdogs include `i6300esb` (QEMU `x86_64`), `sp805` (QEMU `
 
 - Rejects `$(...)` command substitution at parse time.
 - Strips `\0`, `\r`, and `\n` from `${var}` values so parameters cannot inject extra lines.
-- Compiles plain-English lines into SHA-256-pinned `.svc0.lock.json` files for deterministic `< 1 ms` per-step replay without waking `gemma-worker`.
+- Translates plain-English lines once into saved `SysAdminTool` calls in a SHA-256-pinned `.svc0.lock.json` file. Later runs skip `gemma-worker` and run those saved syscalls in under 1 ms per step.
 - Unwinds prior `Reversible` `StateSnapshot` objects in LIFO order when `@on-error rollback` triggers.
 - Dispatches periodic (`@trigger every`) and reactive (`ble-sensor`, `ble-adv`, `ble-notify`, `ble-write`, `thermal`, `gpio`, `psi`, `uevent`, `kmsg`) scripts from the background scheduler.
 

@@ -29,7 +29,7 @@ See [docs/administration.md](docs/administration.md) and [examples/admin/](examp
 
 ## Script Edge Automation in Plain English (`.svc0`)
 
-Every `.svc0` script mixes plain English, `!` shortcuts, `@when` guards, and `@on-error rollback` transactions with zero `/bin/sh`. Compile any script to a `.svc0.lock.json` file to replay plain-English steps in under `1 ms` without waking the model.
+Every `.svc0` script mixes plain English, `!` shortcuts, `@when` guards, and `@on-error rollback` transactions with zero `/bin/sh`. Run `!script compile` once to translate plain-English lines into saved OS tool calls in a `.svc0.lock.json` file. Later runs skip the LLM and run those saved syscalls in under `1 ms` per step, even after `!model unload`.
 
 ```text
 @trigger every 30s

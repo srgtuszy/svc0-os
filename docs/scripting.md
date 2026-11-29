@@ -98,14 +98,31 @@ Enable a triggered script with `!script enable <name>`. Disable it with `!script
 
 ## 5. Lockfile Compilation (`.svc0.lock.json`)
 
-Plain-English steps are convenient to write, while edge loops need low latency and zero LLM overhead. Lockfile compilation bridges both worlds:
+Plain-English lines are easy to write, while edge loops need low latency and zero LLM overhead. A `.svc0.lock.json` file saves the exact OS tool calls translated from your plain-English lines:
 
 1. Run `!script compile <name> [key=val ...]`.
-2. `script-engine` resolves every plain-English step once through `gemma-worker` and records the exact `SysAdminTool` calls in `/data/scripts/<name>.svc0.lock.json`.
-3. The lockfile stores the SHA-256 digest of the `.svc0` source file.
-4. Future runs check the SHA-256 digest and replay locked steps directly in under 1 ms per step without waking `gemma-worker`.
-5. If you edit the `.svc0` file, the digest changes and `script-engine` ignores the stale lockfile until you compile again.
-6. Any `@ask` line always runs live through `gemma-worker`, even when a valid lockfile exists.
+2. `script-engine` asks `gemma-worker` to translate each plain-English line once without changing the OS.
+3. `script-engine` saves the SHA-256 hash of the `.svc0` file and each line's typed `SysAdminTool` calls into `/data/scripts/<name>.svc0.lock.json`.
+4. On later runs, `script-engine` checks the SHA-256 hash and skips the LLM. It runs the saved syscalls directly in under 1 ms per step, even after `!model unload`.
+5. If you edit the `.svc0` file, the hash changes and `script-engine` ignores the stale lockfile until you compile again.
+6. Lines that start with `@ask` never lock; they always run live through `gemma-worker`.
+
+Example lockfile generated from plain-English lines (`set gpio pin 17 high` and `set cpu governor to powersave`):
+
+```json
+{
+  "version": 1,
+  "script_name": "fan-guard-thermal",
+  "source_sha256": "a3f9...",
+  "resolved_params": {
+    "relay_pin": "17"
+  },
+  "line_tools": {
+    "9": [{ "tool": "gpio_write", "pin": 17, "high": true }],
+    "10": [{ "tool": "set_cpu_governor", "governor": "powersave" }]
+  }
+}
+```
 
 ## 6. `!script` CLI Lifecycle
 

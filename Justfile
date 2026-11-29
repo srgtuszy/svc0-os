@@ -13,8 +13,8 @@ builder:
 kernels:
     ./scripts/podman-run.sh ./scripts/build-kernels.sh
 
-# Download Gemma GGUFs and build read-only ext4 virtio-blk model disks (tiny | gemma3-1b | gemma4)
-models profile="tiny":
+# Download or verify GGUFs and build read-only ext4 virtio-blk model disks (svc0 | tiny | gemma3-1b | gemma4)
+models profile="svc0":
     ./scripts/podman-run.sh ./scripts/fetch-models.sh {{profile}}
     ./scripts/podman-run.sh ./scripts/mk-model-disk.sh {{profile}}
 
@@ -41,8 +41,12 @@ build:
 smoke: build
     ./scripts/podman-run.sh ./scripts/qemu-smoke.sh
 
-# Boot interactive x86_64 KVM VM with FunctionGemma-270M (512 MB RAM + persistent data disk)
-boot: build (models "tiny") data-disk
+# Boot interactive x86_64 KVM VM with custom svc0-110m-q8_0 edge model (512 MB RAM + persistent data disk)
+boot: build (models "svc0") data-disk
+    SVC0_INTERACTIVE=1 ./scripts/podman-run.sh ./scripts/boot-interactive.sh x86_64 svc0
+
+# Boot interactive x86_64 KVM VM with stock FunctionGemma-270M baseline
+boot-tiny: build (models "tiny") data-disk
     SVC0_INTERACTIVE=1 ./scripts/podman-run.sh ./scripts/boot-interactive.sh x86_64 tiny
 
 # Boot interactive x86_64 KVM VM with conversational Gemma 3 1B-IT (2 GB RAM + persistent data disk)
@@ -53,20 +57,20 @@ boot-gemma3: build (models "gemma3-1b") data-disk
 boot-gemma4: build (models "gemma4") data-disk
     SVC0_INTERACTIVE=1 ./scripts/podman-run.sh ./scripts/boot-interactive.sh x86_64 gemma4
 
-# Boot interactive ARM64 QEMU TCG VM with FunctionGemma-270M
-boot-arm64: build (models "tiny") data-disk
-    SVC0_INTERACTIVE=1 ./scripts/podman-run.sh ./scripts/boot-interactive.sh aarch64 tiny
+# Boot interactive ARM64 QEMU TCG VM with custom svc0-110m-q8_0 edge model
+boot-arm64: build (models "svc0") data-disk
+    SVC0_INTERACTIVE=1 ./scripts/podman-run.sh ./scripts/boot-interactive.sh aarch64 svc0
 
 # Compile stripped 4K-page CONFIG_MODULES=n Raspberry Pi 5 (BCM2712 + RP1) kernel and DTBs
 rpi5-kernel:
     ./scripts/podman-run.sh ./scripts/build-kernel-rpi5.sh
 
-# Build rootless flashable Raspberry Pi 5 SD/NVMe image (default profile: gemma3-1b)
-rpi5-image profile="gemma3-1b": build rpi5-kernel (models profile)
+# Build rootless flashable Raspberry Pi 5 SD/NVMe image (default profile: svc0)
+rpi5-image profile="svc0": build rpi5-kernel (models profile)
     ./scripts/podman-run.sh ./scripts/mk-rpi5-image.sh {{profile}}
 
 # Run full-OS local KVM benchmark (CPU, Memory RssAnon/RssFile, Disk I/O, split TTFT/decode tok/s)
-bench profile="tiny" *flags="": build
+bench profile="svc0" *flags="": build
     ./scripts/podman-run.sh python3 ./scripts/bench.py --qemu x86_64 --profile {{profile}} --quiet {{flags}}
 
 # Sweep all locally cached GGUF model profiles side-by-side on this machine
@@ -74,7 +78,7 @@ bench-matrix *flags="": build
     ./scripts/podman-run.sh python3 ./scripts/bench.py --matrix --quiet {{flags}}
 
 # Simulate Raspberry Pi 5 hardware envelope locally (4x Cortex-A76, 4G RAM, sd|nvme I/O profile)
-bench-rpi5-sim profile="tiny" storage="sd" *flags="": build
+bench-rpi5-sim profile="svc0" storage="sd" *flags="": build
     ./scripts/podman-run.sh python3 ./scripts/bench.py --rpi5-sim --profile {{profile}} --storage {{storage}} --quiet {{flags}}
 
 # Benchmark a live Raspberry Pi 5 over SSH (works with both upgraded /init and unmodified v0.2.0)
@@ -85,8 +89,8 @@ bench-rpi target *flags="":
 bench-compare base cand:
     python3 ./scripts/bench.py --compare {{base}} {{cand}}
 
-# Run parallel 7-slice prompt-to-syscall trajectory evaluation (tiny | gemma3-1b | gemma4 | mock)
-eval-prompts profile="gemma3-1b": (models profile)
+# Run parallel 9-slice prompt-to-syscall trajectory evaluation (svc0 | tiny | gemma3-1b | gemma4 | mock)
+eval-prompts profile="svc0": (models profile)
     CARGO_TARGET_DIR=./target-prompt-eval ./scripts/podman-run.sh cargo build --release --manifest-path tests/prompt-eval/Cargo.toml
     SVC0_PROMPT_EVAL_BIN=./target-prompt-eval/release/svc0-prompt-eval \
         uv run --project tests/prompt-eval-py python tests/prompt-eval-py/run_parallel_eval.py \

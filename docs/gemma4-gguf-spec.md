@@ -4,12 +4,13 @@ We checked this specification empirically against `ggml-org/functiongemma-270m-i
 
 ---
 
-## 1. Two-Tier Model Profiles
+## 1. Model Profiles
 
 | Profile | File on `/models/model.gguf` | `general.architecture` | Pure-Rust Engine |
 | :--- | :--- | :--- | :--- |
-| **`tiny` (Default)** | `functiongemma-270m-it-q8_0.gguf` (278 MB) | `gemma3` | `gguf_engine::Gemma3Engine` |
-| **`gemma4` (Edge)** | `gemma-4-E2B-it-Q4_0.gguf` (2.71 GB) | `gemma4` | `gguf_engine::Gemma4Engine` |
+| **`svc0` (Default Edge)** | `svc0-110m-q8_0.gguf` (`118.3 MiB`, `24,576` vocab, `compact_v1`) | `gemma3` | `gguf_engine::Gemma3Engine` |
+| **`tiny` (Stock Baseline)** | `functiongemma-270m-it-q8_0.gguf` (`260.5 MiB`, `262,144` vocab) | `gemma3` | `gguf_engine::Gemma3Engine` |
+| **`gemma4` (Large Edge)** | `gemma-4-E2B-it-Q4_0.gguf` (`2.71 GB`, lazy PLE `mmap`) | `gemma4` | `gguf_engine::Gemma4Engine` |
 
 Both GGUF files embed the full SentencePiece or BPE vocabulary in GGUF metadata (`tokenizer.ggml.tokens`, `tokenizer.ggml.scores`, `tokenizer.ggml.token_type`, `tokenizer.ggml.bos_token_id = 2`, `tokenizer.ggml.eos_token_id = 1`). No external `tokenizer.json` file is needed.
 

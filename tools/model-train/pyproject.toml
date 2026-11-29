@@ -1,0 +1,17 @@
+[project]
+name = "svc0-model-train"
+version = "0.2.0"
+description = "Surgical 16k-vocabulary pruning, closed-loop Strata+MockOs rollout synthesis, ROCm BPE healing, SFT, DPO, and Q8_0 GGUF export for svc0-os."
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26.0",
+    "httpx>=0.27.0",
+    "openai>=1.50.0",
+    "tqdm>=4.66.0",
+    "datasets>=3.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]

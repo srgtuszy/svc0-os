@@ -44,7 +44,7 @@ FATAL_MARKERS = (
     "segfault",
 )
 
-PROFILES_ORDER = ("tiny", "gemma3-1b", "gemma4")
+PROFILES_ORDER = ("svc0", "tiny", "gemma3-1b", "gemma4")
 
 
 def repo_paths() -> tuple[pathlib.Path, pathlib.Path]:
@@ -1065,7 +1065,7 @@ def main() -> int:
     target_grp.add_argument("--serial", metavar="TTY_DEV", help="Benchmark live OS over raw UART")
     target_grp.add_argument("--compare", nargs=2, metavar=("BASE_JSON", "CAND_JSON"), help="Diff two benchmark JSON files")
 
-    ap.add_argument("--profile", default="tiny", help="Model profile for QEMU/sim (tiny, gemma3-1b, gemma4)")
+    ap.add_argument("--profile", default="svc0", help="Model profile for QEMU/sim (svc0, tiny, gemma3-1b, gemma4)")
     ap.add_argument("--arch", default="x86_64", choices=["x86_64", "aarch64"], help="Arch for --matrix (default: x86_64)")
     ap.add_argument("--storage", default="sd", choices=["sd", "nvme"], help="Storage profile for --rpi5-sim (default: sd)")
     ap.add_argument("--scope", default="all", choices=["all", "cpu", "mem", "disk", "llm"], help="Benchmark subsystem scope")

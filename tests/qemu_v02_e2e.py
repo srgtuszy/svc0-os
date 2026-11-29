@@ -465,8 +465,9 @@ def verify_rpi5_image_layout(repo_root: pathlib.Path, artifacts_dir: pathlib.Pat
     print("=== [5c/5] Raspberry Pi 5 3-Partition Image Layout Verification ===")
     expected_initramfs = artifacts_dir / "initramfs-aarch64.cpio"
     staged_initramfs = False
-    out_raw = artifacts_dir / "svc0-rpi5-tiny.img"
-    out_zst = artifacts_dir / "svc0-rpi5-tiny.img.zst"
+    rpi_prof = "svc0" if (artifacts_dir / "model-svc0.ext4").is_file() else "tiny"
+    out_raw = artifacts_dir / f"svc0-rpi5-{rpi_prof}.img"
+    out_zst = artifacts_dir / f"svc0-rpi5-{rpi_prof}.img.zst"
     tmp_git_dir: pathlib.Path | None = None
 
     try:
@@ -497,7 +498,7 @@ def verify_rpi5_image_layout(repo_root: pathlib.Path, artifacts_dir: pathlib.Pat
             env["GIT_WORK_TREE"] = str(repo_root)
 
         subprocess.run(
-            [str(repo_root / "scripts/mk-rpi5-image.sh"), "tiny", "--synthetic-boot-check"],
+            [str(repo_root / "scripts/mk-rpi5-image.sh"), rpi_prof, "--synthetic-boot-check"],
             cwd=str(repo_root),
             env=env,
             check=True,
@@ -600,7 +601,11 @@ def main() -> None:
 
     kernel_path = artifacts_dir / "vmlinuz-x86_64"
     initramfs_path = initramfs_dir / "initramfs-x86_64.cpio"
-    model_disk = artifacts_dir / "model-tiny.ext4"
+    model_disk = (
+        artifacts_dir / "model-svc0.ext4"
+        if (artifacts_dir / "model-svc0.ext4").is_file()
+        else artifacts_dir / "model-tiny.ext4"
+    )
 
     for p in (kernel_path, initramfs_path, model_disk):
         if not p.is_file():

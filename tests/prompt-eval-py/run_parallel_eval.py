@@ -212,8 +212,8 @@ def render_markdown(card: dict[str, Any], preds: list[dict[str, Any]], wall_s: f
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Parallel 7-slice prompt evaluation runner.")
-    ap.add_argument("--profile", default="gemma3-1b", help="tiny | gemma3-1b | gemma4 | mock")
+    ap = argparse.ArgumentParser(description="Parallel multi-slice prompt evaluation runner.")
+    ap.add_argument("--profile", default="svc0", help="svc0 | tiny | gemma3-1b | gemma4 | mock")
     ap.add_argument("--workers", type=int, default=7, help="Max concurrent 2-core slice workers")
     ap.add_argument("--limit-per-slice", type=int, default=0, help="Optional max cases per slice (0 = all)")
     ap.add_argument("--full-english-gen", action="store_true", help="Also run 128-token English prose streaming on every turn")

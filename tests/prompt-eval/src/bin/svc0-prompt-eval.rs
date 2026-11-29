@@ -39,6 +39,16 @@ impl LlmConstrainedEngine for FastTrajectoryWrapper {
         self.inner.infer_tool(user_prompt, recent_events)
     }
 
+    fn infer_tool_with_plugins(
+        &self,
+        user_prompt: &str,
+        recent_events: &[KernelEvent],
+        candidate_plugins: &[abi_contract::PluginSpec],
+    ) -> Result<LlmInferenceOutcome, String> {
+        self.inner
+            .infer_tool_with_plugins(user_prompt, recent_events, candidate_plugins)
+    }
+
     fn model_info(&self) -> ModelRuntimeInfo {
         self.inner.model_info()
     }
@@ -50,6 +60,21 @@ impl LlmConstrainedEngine for FastTrajectoryWrapper {
         step_index: usize,
     ) -> Result<AgentStepOutcome, String> {
         self.inner.infer_agent_step(history, recent_events, step_index)
+    }
+
+    fn infer_agent_step_with_plugins(
+        &self,
+        history: &[ConversationTurn],
+        recent_events: &[KernelEvent],
+        step_index: usize,
+        candidate_plugins: &[abi_contract::PluginSpec],
+    ) -> Result<AgentStepOutcome, String> {
+        self.inner.infer_agent_step_with_plugins(
+            history,
+            recent_events,
+            step_index,
+            candidate_plugins,
+        )
     }
 
     fn stream_english_reply(

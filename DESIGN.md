@@ -89,7 +89,8 @@ Use this map to find the exact source file for each subsystem:
 - **`.svc0` Scripting Engine**: `crates/script-engine/src/{ast,parser,interp,scheduler}.rs`
 - **Wi-Fi and BLE Provisioning**: `crates/pid1-init/src/wifi.rs`, `crates/pid1-init/src/ble.rs`, `crates/syscall-tools/src/ble/`
 - **Benchmark Harness**: `crates/syscall-tools/src/bench.rs`, `scripts/bench.py`
-- **Prompt Evaluation Harness**: `tests/prompt-eval/` (Rust stdio worker) and `tests/prompt-eval-py/` (Google ADK + parallel runner)
+- **Prompt Evaluation Harness**: `tests/prompt-eval/` (`svc0-prompt-eval`, `svc0-train-env`) and `tests/prompt-eval-py/` (9-slice ADK suite + `leak_guard.py`)
+- **Custom Edge Model Pipeline**: `tools/model-train/` (`vocab_surgery.py`, `pytorch_gemma3.py`, `rollout_generator.py`, `train_pipeline.py`)
 
 ## 5. Security Boundaries and Protected Paths
 
@@ -132,8 +133,9 @@ Run all Rust and QEMU tasks through `./scripts/podman-run.sh` (zero `sudo`).
 | Build static `/init` and `initramfs.cpio` | `./scripts/podman-run.sh just build` |
 | Run full 5-gate QEMU smoke test | `./scripts/podman-run.sh just smoke` |
 | Run stress test crates | `./scripts/podman-run.sh cargo test --manifest-path tests/<suite>/Cargo.toml` |
-| Run KVM OS benchmark (`tiny` + `gemma4`) | `./scripts/podman-run.sh python3 ./scripts/bench.py --matrix --quiet` |
-| Run RPi 5 envelope benchmark | `./scripts/podman-run.sh just bench-rpi5-sim tiny sd` |
-| Run 7-slice prompt evaluation | `./scripts/podman-run.sh just eval-prompts tiny` (or `gemma4`) |
+| Run KVM OS benchmark (`svc0`, `tiny`, `gemma4`) | `./scripts/podman-run.sh python3 ./scripts/bench.py --matrix --quiet` |
+| Run constrained `256 MiB` edge benchmark | `./scripts/podman-run.sh python3 ./scripts/bench.py --qemu x86_64 --profile svc0 --mem 256M --quiet` |
+| Run RPi 5 envelope benchmark | `./scripts/podman-run.sh just bench-rpi5-sim svc0 sd` |
+| Run 9-slice prompt evaluation | `./scripts/podman-run.sh just eval-prompts svc0` |
 
 Available stress suites under `tests/`: `console-stress`, `llm-stress`, `reflex-stress`, `syscall-stress`, `v02-e2e`, and `prompt-eval`.

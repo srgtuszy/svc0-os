@@ -1,0 +1,2109 @@
+{
+  "eval_set_id": "svc0_08_iot_ble_scripts",
+  "name": "Slice 08: Edge IoT Hardware (GPIO, I2C, BLE 5.0) & .svc0 Script Tools",
+  "description": "Covers all 18 GPIO, I2C, BLE 5.0 Central/Peripheral, and .svc0 script tools across 2 distinct phrasings each.",
+  "creation_timestamp": 1764331200.0,
+  "eval_cases": [
+    {
+      "eval_id": "iot_gpio_info_direct",
+      "conversation": [
+        {
+          "invocation_id": "iot_gpio_info_direct_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "list GPIO chips, controllers, and line counts"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "GPIO chips listed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "gpio_info",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iot_gpio_info_casual",
+      "conversation": [
+        {
+          "invocation_id": "iot_gpio_info_casual_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "what gpiochip controllers are available on this board?"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "GPIO controllers reported."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "gpio_info",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iot_gpio_read_direct",
+      "conversation": [
+        {
+          "invocation_id": "iot_gpio_read_direct_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "read the logic level on GPIO pin 17"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "GPIO pin 17 is LOW."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "gpio_read",
+                "args": {
+                  "pin": 17
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iot_gpio_read_casual",
+      "conversation": [
+        {
+          "invocation_id": "iot_gpio_read_casual_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "is header pin 27 currently high or low?"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "GPIO pin 27 state read."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "gpio_read",
+                "args": {
+                  "pin": 27
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iot_gpio_write_high",
+      "conversation": [
+        {
+          "invocation_id": "iot_gpio_write_high_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "drive GPIO pin 17 high"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Set GPIO pin 17 HIGH."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "gpio_write",
+                "args": {
+                  "pin": 17,
+                  "high": true
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iot_gpio_write_low",
+      "conversation": [
+        {
+          "invocation_id": "iot_gpio_write_low_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "pull GPIO output line 22 low"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Set GPIO pin 22 LOW."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "gpio_write",
+                "args": {
+                  "pin": 22,
+                  "high": false
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iot_i2c_scan_direct",
+      "conversation": [
+        {
+          "invocation_id": "iot_i2c_scan_direct_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "scan I2C bus 1 for attached peripheral addresses"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Scanned /dev/i2c-1."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "i2c_scan",
+                "args": {
+                  "bus": 1
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iot_i2c_scan_casual",
+      "conversation": [
+        {
+          "invocation_id": "iot_i2c_scan_casual_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "probe bus 0 on i2c to see which sensors respond"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Scanned /dev/i2c-0."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "i2c_scan",
+                "args": {
+                  "bus": 0
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iot_i2c_read_direct",
+      "conversation": [
+        {
+          "invocation_id": "iot_i2c_read_direct_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "read register 208 from I2C address 118 on bus 1"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Read I2C register."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "i2c_read_reg",
+                "args": {
+                  "bus": 1,
+                  "addr": 118,
+                  "reg": 208
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iot_i2c_read_multi",
+      "conversation": [
+        {
+          "invocation_id": "iot_i2c_read_multi_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "read 4 bytes starting at register 0 from I2C device 64 on bus 1"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Read 4 bytes from I2C device."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "i2c_read_reg",
+                "args": {
+                  "bus": 1,
+                  "addr": 64,
+                  "reg": 0,
+                  "len": 4
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iot_i2c_write_direct",
+      "conversation": [
+        {
+          "invocation_id": "iot_i2c_write_direct_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "write byte value 39 to register 244 on I2C device 118 on bus 1"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Wrote I2C register."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "i2c_write_reg",
+                "args": {
+                  "bus": 1,
+                  "addr": 118,
+                  "reg": 244,
+                  "value": 39
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iot_i2c_write_casual",
+      "conversation": [
+        {
+          "invocation_id": "iot_i2c_write_casual_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "set I2C bus 0 address 32 register 10 to 255"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Updated I2C register."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "i2c_write_reg",
+                "args": {
+                  "bus": 0,
+                  "addr": 32,
+                  "reg": 10,
+                  "value": 255
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ble_status_direct",
+      "conversation": [
+        {
+          "invocation_id": "ble_status_direct_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "inspect BLE controller hci0 status and active bonds"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "BLE adapter hci0 is powered ON."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "ble_status",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ble_status_casual",
+      "conversation": [
+        {
+          "invocation_id": "ble_status_casual_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "show bluetooth LE radio settings and bonded peers"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "BLE controller summary."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "ble_status",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ble_cfg_privacy",
+      "conversation": [
+        {
+          "invocation_id": "ble_cfg_privacy_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "enable BLE privacy mode on the adapter"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Enabled BLE RPA privacy."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "ble_configure_adapter",
+                "args": {
+                  "privacy": true
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ble_cfg_power_off",
+      "conversation": [
+        {
+          "invocation_id": "ble_cfg_power_off_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "power off the BLE controller radio"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Powered off hci0."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "ble_configure_adapter",
+                "args": {
+                  "powered": false
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ble_scan_direct",
+      "conversation": [
+        {
+          "invocation_id": "ble_scan_direct_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "scan nearby BLE devices and sensors"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Discovered nearby BLE devices."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "ble_scan",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ble_scan_filtered",
+      "conversation": [
+        {
+          "invocation_id": "ble_scan_filtered_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "scan BLE for 2500 ms filtering for ATC"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Filtered BLE scan complete."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "ble_scan",
+                "args": {
+                  "duration_ms": 2500,
+                  "filter": "ATC"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ble_adv_bthome",
+      "conversation": [
+        {
+          "invocation_id": "ble_adv_bthome_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "start BLE advertising with the bthome_telemetry preset"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Enabled BTHome BLE advertising."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "ble_configure_advertising",
+                "args": {
+                  "enabled": true,
+                  "preset": "bthome_telemetry"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ble_adv_stop",
+      "conversation": [
+        {
+          "invocation_id": "ble_adv_stop_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "stop BLE advertising on instance 1"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Stopped BLE advertising."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "ble_configure_advertising",
+                "args": {
+                  "enabled": false,
+                  "instance": 1
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ble_pair_direct",
+      "conversation": [
+        {
+          "invocation_id": "ble_pair_direct_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "pair with BLE device A4:C1:38:11:22:33"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Paired with BLE device."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "ble_pair_device",
+                "args": {
+                  "bdaddr": "A4:C1:38:11:22:33"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ble_pair_fips",
+      "conversation": [
+        {
+          "invocation_id": "ble_pair_fips_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "bond BLE peer C0:FF:EE:77:88:99 using fips security"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Bonded with FIPS security."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "ble_pair_device",
+                "args": {
+                  "bdaddr": "C0:FF:EE:77:88:99",
+                  "security": "fips"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ble_unpair_direct",
+      "conversation": [
+        {
+          "invocation_id": "ble_unpair_direct_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "unpair BLE device A4:C1:38:11:22:33 and remove its bond keys"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Removed bond keys."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "ble_unpair_device",
+                "args": {
+                  "bdaddr": "A4:C1:38:11:22:33"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ble_unpair_casual",
+      "conversation": [
+        {
+          "invocation_id": "ble_unpair_casual_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "forget bluetooth LE bond for C0:FF:EE:77:88:99"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Unpaired BLE peer."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "ble_unpair_device",
+                "args": {
+                  "bdaddr": "C0:FF:EE:77:88:99"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ble_gatt_inspect_direct",
+      "conversation": [
+        {
+          "invocation_id": "ble_gatt_inspect_direct_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "inspect BLE GATT services and characteristics on C0:FF:EE:77:88:99"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Inspected GATT profile."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "ble_gatt_inspect",
+                "args": {
+                  "bdaddr": "C0:FF:EE:77:88:99"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ble_gatt_inspect_casual",
+      "conversation": [
+        {
+          "invocation_id": "ble_gatt_inspect_casual_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "discover remote GATT profile on A4:C1:38:11:22:33"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Discovered GATT services."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "ble_gatt_inspect",
+                "args": {
+                  "bdaddr": "A4:C1:38:11:22:33"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ble_gatt_read_direct",
+      "conversation": [
+        {
+          "invocation_id": "ble_gatt_read_direct_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "read BLE GATT characteristic 2a6e from C0:FF:EE:77:88:99"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Read GATT characteristic 2a6e."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "ble_gatt_read",
+                "args": {
+                  "bdaddr": "C0:FF:EE:77:88:99",
+                  "target": "2a6e"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ble_gatt_read_alias",
+      "conversation": [
+        {
+          "invocation_id": "ble_gatt_read_alias_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "read battery_level over BLE GATT from A4:C1:38:11:22:33"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Read battery_level."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "ble_gatt_read",
+                "args": {
+                  "bdaddr": "A4:C1:38:11:22:33",
+                  "target": "battery_level"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ble_gatt_write_direct",
+      "conversation": [
+        {
+          "invocation_id": "ble_gatt_write_direct_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "write hex payload 01ff to BLE GATT target 2a56 on C0:FF:EE:77:88:99"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Wrote 01ff to 2a56."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "ble_gatt_write",
+                "args": {
+                  "bdaddr": "C0:FF:EE:77:88:99",
+                  "target": "2a56",
+                  "value_hex": "01ff"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ble_gatt_write_handle",
+      "conversation": [
+        {
+          "invocation_id": "ble_gatt_write_handle_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "write hex 00 to GATT handle:0x0012 on A4:C1:38:11:22:33"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Wrote 00 to handle 0x0012."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "ble_gatt_write",
+                "args": {
+                  "bdaddr": "A4:C1:38:11:22:33",
+                  "target": "handle:0x0012",
+                  "value_hex": "00"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ble_gatt_srv_enable",
+      "conversation": [
+        {
+          "invocation_id": "ble_gatt_srv_enable_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "enable local BLE GATT server with profile env_telemetry"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Enabled local GATT server."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "ble_configure_gatt_server",
+                "args": {
+                  "enabled": true,
+                  "profile": "env_telemetry"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "ble_gatt_srv_disable",
+      "conversation": [
+        {
+          "invocation_id": "ble_gatt_srv_disable_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "disable the local BLE GATT peripheral server"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Disabled local GATT server."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "ble_configure_gatt_server",
+                "args": {
+                  "enabled": false
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "scripts_list_direct",
+      "conversation": [
+        {
+          "invocation_id": "scripts_list_direct_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "list available .svc0 automation scripts"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Available .svc0 scripts listed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "list_scripts",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "scripts_list_casual",
+      "conversation": [
+        {
+          "invocation_id": "scripts_list_casual_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "what automation scripts are stored on this node?"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Listed scripts."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "list_scripts",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "scripts_run_direct",
+      "conversation": [
+        {
+          "invocation_id": "scripts_run_direct_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "run .svc0 script fan-ctl"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Executed fan-ctl.svc0."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "run_script",
+                "args": {
+                  "script": "fan-ctl"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "scripts_run_args",
+      "conversation": [
+        {
+          "invocation_id": "scripts_run_args_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "execute script deploy-web with arguments [\"port=8080\"]"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Executed deploy-web.svc0."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "run_script",
+                "args": {
+                  "script": "deploy-web",
+                  "args": [
+                    "port=8080"
+                  ]
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "08_iot_ble_scripts",
+            "match_type": "EXACT",
+            "router_supported": true,
+            "auto_approve": true,
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    }
+  ]
+}

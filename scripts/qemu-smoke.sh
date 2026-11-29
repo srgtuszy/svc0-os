@@ -112,7 +112,9 @@ run_boot_smoke() {
 }
 
 DRIVE_MODEL=()
-if [[ -f "$ARTIFACTS_DIR/model-tiny.ext4" ]]; then
+if [[ -f "$ARTIFACTS_DIR/model-svc0.ext4" ]]; then
+    DRIVE_MODEL=(-drive "file=$ARTIFACTS_DIR/model-svc0.ext4,format=raw,readonly=on,if=virtio")
+elif [[ -f "$ARTIFACTS_DIR/model-tiny.ext4" ]]; then
     DRIVE_MODEL=(-drive "file=$ARTIFACTS_DIR/model-tiny.ext4,format=raw,readonly=on,if=virtio")
 fi
 

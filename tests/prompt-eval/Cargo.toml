@@ -12,8 +12,14 @@ description = "ADK-compatible prompt-to-syscall trajectory evaluator and RPi5 mo
 name = "svc0-prompt-eval"
 path = "src/bin/svc0-prompt-eval.rs"
 
+[[bin]]
+name = "svc0-train-env"
+path = "src/bin/svc0-train-env.rs"
+
 [dependencies]
 abi-contract = { path = "../../crates/abi-contract" }
+plugin-registry = { path = "../../crates/plugin-registry" }
+script-engine = { path = "../../crates/script-engine" }
 llm-harness = { path = "../../crates/llm-harness" }
 console-io = { path = "../../crates/console-io" }
 kernel-reflex = { path = "../../crates/kernel-reflex" }

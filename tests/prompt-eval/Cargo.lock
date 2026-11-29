@@ -2160,6 +2160,8 @@ dependencies = [
  "critical-section",
  "kernel-reflex",
  "llm-harness",
+ "plugin-registry",
+ "script-engine",
  "serde",
  "serde_json",
 ]

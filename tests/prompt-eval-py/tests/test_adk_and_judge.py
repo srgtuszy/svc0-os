@@ -21,20 +21,37 @@ from google.adk.evaluation.eval_set import EvalSet
 
 import harvest_history
 import judge_replies
+import leak_guard
 
 REPO_ROOT = PROJECT_DIR.parents[1]
 DATASETS_DIR = REPO_ROOT / "tests" / "prompt-eval" / "datasets"
 
 
-def test_all_7_golden_evalset_files_validate_under_google_adk() -> None:
+def test_all_9_golden_evalset_files_validate_under_google_adk() -> None:
     files = sorted(DATASETS_DIR.glob("*.evalset.json"))
-    assert len(files) == 7
+    assert len(files) == 9
     total_cases = 0
     for f in files:
         es = EvalSet.model_validate_json(f.read_text(encoding="utf-8"))
         assert len(es.eval_cases) > 0
         total_cases += len(es.eval_cases)
-    assert total_cases >= 200
+    assert total_cases >= 250
+
+
+def test_heldout_leak_guard_blocks_exact_and_near_duplicates() -> None:
+    guard = leak_guard.HeldOutLeakGuard.from_datasets_dir(DATASETS_DIR)
+    assert guard.indexed_count >= 240
+
+    leaked_exact, reason_exact = guard.check_prompt("how much free RAM and available memory do we have?")
+    assert leaked_exact is True
+    assert "exact" in reason_exact
+
+    leaked_para, _ = guard.check_prompt("please check free RAM and available memory right now")
+    assert leaked_para is True
+
+    clean, reason_clean = guard.check_prompt("why did our bme280 barometer stop answering over i2c?")
+    assert clean is False
+    assert reason_clean == ""
 
 
 def test_history_harvester_builds_valid_adk_evalset() -> None:

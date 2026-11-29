@@ -23,7 +23,7 @@ This guide explains how to build, flash, and provision `svc0-os` on a Raspberry 
 | Partition | Label | Filesystem | Size | Contents |
 | :--- | :--- | :--- | :--- | :--- |
 | `p1` | `BOOTFS` | FAT32 | 128 MiB | `config.txt`, `cmdline.txt`, `Image-rpi5`, `initramfs-aarch64.cpio`, DTBs, `overlays/`, optional `wifi.conf`, `ble.conf`, `firstboot.svc0` |
-| `p2` | `svc0-models` | `ext4` (RO) | Model size (4 MiB aligned) | Read-only GGUF model weights (`tiny` or `gemma4`) |
+| `p2` | `svc0-models` | `ext4` (RO) | Model size (4 MiB aligned) | Read-only GGUF model weights (`svc0` default, `tiny`, or `gemma4`) |
 | `p3` | `svc0-data` | `ext4` (RW) | 512 MiB default (`SVC0_RPI5_DATA_MIB`) | Persistent `OverlayFS`, pre-seeded RSA-verified Alpine `aarch64` `wpa_supplicant`, `iw`, and `wireless-regdb` |
 
 ## 3. Build and Flash the Image
@@ -34,17 +34,18 @@ Run these commands from the repository root using rootless `podman`:
 # 1. Build the rootless builder image (first time only)
 podman build -t localhost/svc0-builder:latest -f Containerfile .
 
-# 2. Build the Raspberry Pi 5 image with Gemma 4 E2B (recommended for 4 GB / 8 GB RPi 5)
-./scripts/podman-run.sh just rpi5-image gemma4
+# 2. Build the Raspberry Pi 5 image with the custom svc0-110m-q8_0 edge model (default, 118 MiB)
+./scripts/podman-run.sh just rpi5-image svc0
 
-# Or build with FunctionGemma-270M (smallest footprint, fastest latency)
+# Or build with Gemma 4 E2B (4 GB / 8 GB RPi 5) or stock FunctionGemma-270M (tiny)
+./scripts/podman-run.sh just rpi5-image gemma4
 ./scripts/podman-run.sh just rpi5-image tiny
 ```
 
 Write the compressed image to a microSD card or M.2 NVMe drive (replace `/dev/sdX` with your target block device):
 
 ```bash
-zstdcat artifacts/svc0-rpi5-gemma4.img.zst | sudo dd of=/dev/sdX bs=4M conv=fsync status=progress
+zstdcat artifacts/svc0-rpi5-svc0.img.zst | sudo dd of=/dev/sdX bs=4M conv=fsync status=progress
 ```
 
 ## 4. Headless First-Boot Provisioning
@@ -58,7 +59,7 @@ SVC0_WIFI_SSID="MyHomeWiFi" \
 SVC0_WIFI_PSK="MyPassphrase123" \
 SVC0_BLE_NAME="svc0-rpi5" \
 SVC0_FIRSTBOOT_SCRIPT="./examples/scripts/firstboot-rpi5.svc0" \
-  ./scripts/podman-run.sh just rpi5-image gemma4
+  ./scripts/podman-run.sh just rpi5-image svc0
 ```
 
 ### Option B: Edit `BOOTFS` Files After Flashing

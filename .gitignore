@@ -2,8 +2,8 @@
 /target/
 /target-*/
 /tests/prompt-eval-py/.venv/
-/tests/prompt-eval-py/__pycache__/
-/tests/prompt-eval-py/.pytest_cache/
+/tools/model-train/.venv/
+**/.pytest_cache/
 **/.adk/
 **/__pycache__/
 

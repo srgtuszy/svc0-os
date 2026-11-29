@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ARCH="${1:-x86_64}"
-PROFILE="${2:-tiny}"
+PROFILE="${2:-svc0}"
 REPO_ROOT="$(git -C "$(dirname "${BASH_SOURCE[0]}")/.." rev-parse --show-toplevel)"
 ARTIFACTS_DIR="$REPO_ROOT/artifacts"
 SSH_PORT="${SVC0_SSH_PORT:-2222}"

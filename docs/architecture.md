@@ -46,7 +46,8 @@ Run `!prove-noshell` at the prompt to verify that `/bin/sh` does not exist and t
 - Uses handwritten SIMD dot-product kernels for `Q4_0`, `Q8_0`, and `BF16`:
   - `x86_64`: AVX2 + FMA (`-C target-cpu=x86-64-v3`).
   - `aarch64`: NEON + `sdot` (`-C target-cpu=cortex-a76`).
-- Supports `FunctionGemma-270M` (`gemma3` architecture, `Q8_0`) and `Gemma 4 E2B` (`gemma4` architecture, `Q4_0` with lazy `mmap` PLE row lookup).
+- Supports the custom `svc0-110m-q8_0` specialist (`gemma3` architecture, `24,576`-token vocabulary, `svc0.agent_protocol = "compact_v1"`), stock `FunctionGemma-270M` (`Q8_0`), and `Gemma 4 E2B` (`gemma4` architecture, `Q4_0` with lazy `mmap` PLE row lookup).
+- For `svc0-110m-q8_0`, embeds `53` structural atomic syscall tokens (`get_memory_stats()`, `install_package(name="`, `reply()`) and injects `~60`-token ultra-compact Top-8 signatures.
 - For `Gemma 4 E2B`, reads only the single 5,040-byte `Q4_0` row per input token from `per_layer_token_embd.weight`. This keeps anonymous heap RAM low while page cache backs the 1.32 GB PLE table.
 - Read [gemma4-gguf-spec.md](./gemma4-gguf-spec.md) for full tensor shapes and forward-pass equations.
 

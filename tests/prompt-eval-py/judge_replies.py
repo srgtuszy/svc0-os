@@ -89,7 +89,11 @@ def judge_with_strata(
             {"role": "system", "content": RUBRIC_SYSTEM_PROMPT},
             {"role": "user", "content": item_payload},
         ],
-        extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+        extra_body={
+            "strata_checkpoint": False,
+            "cache_prompt": True,
+            "chat_template_kwargs": {"enable_thinking": False},
+        },
     )
     content = resp.choices[0].message.content or "{}"
     return _extract_json_obj(content)

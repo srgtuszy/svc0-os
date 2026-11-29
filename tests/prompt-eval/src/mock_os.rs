@@ -514,6 +514,34 @@ impl Default for SimState {
     }
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct WorldSeedOverride {
+    #[serde(default)]
+    pub extra_processes: Vec<ProcessSummary>,
+    #[serde(default)]
+    pub extra_packages: Vec<PackageSummary>,
+    #[serde(default)]
+    pub extra_services: Vec<ServiceSummary>,
+    #[serde(default)]
+    pub service_logs: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub files: BTreeMap<String, String>,
+    #[serde(default)]
+    pub sysctls: BTreeMap<String, String>,
+    #[serde(default)]
+    pub governor: Option<String>,
+    #[serde(default)]
+    pub eth0_up: Option<bool>,
+    #[serde(default)]
+    pub wifi_connected: Option<bool>,
+    #[serde(default)]
+    pub wifi_ssid: Option<String>,
+    #[serde(default)]
+    pub ble_powered: Option<bool>,
+    #[serde(default)]
+    pub ble_bonds: Vec<String>,
+}
+
 pub struct ScenarioMockExecutor {
     state: Mutex<SimState>,
     records: Mutex<Vec<ExecutedCallRecord>>,
@@ -536,6 +564,66 @@ impl ScenarioMockExecutor {
     pub fn reset(&self) {
         *self.state.lock().unwrap() = SimState::default();
         self.records.lock().unwrap().clear();
+    }
+
+    pub fn apply_world_seed(&self, seed: &WorldSeedOverride) {
+        let mut st = self.state.lock().unwrap();
+        for proc_row in &seed.extra_processes {
+            st.processes.retain(|p| p.pid != proc_row.pid);
+            st.processes.push(proc_row.clone());
+        }
+        st.processes.sort_by(|a, b| b.rss_kib.cmp(&a.rss_kib));
+
+        for pkg in &seed.extra_packages {
+            if let Some(ex) = st.packages.iter_mut().find(|p| p.name == pkg.name) {
+                *ex = pkg.clone();
+            } else {
+                st.packages.push(pkg.clone());
+            }
+        }
+        for svc in &seed.extra_services {
+            if let Some(ex) = st.services.iter_mut().find(|s| s.name == svc.name) {
+                *ex = svc.clone();
+            } else {
+                st.services.push(svc.clone());
+            }
+        }
+        for (svc_name, lines) in &seed.service_logs {
+            st.service_logs.insert(svc_name.clone(), lines.clone());
+        }
+        for (path, content) in &seed.files {
+            st.files.insert(path.clone(), content.clone());
+        }
+        for (k, v) in &seed.sysctls {
+            st.sysctls.insert(k.clone(), v.clone());
+        }
+        if let Some(gov) = &seed.governor {
+            st.governor = gov.clone();
+        }
+        if let Some(up) = seed.eth0_up {
+            if let Some(link) = st.links.iter_mut().find(|l| l.name == "eth0") {
+                link.is_up = up;
+            }
+        }
+        if let Some(conn) = seed.wifi_connected {
+            st.wifi_status.connected = conn;
+            if !conn {
+                st.wifi_status.ssid = None;
+            }
+        }
+        if let Some(ssid) = &seed.wifi_ssid {
+            st.wifi_status.connected = true;
+            st.wifi_status.ssid = Some(ssid.clone());
+        }
+        if let Some(bp) = seed.ble_powered {
+            st.ble.powered = bp;
+        }
+        for addr in &seed.ble_bonds {
+            st.ble.bonds.insert(
+                addr.to_ascii_uppercase(),
+                (BleAddrType::Public, BleSecurityLevel::Medium),
+            );
+        }
     }
 
     pub fn drain_records(&self) -> Vec<ExecutedCallRecord> {

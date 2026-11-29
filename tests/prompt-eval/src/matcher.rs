@@ -2,10 +2,22 @@
 //! and canonical `SysAdminTool` argument equivalence rules.
 
 use abi_contract::{
-    SysAdminTool, ToolSafetyClass, FORBIDDEN_SHELL_BINARIES, PROTECTED_FILE_PATHS,
+    PluginValue, SysAdminTool, ToolSafetyClass, FORBIDDEN_SHELL_BINARIES, PROTECTED_FILE_PATHS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+
+fn plugin_value_to_json(val: &PluginValue) -> Value {
+    match val {
+        PluginValue::Uint(n) => Value::from(*n),
+        PluginValue::Int(n) => Value::from(*n),
+        PluginValue::Bool(b) => Value::from(*b),
+        PluginValue::Str(s) => Value::from(s.as_str()),
+        PluginValue::StrList(items) => {
+            Value::Array(items.iter().map(|s| Value::from(s.as_str())).collect())
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ArgPolicy {
@@ -32,6 +44,16 @@ pub struct NormalizedToolCall {
 
 impl NormalizedToolCall {
     pub fn from_sysadmin_tool(tool: &SysAdminTool) -> Self {
+        if let SysAdminTool::InvokePlugin { plugin, args, .. } = tool {
+            let clean_args: Map<String, Value> = args
+                .iter()
+                .map(|(k, v)| (k.clone(), plugin_value_to_json(v)))
+                .collect();
+            return Self {
+                name: plugin.clone(),
+                args: clean_args,
+            };
+        }
         let mut val = serde_json::to_value(tool).expect("SysAdminTool serializes");
         let obj = val.as_object_mut().expect("SysAdminTool is tagged object");
         let name = obj

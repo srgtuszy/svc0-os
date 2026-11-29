@@ -6,7 +6,7 @@
 #   p3: svc0-data   (writable ext4, 0x83)     — OverlayFS pre-seeded with Alpine wpa_supplicant + iw + wireless-regdb
 set -euo pipefail
 
-PROFILE="${1:-gemma3-1b}"
+PROFILE="${1:-svc0}"
 MODE="${2:-hw}" # "hw" (requires rpi5 Image+DTBs + seeds Wi-Fi APKs) or "--synthetic-boot-check"
 
 REPO_ROOT="$(git -C "$(dirname "${BASH_SOURCE[0]}")/.." rev-parse --show-toplevel)"

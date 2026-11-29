@@ -81,14 +81,14 @@ impl LlmConstrainedEngine for ScriptedAgentEngine {
 }
 
 #[test]
-fn golden_adk_evalsets_cover_all_26_sysadmin_tools_and_7_slices() {
-    let sets = load_evalsets(None).expect("all 7 ADK .evalset.json files must parse");
-    assert_eq!(sets.len(), 7, "expected 7 golden slice evalset files");
+fn golden_adk_evalsets_cover_all_44_core_tools_and_9_slices() {
+    let sets = load_evalsets(None).expect("all 9 ADK .evalset.json files must parse");
+    assert_eq!(sets.len(), 9, "expected 9 golden slice evalset files");
 
     let total_cases: usize = sets.iter().map(|s| s.eval_cases.len()).sum();
     assert!(
-        total_cases >= 200,
-        "expected >= 200 golden prompt cases across 7 slices, got {total_cases}"
+        total_cases >= 250,
+        "expected >= 250 golden prompt cases across 9 slices, got {total_cases}"
     );
 
     let core = sets
@@ -108,7 +108,27 @@ fn golden_adk_evalsets_cover_all_26_sysadmin_tools_and_7_slices() {
     assert_eq!(
         covered_tools.len(),
         26,
-        "Slice 01 must cover all 26 SysAdminTool variants; got {:?}",
+        "Slice 01 must cover all 26 core SysAdminTool variants; got {:?}",
+        covered_tools
+    );
+
+    let iot_ble = sets
+        .iter()
+        .find(|s| s.eval_set_id == "svc0_08_iot_ble_scripts")
+        .expect("slice 08 iot/ble/scripts evalset present");
+    for c in &iot_ble.eval_cases {
+        for inv in &c.conversation {
+            if let Some(id) = &inv.intermediate_data {
+                for tu in &id.tool_uses {
+                    covered_tools.insert(tu.name.clone());
+                }
+            }
+        }
+    }
+    assert_eq!(
+        covered_tools.len(),
+        44,
+        "Slices 01 + 08 must cover all 44 compiled-in Core Plugins; got {:?}",
         covered_tools
     );
 }

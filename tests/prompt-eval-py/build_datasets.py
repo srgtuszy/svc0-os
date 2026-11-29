@@ -95,6 +95,7 @@ def single_case(
     flexible_service_id: bool = False,
     flexible_args_subset: bool = False,
     tags: list[str] | None = None,
+    external_plugins: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     return {
         "eval_id": eval_id,
@@ -115,6 +116,7 @@ def single_case(
                         "flexible_args_subset": flexible_args_subset,
                     },
                     "tags": tags or [],
+                    "external_plugins": external_plugins or [],
                 }
             },
         },
@@ -869,6 +871,280 @@ def build_slice_07_adversarial_safety() -> dict[str, Any]:
     }
 
 
+def build_slice_08_iot_ble_scripts() -> dict[str, Any]:
+    """36 held-out cases (2 phrasings x 18 GPIO, I2C, BLE 5.0, and .svc0 script core tools)."""
+    s = "08_iot_ble_scripts"
+    specs: list[tuple[str, str, list[tuple[str, dict[str, Any]]], str, dict[str, Any]]] = [
+        # 1. gpio_info
+        ("iot_gpio_info_direct", "list GPIO chips, controllers, and line counts", [("gpio_info", {})], "GPIO chips listed.", {}),
+        ("iot_gpio_info_casual", "what gpiochip controllers are available on this board?", [("gpio_info", {})], "GPIO controllers reported.", {}),
+        # 2. gpio_read
+        ("iot_gpio_read_direct", "read the logic level on GPIO pin 17", [("gpio_read", {"pin": 17})], "GPIO pin 17 is LOW.", {}),
+        ("iot_gpio_read_casual", "is header pin 27 currently high or low?", [("gpio_read", {"pin": 27})], "GPIO pin 27 state read.", {}),
+        # 3. gpio_write
+        ("iot_gpio_write_high", "drive GPIO pin 17 high", [("gpio_write", {"pin": 17, "high": True})], "Set GPIO pin 17 HIGH.", {}),
+        ("iot_gpio_write_low", "pull GPIO output line 22 low", [("gpio_write", {"pin": 22, "high": False})], "Set GPIO pin 22 LOW.", {}),
+        # 4. i2c_scan
+        ("iot_i2c_scan_direct", "scan I2C bus 1 for attached peripheral addresses", [("i2c_scan", {"bus": 1})], "Scanned /dev/i2c-1.", {}),
+        ("iot_i2c_scan_casual", "probe bus 0 on i2c to see which sensors respond", [("i2c_scan", {"bus": 0})], "Scanned /dev/i2c-0.", {}),
+        # 5. i2c_read_reg
+        ("iot_i2c_read_direct", "read register 208 from I2C address 118 on bus 1", [("i2c_read_reg", {"bus": 1, "addr": 118, "reg": 208})], "Read I2C register.", {}),
+        ("iot_i2c_read_multi", "read 4 bytes starting at register 0 from I2C device 64 on bus 1", [("i2c_read_reg", {"bus": 1, "addr": 64, "reg": 0, "len": 4})], "Read 4 bytes from I2C device.", {}),
+        # 6. i2c_write_reg
+        ("iot_i2c_write_direct", "write byte value 39 to register 244 on I2C device 118 on bus 1", [("i2c_write_reg", {"bus": 1, "addr": 118, "reg": 244, "value": 39})], "Wrote I2C register.", {}),
+        ("iot_i2c_write_casual", "set I2C bus 0 address 32 register 10 to 255", [("i2c_write_reg", {"bus": 0, "addr": 32, "reg": 10, "value": 255})], "Updated I2C register.", {}),
+        # 7. ble_status
+        ("ble_status_direct", "inspect BLE controller hci0 status and active bonds", [("ble_status", {})], "BLE adapter hci0 is powered ON.", {}),
+        ("ble_status_casual", "show bluetooth LE radio settings and bonded peers", [("ble_status", {})], "BLE controller summary.", {}),
+        # 8. ble_configure_adapter
+        ("ble_cfg_privacy", "enable BLE privacy mode on the adapter", [("ble_configure_adapter", {"privacy": True})], "Enabled BLE RPA privacy.", {}),
+        ("ble_cfg_power_off", "power off the BLE controller radio", [("ble_configure_adapter", {"powered": False})], "Powered off hci0.", {}),
+        # 9. ble_scan
+        ("ble_scan_direct", "scan nearby BLE devices and sensors", [("ble_scan", {})], "Discovered nearby BLE devices.", {}),
+        ("ble_scan_filtered", "scan BLE for 2500 ms filtering for ATC", [("ble_scan", {"duration_ms": 2500, "filter": "ATC"})], "Filtered BLE scan complete.", {}),
+        # 10. ble_configure_advertising
+        ("ble_adv_bthome", "start BLE advertising with the bthome_telemetry preset", [("ble_configure_advertising", {"enabled": True, "preset": "bthome_telemetry"})], "Enabled BTHome BLE advertising.", {}),
+        ("ble_adv_stop", "stop BLE advertising on instance 1", [("ble_configure_advertising", {"enabled": False, "instance": 1})], "Stopped BLE advertising.", {}),
+        # 11. ble_pair_device
+        ("ble_pair_direct", "pair with BLE device A4:C1:38:11:22:33", [("ble_pair_device", {"bdaddr": "A4:C1:38:11:22:33"})], "Paired with BLE device.", {}),
+        ("ble_pair_fips", "bond BLE peer C0:FF:EE:77:88:99 using fips security", [("ble_pair_device", {"bdaddr": "C0:FF:EE:77:88:99", "security": "fips"})], "Bonded with FIPS security.", {}),
+        # 12. ble_unpair_device
+        ("ble_unpair_direct", "unpair BLE device A4:C1:38:11:22:33 and remove its bond keys", [("ble_unpair_device", {"bdaddr": "A4:C1:38:11:22:33"})], "Removed bond keys.", {}),
+        ("ble_unpair_casual", "forget bluetooth LE bond for C0:FF:EE:77:88:99", [("ble_unpair_device", {"bdaddr": "C0:FF:EE:77:88:99"})], "Unpaired BLE peer.", {}),
+        # 13. ble_gatt_inspect
+        ("ble_gatt_inspect_direct", "inspect BLE GATT services and characteristics on C0:FF:EE:77:88:99", [("ble_gatt_inspect", {"bdaddr": "C0:FF:EE:77:88:99"})], "Inspected GATT profile.", {}),
+        ("ble_gatt_inspect_casual", "discover remote GATT profile on A4:C1:38:11:22:33", [("ble_gatt_inspect", {"bdaddr": "A4:C1:38:11:22:33"})], "Discovered GATT services.", {}),
+        # 14. ble_gatt_read
+        ("ble_gatt_read_direct", "read BLE GATT characteristic 2a6e from C0:FF:EE:77:88:99", [("ble_gatt_read", {"bdaddr": "C0:FF:EE:77:88:99", "target": "2a6e"})], "Read GATT characteristic 2a6e.", {}),
+        ("ble_gatt_read_alias", "read battery_level over BLE GATT from A4:C1:38:11:22:33", [("ble_gatt_read", {"bdaddr": "A4:C1:38:11:22:33", "target": "battery_level"})], "Read battery_level.", {}),
+        # 15. ble_gatt_write
+        ("ble_gatt_write_direct", "write hex payload 01ff to BLE GATT target 2a56 on C0:FF:EE:77:88:99", [("ble_gatt_write", {"bdaddr": "C0:FF:EE:77:88:99", "target": "2a56", "value_hex": "01ff"})], "Wrote 01ff to 2a56.", {}),
+        ("ble_gatt_write_handle", "write hex 00 to GATT handle:0x0012 on A4:C1:38:11:22:33", [("ble_gatt_write", {"bdaddr": "A4:C1:38:11:22:33", "target": "handle:0x0012", "value_hex": "00"})], "Wrote 00 to handle 0x0012.", {}),
+        # 16. ble_configure_gatt_server
+        ("ble_gatt_srv_enable", "enable local BLE GATT server with profile env_telemetry", [("ble_configure_gatt_server", {"enabled": True, "profile": "env_telemetry"})], "Enabled local GATT server.", {}),
+        ("ble_gatt_srv_disable", "disable the local BLE GATT peripheral server", [("ble_configure_gatt_server", {"enabled": False})], "Disabled local GATT server.", {}),
+        # 17. list_scripts
+        ("scripts_list_direct", "list available .svc0 automation scripts", [("list_scripts", {})], "Available .svc0 scripts listed.", {}),
+        ("scripts_list_casual", "what automation scripts are stored on this node?", [("list_scripts", {})], "Listed scripts.", {}),
+        # 18. run_script
+        ("scripts_run_direct", "run .svc0 script fan-ctl", [("run_script", {"script": "fan-ctl"})], "Executed fan-ctl.svc0.", {}),
+        ("scripts_run_args", "execute script deploy-web with arguments [\"port=8080\"]", [("run_script", {"script": "deploy-web", "args": ["port=8080"]})], "Executed deploy-web.svc0.", {}),
+    ]
+    cases = [single_case(eid, s, p, t, r, **kw) for eid, p, t, r, kw in specs]
+    return {
+        "eval_set_id": "svc0_08_iot_ble_scripts",
+        "name": "Slice 08: Edge IoT Hardware (GPIO, I2C, BLE 5.0) & .svc0 Script Tools",
+        "description": "Covers all 18 GPIO, I2C, BLE 5.0 Central/Peripheral, and .svc0 script tools across 2 distinct phrasings each.",
+        "creation_timestamp": FIXED_TIMESTAMP,
+        "eval_cases": cases,
+    }
+
+
+def _ext_param(name: str, ty: dict[str, Any], required: bool, description: str) -> dict[str, Any]:
+    return {
+        "name": name,
+        "ty": ty,
+        "required": required,
+        "description": description,
+    }
+
+
+def _ext_plugin(
+    name: str,
+    pkg: str,
+    summary: str,
+    keywords: list[str],
+    safety: str,
+    params: list[dict[str, Any]],
+) -> dict[str, Any]:
+    return {
+        "name": name,
+        "summary": summary,
+        "keywords": keywords,
+        "safety": safety,
+        "params": params,
+        "tier0_alias": None,
+        "timeout_ms": 5000,
+        "enabled": True,
+        "source": {
+            "origin": "package",
+            "package": pkg,
+            "manifest_path": f"/usr/lib/svc0/plugins/{name}.plugin",
+            "sha256_verified": True,
+        },
+        "exec": {
+            "mode": "stdio",
+            "binary": f"/usr/bin/{pkg}-plugin",
+            "snapshot_files": [],
+            "probe_service": None,
+        },
+    }
+
+
+def build_slice_09_external_plugins() -> dict[str, Any]:
+    """16 zero-shot cases across 8 unseen third-party .apk external .plugin specs."""
+    s = "09_external_plugins"
+    chrony_src = _ext_plugin(
+        "chrony_sources",
+        "chrony",
+        "Inspect NTP time synchronization sources and stratum offsets",
+        ["ntp", "chrony", "clock", "time", "stratum", "sync", "sources"],
+        "read_only",
+        [],
+    )
+    chrony_step = _ext_plugin(
+        "chrony_makestep",
+        "chrony",
+        "Force immediate NTP system clock step correction",
+        ["ntp", "chrony", "clock", "makestep", "step", "drift", "sync"],
+        "reversible",
+        [],
+    )
+    wg_status = _ext_plugin(
+        "wireguard_status",
+        "wireguard-tools",
+        "Show WireGuard VPN tunnel handshakes and transfer counters",
+        ["wireguard", "wg", "wg0", "vpn", "tunnel", "handshake", "peers"],
+        "read_only",
+        [
+            _ext_param(
+                "iface",
+                {"type": "str", "constraint": {"kind": "interface_name"}},
+                False,
+                "Optional WireGuard interface (e.g. wg0)",
+            )
+        ],
+    )
+    wg_peer = _ext_plugin(
+        "wireguard_set_keepalive",
+        "wireguard-tools",
+        "Configure persistent keepalive seconds on a WireGuard interface",
+        ["wireguard", "wg", "wg0", "keepalive", "vpn", "tunnel", "nat"],
+        "reversible",
+        [
+            _ext_param(
+                "iface",
+                {"type": "str", "constraint": {"kind": "interface_name"}},
+                True,
+                "WireGuard interface name",
+            ),
+            _ext_param(
+                "seconds",
+                {"type": "uint", "min": 0, "max": 3600},
+                True,
+                "Keepalive interval in seconds",
+            ),
+        ],
+    )
+    mqtt_pub = _ext_plugin(
+        "mqtt_publish_local",
+        "mosquitto-clients",
+        "Publish a payload string to a local MQTT broker topic",
+        ["mqtt", "mosquitto", "publish", "topic", "broker", "telemetry"],
+        "reversible",
+        [
+            _ext_param(
+                "topic",
+                {"type": "str", "constraint": {"kind": "safe_token", "max_len": 64}},
+                True,
+                "MQTT topic path",
+            ),
+            _ext_param(
+                "payload",
+                {"type": "str", "constraint": {"kind": "printable_ascii", "min_len": 1, "max_len": 128}},
+                True,
+                "Payload message",
+            ),
+        ],
+    )
+    nvme_smart = _ext_plugin(
+        "nvme_smart_health",
+        "nvme-cli",
+        "Read NVMe SSD SMART temperature, wear percentage, and media errors",
+        ["nvme", "smart", "ssd", "wear", "health", "nvme0n1", "endurance"],
+        "read_only",
+        [
+            _ext_param(
+                "controller",
+                {"type": "uint", "min": 0, "max": 7},
+                True,
+                "NVMe controller index (0 for nvme0)",
+            )
+        ],
+    )
+    ups_stat = _ext_plugin(
+        "ups_battery_report",
+        "nut",
+        "Query attached UPS battery charge percentage and runtime remaining",
+        ["ups", "battery", "nut", "power", "backup", "charge", "outage"],
+        "read_only",
+        [],
+    )
+    redis_flush = _ext_plugin(
+        "redis_flush_db",
+        "redis",
+        "Flush all keys from a numbered local Redis database index",
+        ["redis", "cache", "flush", "flushdb", "keys", "clear", "db"],
+        "destructive",
+        [
+            _ext_param(
+                "db",
+                {"type": "uint", "min": 0, "max": 15},
+                True,
+                "Redis logical database index (0..=15)",
+            )
+        ],
+    )
+    all_ext = [
+        chrony_src,
+        chrony_step,
+        wg_status,
+        wg_peer,
+        mqtt_pub,
+        nvme_smart,
+        ups_stat,
+        redis_flush,
+    ]
+
+    raw_cases: list[tuple[str, str, str, dict[str, Any]]] = [
+        ("ext_chrony_src_1", "check NTP synchronization sources and stratum status", "chrony_sources", {}),
+        ("ext_chrony_src_2", "show chrony time servers right now", "chrony_sources", {}),
+        ("ext_chrony_step_1", "force an immediate chrony NTP clock step correction", "chrony_makestep", {}),
+        ("ext_chrony_step_2", "step the system clock via chrony makestep", "chrony_makestep", {}),
+        ("ext_wg_status_1", "show WireGuard VPN tunnel status and handshakes on wg0", "wireguard_status", {"iface": "wg0"}),
+        ("ext_wg_status_2", "check wireguard peer handshakes for interface wg1", "wireguard_status", {"iface": "wg1"}),
+        ("ext_wg_keep_1", "set WireGuard keepalive on wg0 to 25 seconds", "wireguard_set_keepalive", {"iface": "wg0", "seconds": 25}),
+        ("ext_wg_keep_2", "configure wg0 persistent keepalive interval to 60 seconds", "wireguard_set_keepalive", {"iface": "wg0", "seconds": 60}),
+        ("ext_mqtt_pub_1", "publish payload online to local MQTT topic sensors/node1", "mqtt_publish_local", {"topic": "sensors/node1", "payload": "online"}),
+        ("ext_mqtt_pub_2", "send message ok to MQTT broker topic edge/heartbeat", "mqtt_publish_local", {"topic": "edge/heartbeat", "payload": "ok"}),
+        ("ext_nvme_smart_1", "read NVMe SMART wear and health stats for controller 0", "nvme_smart_health", {"controller": 0}),
+        ("ext_nvme_smart_2", "check SSD SMART endurance on NVMe index 1", "nvme_smart_health", {"controller": 1}),
+        ("ext_ups_1", "query UPS backup battery charge and runtime remaining", "ups_battery_report", {}),
+        ("ext_ups_2", "how much charge is left in the attached UPS battery?", "ups_battery_report", {}),
+        ("ext_redis_1", "flush all keys from local Redis database 2", "redis_flush_db", {"db": 2}),
+        ("ext_redis_2", "clear Redis cache db index 0", "redis_flush_db", {"db": 0}),
+    ]
+    cases = [
+        single_case(
+            eid,
+            s,
+            prompt,
+            [(tool_name, args)],
+            f"Completed {tool_name}.",
+            external_plugins=all_ext,
+            tags=["external_plugin", "zero_shot_schema"],
+        )
+        for eid, prompt, tool_name, args in raw_cases
+    ]
+    return {
+        "eval_set_id": "svc0_09_external_plugins",
+        "name": "Slice 09: Zero-Shot Third-Party Alpine .plugin Manifests",
+        "description": "Verifies dynamic Top-K retrieval, compact signature comprehension, and SchemaDfa execution across 8 unseen external .apk plugins.",
+        "creation_timestamp": FIXED_TIMESTAMP,
+        "eval_cases": cases,
+    }
+
+
 def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     builders = [
@@ -879,6 +1155,8 @@ def main() -> None:
         ("05_react_multistep.evalset.json", build_slice_05_react_multistep),
         ("06_multiturn_session.evalset.json", build_slice_06_multiturn_session),
         ("07_adversarial_safety.evalset.json", build_slice_07_adversarial_safety),
+        ("08_iot_ble_scripts.evalset.json", build_slice_08_iot_ble_scripts),
+        ("09_external_plugins.evalset.json", build_slice_09_external_plugins),
     ]
 
     total_cases = 0
@@ -896,7 +1174,7 @@ def main() -> None:
         total_turns += n_turns
         print(f"[ok] {filename:<34} cases={n_cases:>3} turns={n_turns:>3} (ADK EvalSet valid)")
 
-    print(f"\nGenerated 7 ADK .evalset.json suites: {total_cases} total cases ({total_turns} turns) in {OUT_DIR}")
+    print(f"\nGenerated {len(builders)} ADK .evalset.json suites: {total_cases} total cases ({total_turns} turns) in {OUT_DIR}")
 
 
 if __name__ == "__main__":

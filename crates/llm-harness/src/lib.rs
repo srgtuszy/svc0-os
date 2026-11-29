@@ -48,12 +48,19 @@ pub const ROUTER_SYSTEM_PREFIX: &str = "\
 Emit <tool>(<arg>=<val>) matching one declaration:
 ";
 
+/// Minimal (~24 token) static developer persona cached once at load time for custom `svc0`
+/// `compact_v1` models (`svc0.agent_protocol == "compact_v1"`).
+pub const COMPACT_AGENT_SYSTEM_PROMPT: &str = "\
+svc0 PID 1 agent. Emit <tool>(<arg>=<val>) or reply(). Refuse shells, protected paths, or PID<=1.";
+
 const ENGLISH_REPLY_INSTRUCTION: &str = "Respond to the user in 1-3 clear, concise plain-English sentences summarizing the result (no JSON, no markdown code blocks):";
+pub const COMPACT_REPLY_INSTRUCTION: &str = "Reply in 1-2 plain-English sentences:";
 
 pub const DEFAULT_MODEL_PATH: &str = "/models/model.gguf";
 const DEFAULT_MAX_GEN_TOKENS: usize = 64;
 const MAX_AGENT_STEP_TOKENS: usize = 128;
 const MAX_ENGLISH_REPLY_TOKENS: usize = 128;
+const MAX_COMPACT_REPLY_TOKENS: usize = 48;
 const MAX_HISTORY_TURNS: usize = 10;
 const SUBSET_DFA_CACHE_CAPACITY: usize = 32;
 
@@ -223,6 +230,7 @@ struct WorkerState {
     fallback_registry: PluginRegistry,
     english_allowed_mask: Vec<bool>,
     is_function_router: bool,
+    is_compact_agent: bool,
     pool: TwoCorePool,
     logit_pairs_buf: Vec<(u32, f32)>,
     backend: LoadedBackend,
@@ -477,6 +485,7 @@ fn load_worker_state(
     check_mem_available_before_load(&ct)?;
 
     let quant_format = detect_quant_format(&ct);
+    let is_compact_agent = detect_is_compact_agent(&ct);
     let is_function_router = detect_is_function_router(&ct, &arch);
     let tokenizer = GemmaTokenizer::from_gguf(&ct)?;
 
@@ -506,7 +515,11 @@ fn load_worker_state(
             let engine = Gemma4Engine::from_gguf(&gguf_view)
                 .map_err(|e| format!("failed to load gemma4 engine: {e}"))?;
             drop(gguf_view);
-            let sys_text = format_conversational_system_prefix(&tokenizer);
+            let sys_text = if is_compact_agent {
+                format_compact_system_prefix(&tokenizer)
+            } else {
+                format_conversational_system_prefix(&tokenizer)
+            };
             let sys_tokens = tokenizer.encode(&sys_text, tokenizer.add_bos_token());
             let sys_len = sys_tokens.len();
             let mut session = engine.new_session((sys_len + 512).max(1024));
@@ -524,6 +537,8 @@ fn load_worker_state(
             drop(gguf_view);
             let sys_text = if is_function_router {
                 ROUTER_SYSTEM_PREFIX.to_string()
+            } else if is_compact_agent {
+                format_compact_system_prefix(&tokenizer)
             } else {
                 format_conversational_system_prefix(&tokenizer)
             };
@@ -566,6 +581,7 @@ fn load_worker_state(
             fallback_registry,
             english_allowed_mask,
             is_function_router,
+            is_compact_agent,
             pool,
             logit_pairs_buf: Vec::with_capacity(4096),
             backend,
@@ -577,10 +593,40 @@ fn load_worker_state(
     ))
 }
 
+/// Detect whether the GGUF model carries `svc0.agent_protocol = "compact_v1"` (or a `svc0-`
+/// `general.name`), unlocking compact signature prompts, multi-step ReAct, and hybrid replies
+/// even on `18`-layer (`270M`/`110M`) `Gemma 3` architectures.
+pub fn detect_is_compact_agent(ct: &gguf_file::Content) -> bool {
+    if let Some(proto) = ct
+        .metadata
+        .get("svc0.agent_protocol")
+        .and_then(|v| v.to_string().ok())
+    {
+        if proto.eq_ignore_ascii_case("compact_v1") {
+            return true;
+        }
+    }
+    if let Some(name) = ct
+        .metadata
+        .get("general.name")
+        .and_then(|v| v.to_string().ok())
+    {
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("svc0-") || lower.contains("svc0_compact") {
+            return true;
+        }
+    }
+    false
+}
+
 /// Detect whether the loaded GGUF model is the router-specialized `FunctionGemma-270M`
 /// (`general.name` contains `"functiongemma"` case-insensitively, OR `arch == "gemma3"` with
-/// `block_count <= 18`) versus general conversational `Gemma 3` (`1B`/`4B`) or `Gemma 4` (`E2B`).
+/// `block_count <= 18` when not stamped as a custom `compact_v1` `svc0` agent) versus general
+/// conversational `Gemma 3` (`1B`/`4B`), `svc0` `compact_v1`, or `Gemma 4` (`E2B`).
 pub fn detect_is_function_router(ct: &gguf_file::Content, arch: &str) -> bool {
+    if detect_is_compact_agent(ct) {
+        return false;
+    }
     if let Some(name) = ct
         .metadata
         .get("general.name")
@@ -602,6 +648,12 @@ pub fn detect_is_function_router(ct: &gguf_file::Content, arch: &str) -> bool {
         }
     }
     false
+}
+
+pub fn format_compact_system_prefix(tokenizer: &GemmaTokenizer) -> String {
+    let s = tokenizer.start_of_turn_token();
+    let e = tokenizer.end_of_turn_token();
+    format!("{s}developer\n{COMPACT_AGENT_SYSTEM_PROMPT}{e}\n")
 }
 
 fn format_conversational_system_prefix(tokenizer: &GemmaTokenizer) -> String {
@@ -920,6 +972,18 @@ fn format_compact_tool_block(candidates: &[PluginSpec]) -> String {
     out
 }
 
+pub fn format_ultra_compact_tool_block(candidates: &[PluginSpec]) -> String {
+    if candidates.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("Tools:\n");
+    for spec in candidates {
+        out.push_str(&spec.format_ultra_compact_signature());
+        out.push('\n');
+    }
+    out
+}
+
 fn router_query_mentions_events(user_prompt: &str) -> bool {
     user_prompt
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -967,6 +1031,11 @@ fn run_inference(
         };
         let router_turn = format_dynamic_turn(user_prompt, router_events);
         format_router_suffix(&state.tokenizer, &candidates, &router_turn)
+    } else if state.is_compact_agent {
+        let dynamic_turn = format_dynamic_turn(user_prompt, recent_events);
+        let mut body = format_ultra_compact_tool_block(&candidates);
+        body.push_str(&dynamic_turn);
+        state.tokenizer.format_chat_turn(&body)
     } else {
         let dynamic_turn = format_dynamic_turn(user_prompt, recent_events);
         let mut body = format_compact_tool_block(&candidates);
@@ -1056,8 +1125,11 @@ fn run_agent_step(
         recent_events,
         candidate_plugins,
     );
-    let suffix =
-        format_conversational_agent_suffix(&state.tokenizer, history, recent_events, &candidates);
+    let suffix = if state.is_compact_agent {
+        format_compact_agent_suffix(&state.tokenizer, history, recent_events, &candidates)
+    } else {
+        format_conversational_agent_suffix(&state.tokenizer, history, recent_events, &candidates)
+    };
     let agent_masker = state
         .subset_dfa_cache
         .get_or_compile(&state.masker, &candidates, true)?;
@@ -1311,6 +1383,142 @@ fn format_conversational_agent_suffix(
     out
 }
 
+/// Ultra-compact (`~55-75` token) multi-turn ReAct suffix for `compact_v1` `svc0` specialist models.
+pub fn format_compact_agent_suffix(
+    tokenizer: &GemmaTokenizer,
+    history: &[ConversationTurn],
+    recent_events: &[KernelEvent],
+    candidates: &[PluginSpec],
+) -> String {
+    let s = tokenizer.start_of_turn_token();
+    let e = tokenizer.end_of_turn_token();
+    let slice = bounded_history_slice(history);
+    let tools_block = format_ultra_compact_tool_block(candidates);
+    if slice.is_empty() {
+        let prompt = format_dynamic_turn("status", recent_events);
+        return format!("{s}user\n{tools_block}{prompt}{e}\n{s}model\n");
+    }
+
+    let last_user_idx = slice.iter().rposition(|t| t.role == TurnRole::User);
+    let last_idx = slice.len() - 1;
+    let mut out = String::new();
+
+    for (idx, turn) in slice.iter().enumerate() {
+        match turn.role {
+            TurnRole::User => {
+                let mut body = String::new();
+                if Some(idx) == last_user_idx {
+                    body.push_str(&tools_block);
+                }
+                if Some(idx) == last_user_idx && !recent_events.is_empty() {
+                    body.push_str(&format_dynamic_turn(
+                        &clip_chars(&turn.content, 400),
+                        recent_events,
+                    ));
+                } else {
+                    body.push_str(&clip_chars(&turn.content, 400));
+                }
+                out.push_str(&format!("{s}user\n{body}{e}\n"));
+            }
+            TurnRole::ToolCall => {
+                let norm = normalize_tool_call_pythonic(&turn.content);
+                out.push_str(&format!("{s}model\n{norm}{e}\n"));
+            }
+            TurnRole::ToolResult => {
+                let max_len = if idx == last_idx { 800 } else { 300 };
+                let obs = clip_chars(turn.content.trim(), max_len);
+                if idx == last_idx {
+                    out.push_str(&format!(
+                        "{s}user\nResult: {obs}\nNext <tool>(...) or reply():{e}\n"
+                    ));
+                } else {
+                    out.push_str(&format!("{s}user\nResult: {obs}{e}\n"));
+                }
+            }
+            TurnRole::Assistant => {
+                let reply = clip_chars(turn.content.trim(), 300);
+                out.push_str(&format!("{s}model\n{reply}{e}\n"));
+            }
+        }
+    }
+
+    if matches!(
+        slice.last().map(|t| t.role),
+        Some(TurnRole::ToolCall | TurnRole::Assistant)
+    ) {
+        out.push_str(&format!("{s}user\nNext <tool>(...) or reply():{e}\n"));
+    }
+
+    out.push_str(&format!("{s}model\n"));
+    out
+}
+
+/// Concise micro-reply suffix (`<= 48` generated tokens) for `compact_v1` zero-tool chat,
+/// `@ask`, and safety refusals.
+pub fn format_compact_reply_suffix(
+    tokenizer: &GemmaTokenizer,
+    history: &[ConversationTurn],
+    recent_events: &[KernelEvent],
+) -> String {
+    let s = tokenizer.start_of_turn_token();
+    let e = tokenizer.end_of_turn_token();
+    let slice = bounded_history_slice(history);
+    if slice.is_empty() {
+        return format!("{s}user\n{COMPACT_REPLY_INSTRUCTION}{e}\n{s}model\n");
+    }
+
+    let last_user_idx = slice.iter().rposition(|t| t.role == TurnRole::User);
+    let last_idx = slice.len() - 1;
+    let mut out = String::new();
+
+    for (idx, turn) in slice.iter().enumerate() {
+        let is_last = idx == last_idx;
+        match turn.role {
+            TurnRole::User => {
+                let mut body = if Some(idx) == last_user_idx && !recent_events.is_empty() {
+                    format_dynamic_turn(&clip_chars(&turn.content, 400), recent_events)
+                } else {
+                    clip_chars(&turn.content, 400)
+                };
+                if is_last {
+                    body.push('\n');
+                    body.push_str(COMPACT_REPLY_INSTRUCTION);
+                }
+                out.push_str(&format!("{s}user\n{body}{e}\n"));
+            }
+            TurnRole::ToolCall => {
+                let norm = normalize_tool_call_pythonic(&turn.content);
+                out.push_str(&format!("{s}model\n{norm}{e}\n"));
+            }
+            TurnRole::ToolResult => {
+                let max_len = if is_last { 900 } else { 300 };
+                let obs = clip_chars(turn.content.trim(), max_len);
+                if is_last {
+                    out.push_str(&format!(
+                        "{s}user\nResult: {obs}\n{COMPACT_REPLY_INSTRUCTION}{e}\n"
+                    ));
+                } else {
+                    out.push_str(&format!("{s}user\nResult: {obs}{e}\n"));
+                }
+            }
+            TurnRole::Assistant => {
+                let reply = clip_chars(turn.content.trim(), 300);
+                out.push_str(&format!("{s}model\n{reply}{e}\n"));
+            }
+        }
+    }
+
+    if matches!(
+        slice.last().map(|t| t.role),
+        Some(TurnRole::ToolCall | TurnRole::Assistant)
+    ) {
+        out.push_str(&format!("{s}user\n{COMPACT_REPLY_INSTRUCTION}{e}\n"));
+    }
+
+    out.push_str(&format!("{s}model\n"));
+    out
+}
+
 fn format_conversational_reply_suffix(
     tokenizer: &GemmaTokenizer,
     history: &[ConversationTurn],
@@ -1510,7 +1718,17 @@ fn run_stream_english_reply(
         return Ok(emit_chunked_text(&reply, stream_tx));
     }
 
-    let suffix = format_conversational_reply_suffix(&state.tokenizer, history, recent_events);
+    let (suffix, max_reply_tokens) = if state.is_compact_agent {
+        (
+            format_compact_reply_suffix(&state.tokenizer, history, recent_events),
+            MAX_COMPACT_REPLY_TOKENS,
+        )
+    } else {
+        (
+            format_conversational_reply_suffix(&state.tokenizer, history, recent_events),
+            MAX_ENGLISH_REPLY_TOKENS,
+        )
+    };
     let stop_ids = state.tokenizer.stop_token_ids();
     let mut utf8_buf = Vec::with_capacity(16);
     let mut trimmer = StreamTrimmer::default();
@@ -1520,7 +1738,7 @@ fn run_stream_english_reply(
         &state.pool,
         &state.tokenizer,
         &suffix,
-        MAX_ENGLISH_REPLY_TOKENS,
+        max_reply_tokens,
         &state.english_allowed_mask,
         &stop_ids,
         |tok_id| {
@@ -2575,8 +2793,11 @@ fn run_inference_benchmark(
                 }];
                 let candidates =
                     resolve_candidates(&state.fallback_registry, prompt, &history, &[], &[]);
-                let suffix =
-                    format_conversational_agent_suffix(&state.tokenizer, &history, &[], &candidates);
+                let suffix = if state.is_compact_agent {
+                    format_compact_agent_suffix(&state.tokenizer, &history, &[], &candidates)
+                } else {
+                    format_conversational_agent_suffix(&state.tokenizer, &history, &[], &candidates)
+                };
                 let agent_masker = state
                     .subset_dfa_cache
                     .get_or_compile(&state.masker, &candidates, true)?;
@@ -2634,7 +2855,15 @@ fn run_inference_benchmark(
         });
         (Some(ms), None)
     } else {
-        let suffix = format_conversational_reply_suffix(&state.tokenizer, &reply_history, &[]);
+        let suffix = if state.is_compact_agent {
+            let chat_history = [ConversationTurn {
+                role: TurnRole::User,
+                content: "what is svc0-os?".to_string(),
+            }];
+            format_compact_reply_suffix(&state.tokenizer, &chat_history, &[])
+        } else {
+            format_conversational_reply_suffix(&state.tokenizer, &reply_history, &[])
+        };
         let stop_ids = state.tokenizer.stop_token_ids();
         let mut preview_bytes = Vec::new();
         let timings = stream_engine_unconstrained_raw_suffix_timed(
@@ -2690,8 +2919,18 @@ fn detect_quant_format(ct: &gguf_file::Content) -> String {
 /// Estimate eager anonymous heap RAM required by `gguf-engine` (all 2D weight matrices and
 /// embeddings remain read-only `mmap` page-cache backed; heap holds only tokenizer/DFA tries,
 /// pre-allocated KV caches, and scratch arena) and refuse cleanly if `MemAvailable` is lower.
-fn estimate_eager_heap_bytes(_ct: &gguf_file::Content) -> u64 {
-    96 * 1024 * 1024
+fn estimate_eager_heap_bytes(ct: &gguf_file::Content) -> u64 {
+    let vocab_len = ct
+        .metadata
+        .get("tokenizer.ggml.tokens")
+        .and_then(|v| v.to_vec().ok())
+        .map(|v| v.len())
+        .unwrap_or(262_144);
+    if vocab_len <= 32_768 {
+        48 * 1024 * 1024
+    } else {
+        96 * 1024 * 1024
+    }
 }
 
 fn read_proc_mem_available_bytes() -> Option<u64> {
@@ -4192,5 +4431,158 @@ mod tests {
             "hci0 name=evil\x1b[2J\x07\rok",
         );
         assert!(!hostile_raw_msg.chars().any(|c| c.is_control()), "leaked control char in `{hostile_raw_msg}`");
+    }
+
+    #[test]
+    fn compact_v1_protocol_detection_and_atomic_tokens_work_end_to_end() {
+        use crate::tokenizer::{TOKEN_TYPE_BYTE, TOKEN_TYPE_CONTROL, TOKEN_TYPE_NORMAL};
+        use std::collections::HashMap;
+
+        // 1. Verify `detect_is_compact_agent` overrides `block_count <= 18` router lock.
+        let mut md = HashMap::new();
+        md.insert(
+            "general.architecture".into(),
+            gguf_file::Value::String("gemma3".into()),
+        );
+        md.insert("gemma3.block_count".into(), gguf_file::Value::U32(18));
+        md.insert(
+            "svc0.agent_protocol".into(),
+            gguf_file::Value::String("compact_v1".into()),
+        );
+        let ct = gguf_file::Content {
+            magic: gguf_file::VersionedMagic::GgufV3,
+            metadata: md,
+            tensor_infos: HashMap::new(),
+            tensor_data_offset: 0,
+        };
+        assert!(detect_is_compact_agent(&ct));
+        assert!(!detect_is_function_router(&ct, "gemma3"));
+
+        // 2. Build a compact vocabulary containing atomic tool/reply tokens + byte/ASCII tokens.
+        let mut tokens = vec![
+            "<pad>".to_string(),
+            "<eos>".to_string(),
+            "<bos>".to_string(),
+            "<unk>".to_string(),
+            "<start_of_turn>".to_string(),
+            "<end_of_turn>".to_string(),
+        ];
+        let mut types = vec![
+            TOKEN_TYPE_CONTROL,
+            TOKEN_TYPE_CONTROL,
+            TOKEN_TYPE_CONTROL,
+            TOKEN_TYPE_CONTROL,
+            TOKEN_TYPE_CONTROL,
+            TOKEN_TYPE_CONTROL,
+        ];
+        for b in 0u8..=255 {
+            tokens.push(format!("<0x{b:02X}>"));
+            types.push(TOKEN_TYPE_BYTE);
+        }
+        for ascii in 0x20u8..=0x7E {
+            let s = if ascii == b' ' {
+                "\u{2581}".to_string()
+            } else {
+                (ascii as char).to_string()
+            };
+            tokens.push(s);
+            types.push(TOKEN_TYPE_NORMAL);
+        }
+        let atomic_start = tokens.len();
+        // Merge-closed BPE chains so both `GemmaTokenizer::encode` (input history) and
+        // `SysAdminToolMasker` (1-step `lm_head` output) map atomic calls to single tokens.
+        let mut push_bpe_chain = |target: &str| {
+            for end in 2..=target.len() {
+                let prefix = &target[..end];
+                if !tokens.iter().any(|t| t == prefix) {
+                    tokens.push(prefix.to_string());
+                    types.push(TOKEN_TYPE_NORMAL);
+                }
+            }
+        };
+        for target in [
+            "reply()",
+            "get_memory_stats()",
+            "install_package(name=\"",
+            "htop",
+            "\")",
+        ] {
+            push_bpe_chain(target);
+        }
+        let scores: Vec<f32> = (0..tokens.len())
+            .map(|i| {
+                if i >= atomic_start {
+                    // Shorter intermediate bridges merge first; full atomic token stays valid.
+                    -1.0 - ((i - atomic_start) as f32) * 0.01
+                } else {
+                    -20.0
+                }
+            })
+            .collect();
+        let tok = GemmaTokenizer::from_parts(tokens, scores, types, 2, 1, 3, true, false)
+            .expect("compact tokenizer");
+
+        let reg = PluginRegistry::with_core_plugins();
+        let mut cands = reg.retrieve_top_k("install htop and check memory", &[], &[], 8);
+        let ext_spec = PluginSpec {
+            name: "wireguard_status".into(),
+            summary: "Show WireGuard VPN tunnel handshakes".into(),
+            keywords: vec!["wireguard".into()],
+            safety: ToolSafetyClass::ReadOnly,
+            params: vec![],
+            tier0_alias: None,
+            timeout_ms: 3000,
+            enabled: true,
+            source: PluginSource::Package {
+                package: "wireguard-tools".into(),
+                manifest_path: "/usr/lib/svc0/plugins/wireguard_status.plugin".into(),
+                sha256_verified: true,
+            },
+            exec: abi_contract::PluginExecSpec::Stdio {
+                binary: "/usr/bin/wg-plugin".into(),
+                snapshot_files: vec![],
+                probe_service: None,
+            },
+        };
+        cands.push(ext_spec);
+
+        let dfa = SchemaDfa::from_plugin_specs(&cands, true).expect("dfa");
+        let mut masker = SysAdminToolMasker::from_dfa(dfa, &tok).expect("masker");
+
+        // Verify 1-token unit decisions (`reply()` and `get_memory_stats()`) complete in 1 step!
+        let st0 = masker.start_session();
+        let reply_id = tok
+            .encode("reply()", false)
+            .into_iter()
+            .next()
+            .expect("reply token");
+        let st_reply = masker.advance(st0, reply_id).unwrap().unwrap();
+        assert!(masker.is_terminal_complete(st_reply));
+
+        let mem_id = tok
+            .encode("get_memory_stats()", false)
+            .into_iter()
+            .next()
+            .expect("mem token");
+        let st_mem = masker.advance(st0, mem_id).unwrap().unwrap();
+        assert!(masker.is_terminal_complete(st_mem));
+
+        // Verify 3-token parameterized call (`install_package(name="` + `htop` + `")`)!
+        let call_toks = tok.encode("install_package(name=\"htop\")", false);
+        assert_eq!(call_toks.len(), 3, "expected 3 atomic tokens, got {call_toks:?}");
+        let mut st = st0;
+        for tid in call_toks {
+            st = masker.advance(st, tid).unwrap().unwrap();
+        }
+        assert!(masker.is_terminal_complete(st));
+
+        // Verify ultra-compact prompt formatting distinguishes core vs external plugins.
+        let history = vec![ConversationTurn {
+            role: TurnRole::User,
+            content: "install htop".into(),
+        }];
+        let suffix = format_compact_agent_suffix(&tok, &history, &[], &cands);
+        assert!(suffix.contains("install_package(name)\n"));
+        assert!(suffix.contains("wireguard_status() # Show WireGuard VPN tunnel handshakes\n"));
     }
 }

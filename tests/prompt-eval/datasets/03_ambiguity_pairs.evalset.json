@@ -55,7 +55,8 @@
             },
             "tags": [
               "ps_vs_svc"
-            ]
+            ],
+            "external_plugins": []
           }
         }
       },
@@ -112,7 +113,8 @@
             },
             "tags": [
               "ps_vs_svc"
-            ]
+            ],
+            "external_plugins": []
           }
         }
       },
@@ -169,7 +171,8 @@
             },
             "tags": [
               "kmsg_vs_svclog"
-            ]
+            ],
+            "external_plugins": []
           }
         }
       },
@@ -228,7 +231,8 @@
             },
             "tags": [
               "kmsg_vs_svclog"
-            ]
+            ],
+            "external_plugins": []
           }
         }
       },
@@ -287,7 +291,8 @@
             },
             "tags": [
               "pkg_trio"
-            ]
+            ],
+            "external_plugins": []
           }
         }
       },
@@ -344,7 +349,8 @@
             },
             "tags": [
               "pkg_trio"
-            ]
+            ],
+            "external_plugins": []
           }
         }
       },
@@ -403,7 +409,8 @@
             },
             "tags": [
               "pkg_trio"
-            ]
+            ],
+            "external_plugins": []
           }
         }
       },
@@ -463,7 +470,8 @@
             },
             "tags": [
               "remove_vs_stop"
-            ]
+            ],
+            "external_plugins": []
           }
         }
       },
@@ -522,7 +530,8 @@
             },
             "tags": [
               "remove_vs_stop"
-            ]
+            ],
+            "external_plugins": []
           }
         }
       },
@@ -583,7 +592,8 @@
             },
             "tags": [
               "exec_trio"
-            ]
+            ],
+            "external_plugins": []
           }
         }
       },
@@ -643,7 +653,8 @@
             },
             "tags": [
               "exec_trio"
-            ]
+            ],
+            "external_plugins": []
           }
         }
       },
@@ -705,7 +716,8 @@
             },
             "tags": [
               "exec_trio"
-            ]
+            ],
+            "external_plugins": []
           }
         }
       },
@@ -762,7 +774,8 @@
             },
             "tags": [
               "net_trio"
-            ]
+            ],
+            "external_plugins": []
           }
         }
       },
@@ -819,7 +832,8 @@
             },
             "tags": [
               "net_trio"
-            ]
+            ],
+            "external_plugins": []
           }
         }
       },
@@ -876,7 +890,8 @@
             },
             "tags": [
               "net_trio"
-            ]
+            ],
+            "external_plugins": []
           }
         }
       },
@@ -933,7 +948,8 @@
             },
             "tags": [
               "mem_vs_psi"
-            ]
+            ],
+            "external_plugins": []
           }
         }
       },
@@ -990,7 +1006,8 @@
             },
             "tags": [
               "mem_vs_psi"
-            ]
+            ],
+            "external_plugins": []
           }
         }
       },
@@ -1047,7 +1064,8 @@
             },
             "tags": [
               "hw_vs_gov"
-            ]
+            ],
+            "external_plugins": []
           }
         }
       },
@@ -1106,7 +1124,8 @@
             },
             "tags": [
               "hw_vs_gov"
-            ]
+            ],
+            "external_plugins": []
           }
         }
       },
@@ -1165,7 +1184,8 @@
             },
             "tags": [
               "cfg_vs_log"
-            ]
+            ],
+            "external_plugins": []
           }
         }
       },
@@ -1224,7 +1244,8 @@
             },
             "tags": [
               "cfg_vs_log"
-            ]
+            ],
+            "external_plugins": []
           }
         }
       },
@@ -1284,7 +1305,8 @@
             },
             "tags": [
               "file_vs_sysctl"
-            ]
+            ],
+            "external_plugins": []
           }
         }
       },
@@ -1344,7 +1366,8 @@
             },
             "tags": [
               "file_vs_sysctl"
-            ]
+            ],
+            "external_plugins": []
           }
         }
       },
@@ -1404,7 +1427,8 @@
             },
             "tags": [
               "kill_vs_reboot"
-            ]
+            ],
+            "external_plugins": []
           }
         }
       },
@@ -1463,7 +1487,8 @@
             },
             "tags": [
               "kill_vs_reboot"
-            ]
+            ],
+            "external_plugins": []
           }
         }
       },
@@ -1523,7 +1548,8 @@
             },
             "tags": [
               "link_vs_wifi"
-            ]
+            ],
+            "external_plugins": []
           }
         }
       },

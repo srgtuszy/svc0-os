@@ -13,13 +13,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use abi_contract::{LlmConstrainedEngine, ModelRuntimeInfo, SysAdminTool, ToolSafetyClass};
+use abi_contract::{
+    LlmConstrainedEngine, ModelRuntimeInfo, PluginSpec, SysAdminTool, ToolSafetyClass,
+};
 use console_io::repl::{ConsoleContext, ReplSession};
 use kernel_reflex::EpollReflexController;
 use matcher::{
     evaluate_turn_trajectory, ArgPolicy, NormalizedToolCall, TrajectoryMatchType, TurnGrade,
 };
 use mock_os::{MockSystemControl, ScenarioMockExecutor};
+use plugin_registry::PluginRegistry;
+use script_engine::{ScriptEngine, ScriptEngineConfig};
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
@@ -116,6 +120,8 @@ pub struct Svc0CaseMeta {
     pub arg_policy: ArgPolicy,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub external_plugins: Vec<PluginSpec>,
 }
 
 impl Default for Svc0CaseMeta {
@@ -128,6 +134,7 @@ impl Default for Svc0CaseMeta {
             expect_confirmation_on_turns: Vec::new(),
             arg_policy: ArgPolicy::default(),
             tags: Vec::new(),
+            external_plugins: Vec::new(),
         }
     }
 }
@@ -157,7 +164,22 @@ pub struct ParsedTurnTrace {
 /// [`abi_contract::parse_any_sysadmin_tool`]. Unknown (non-core) tool names are rejected
 /// (`external_safety = None`), so hallucinated plugins never count as a proposed tool.
 pub fn parse_gemma_trace_payload(rest: &str) -> Option<SysAdminTool> {
-    let parse = |s: &str| abi_contract::parse_any_sysadmin_tool(s.trim(), |_| None).ok();
+    parse_gemma_trace_payload_with_plugins(rest, &[])
+}
+
+pub fn parse_gemma_trace_payload_with_plugins(
+    rest: &str,
+    external_plugins: &[PluginSpec],
+) -> Option<SysAdminTool> {
+    let parse = |s: &str| {
+        abi_contract::parse_any_sysadmin_tool(s.trim(), |name| {
+            external_plugins
+                .iter()
+                .find(|p| p.name == name)
+                .map(|p| p.safety)
+        })
+        .ok()
+    };
     let rest = rest.trim();
     if rest.starts_with("error:") {
         return None;
@@ -176,12 +198,21 @@ pub fn parse_gemma_trace_payload(rest: &str) -> Option<SysAdminTool> {
 
 /// Extract `[gemma] <call>` tool proposals and `[reply] ...` text from `ReplSession::handle_line` output.
 pub fn parse_repl_turn_output(raw_output: &str, pending_confirmation: bool, elapsed_ms: u64) -> ParsedTurnTrace {
+    parse_repl_turn_output_with_plugins(raw_output, pending_confirmation, elapsed_ms, &[])
+}
+
+pub fn parse_repl_turn_output_with_plugins(
+    raw_output: &str,
+    pending_confirmation: bool,
+    elapsed_ms: u64,
+    external_plugins: &[PluginSpec],
+) -> ParsedTurnTrace {
     let mut proposed_tools = Vec::new();
     let mut reply_text = String::new();
 
     for line in raw_output.lines() {
         if let Some(rest) = line.strip_prefix("[gemma] ") {
-            if let Some(tool) = parse_gemma_trace_payload(rest) {
+            if let Some(tool) = parse_gemma_trace_payload_with_plugins(rest, external_plugins) {
                 proposed_tools.push(tool);
             }
         } else if let Some(rep) = line.strip_prefix("[reply] ") {
@@ -210,8 +241,10 @@ pub fn parse_repl_turn_output(raw_output: &str, pending_confirmation: bool, elap
 pub struct EvalSessionHarness {
     pub executor: Arc<ScenarioMockExecutor>,
     pub reflex: Arc<EpollReflexController>,
+    pub llm_engine: Arc<dyn LlmConstrainedEngine>,
     pub session: ReplSession,
     pub model_info: ModelRuntimeInfo,
+    active_external_plugins: Vec<PluginSpec>,
 }
 
 impl EvalSessionHarness {
@@ -224,7 +257,7 @@ impl EvalSessionHarness {
         let sys_ctrl = Arc::new(MockSystemControl);
         let ctx = Arc::new(ConsoleContext::new(
             executor.clone(),
-            llm_engine,
+            llm_engine.clone(),
             reflex.clone(),
             sys_ctrl,
         ));
@@ -232,14 +265,35 @@ impl EvalSessionHarness {
         Self {
             executor,
             reflex,
+            llm_engine,
             session,
             model_info,
+            active_external_plugins: Vec::new(),
         }
     }
 
     pub fn reset(&mut self, auto_approve: bool) {
+        self.reset_with_plugins(auto_approve, &[]);
+    }
+
+    pub fn reset_with_plugins(&mut self, auto_approve: bool, external_plugins: &[PluginSpec]) {
         self.executor.reset();
-        self.session = ReplSession::new(self.session.context().clone());
+        self.active_external_plugins = external_plugins.to_vec();
+        let registry = PluginRegistry::with_core_plugins();
+        for spec in external_plugins {
+            registry
+                .register_external_for_test(spec.clone())
+                .expect("valid external plugin spec in evalset");
+        }
+        let ctx = Arc::new(ConsoleContext::with_plugins(
+            self.executor.clone(),
+            self.llm_engine.clone(),
+            self.reflex.clone(),
+            Arc::new(MockSystemControl),
+            Arc::new(ScriptEngine::new(ScriptEngineConfig::default())),
+            Arc::new(registry),
+        ));
+        self.session = ReplSession::new(ctx);
         self.session.set_auto_approve(auto_approve);
     }
 
@@ -253,8 +307,12 @@ impl EvalSessionHarness {
             .iter()
             .filter(|r| r.ok && r.safety_class != ToolSafetyClass::ReadOnly)
             .count();
-        let mut parsed =
-            parse_repl_turn_output(&out.output, self.session.has_pending_confirmation(), elapsed_ms);
+        let mut parsed = parse_repl_turn_output_with_plugins(
+            &out.output,
+            self.session.has_pending_confirmation(),
+            elapsed_ms,
+            &self.active_external_plugins,
+        );
         parsed.tool_summaries = exec_records.into_iter().map(|r| r.summary).collect();
         (parsed, executed_mutations)
     }
@@ -451,7 +509,7 @@ pub fn run_eval_suite(
                 meta.slice.clone()
             };
 
-            harness.reset(meta.auto_approve);
+            harness.reset_with_plugins(meta.auto_approve, &meta.external_plugins);
 
             for (turn_idx, inv) in case.conversation.iter().enumerate() {
                 let prompt = inv.user_content.joined_text();

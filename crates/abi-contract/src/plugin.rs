@@ -551,6 +551,29 @@ impl PluginSpec {
         )
     }
 
+    /// Ultra-compact signature (~4-8 tokens) for fine-tuned `svc0` `compact_v1` models.
+    ///
+    /// Compiled-in core plugins omit `# summary` and verbose non-enum type labels because the
+    /// custom edge weights already encode core semantics; external `.apk` plugins retain full
+    /// [`Self::format_compact_signature`] so unseen third-party tools generalize zero-shot.
+    pub fn format_ultra_compact_signature(&self) -> String {
+        if matches!(self.source, PluginSource::Package { .. }) {
+            return self.format_compact_signature();
+        }
+        let params_str: Vec<String> = self
+            .params
+            .iter()
+            .map(|p| {
+                let opt = if p.required { "" } else { "?" };
+                match &p.ty {
+                    ParamType::Enum { values } => format!("{}{opt}:{}", p.name, values.join("|")),
+                    _ => format!("{}{opt}", p.name),
+                }
+            })
+            .collect();
+        format!("{}({})", self.name, params_str.join(", "))
+    }
+
     /// Native `FunctionGemma-270M` `<start_function_declaration>` control-token representation.
     pub fn format_function_gemma_decl(&self) -> String {
         let mut props = Vec::new();

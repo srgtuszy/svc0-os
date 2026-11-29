@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PROFILE="${1:-tiny}"
+PROFILE="${1:-svc0}"
 REPO_ROOT="$(git -C "$(dirname "${BASH_SOURCE[0]}")/.." rev-parse --show-toplevel)"
 SRC_DIR="$REPO_ROOT/artifacts/models/$PROFILE"
 OUT_IMG="$REPO_ROOT/artifacts/model-${PROFILE}.ext4"

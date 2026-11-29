@@ -14,8 +14,8 @@ Designed for **Raspberry Pi 5 (4 GB / 8 GB, SD & PCIe NVMe)** IoT edge deploymen
    Pulls official Alpine Linux `v3.21` (`x86_64` & `aarch64`) packages over pure-Rust HTTP/1.1, verifies `.SIGN.RSA*` PKCS#1 v1.5 signatures against pinned Alpine release keys + `C:Q1` SHA-1 control digests + `.PKGINFO` `datahash` SHA-256 checksums before touching disk, resolves `so:`/`cmd:` dependency DAGs, strips execute bits from any shell binary (`sh`/`ash`/`bash`/`busybox`), and commits atomically onto persistent `/data` `OverlayFS` with full `StateSnapshot` rollback.
 3. **Zero-Shell `cgroup v2` Process & Daemon Supervisor (`crates/svc-supervisor`):**
    Executes installed binaries exclusively via a single audited `execve_verified(path, argv, envp)` boundary (never `/bin/sh -c`, rejecting `#!` scripts and any binary whose live SHA-256 differs from `/var/lib/svc0/pkgdb.json`), isolates each service in `/sys/fs/cgroup/svc0.slice/<service>` (`memory.max`, `pids.max`, `PR_SET_NO_NEW_PRIVS`), captures 64 KiB ring-buffered stdout/stderr logs, and mounts `/tmp`, `/var`, and `/models` with `MS_NOEXEC`.
-4. **Multi-Turn Conversational ReAct Loop + Byte DFA (`crates/llm-harness`, `crates/console-io`):**
-   Tool-selection steps are mathematically constrained by a KMP-filtered JSON-Schema byte DFA (`AgentDecision`: `{"action":"tool","tool":{...}}` | `{"action":"reply"}` over **34 typed OS & IoT tools**, where `/bin/sh`, `/etc/wpa_supplicant/wpa_supplicant.conf`, and `pid <= 1` have `-inf` logit across every state), followed by live token-by-token plain-English reply streaming over SSH2 and UART with rolling session memory.
+4. **Extensible Plugin Registry, Top-K Retrieval & Pythonic Call Byte-DFA (`crates/plugin-registry`, `crates/llm-harness`, `crates/console-io`):**
+   Replaces monolithic JSON schemas with **34 compiled-in Core Plugins** plus installable **RSA/SHA-256-verified Alpine `.apk` plugins** (`/usr/lib/svc0/plugins/*.plugin` + `svc0-apk-pack`). At load time `gemma-worker` caches a minimal OS persona KV prefix (`19` tokens on `FunctionGemma-270M`); on each turn `TopKPluginRetriever` (`< 0.05 ms` BM25 + conversational continuity) selects the Top-K (`K = 8`) relevant plugins, injects compact signatures, and constrains generation via a cached KMP-filtered **Pythonic Keyword Call byte-DFA** (`<tool>(k=v, ...)` | `reply()`, rejecting `/bin/sh`, protected `/etc/svc0/*` & `*.lock.json` paths, and `pid <= 1` with `-inf` logit across every state).
 5. **3-Tier Safety & Hardware `/dev/watchdog` Auto-Rollback (`crates/kernel-reflex`):**
    - **`ReadOnly`** (`ps`, `mem`, `df`, `net`, `psi`, `kmsg`, `hw`, `pkg search/list`, `svc list`, `logs`, `cat`, `wifi status/scan`, `gpio info/read`, `i2c scan/read`, `script list/run`, diagnostic `--version`/`curl`): Executes immediately.
    - **`Reversible`** (`SetLinkState`, `SetCpuGovernor`, `WriteSysctl`, `InstallPackage`, `UpsertService`, `ControlService { start|restart }`, `WriteManagedFile`, `ConnectWifi`, `GpioWrite`, `I2cWriteReg`): Snapshots state, applies the mutation, runs liveness/TCP/carrier/Wi-Fi/GPIO/I2C health probes, and **automatically reverts** if a daemon crashes, fails to bind its port, drops link carrier, or fails WPA2/WPA3 association before `/dev/watchdog` (`i6300esb` / `sp805` / `bcm2835_wdt`) expires.
@@ -152,16 +152,24 @@ Every non-directive line in `/data/scripts/<name>.svc0` (user scripts), `/etc/sv
 
 ```text
 svc0# how much free memory and disk space do I have?
-[gemma] {"tool":"get_memory_stats"} (...)
+[gemma] get_memory_stats() (...)
 [ok] get_memory_stats (ReadOnly, 38 us)
 [reply] You have 1.42 GiB of RAM available out of 2.00 GiB total, and 968 MiB free on /data.
 
 svc0# install darkhttpd and serve /var/www on port 8080
-[gemma] {"tool":"install_package","name":"darkhttpd"} (...)
+[gemma] install_package(name="darkhttpd") (...)
 [ok] install_package (Reversible, ...)
-[gemma] {"tool":"upsert_service","service":"web","binary":"darkhttpd","args":["/var/www","--port","8080"],"port":8080} (...)
+[gemma] upsert_service(service="web", binary="darkhttpd", args=["/var/www", "--port", "8080"], port=8080) (...)
 [ok] upsert_service (Reversible, ...)
 [reply] Installed darkhttpd from Alpine and started supervised service 'web' on TCP port 8080.
+
+# Inspect, toggle, or invoke compiled-in Core Plugins and verified Alpine .apk plugins:
+svc0# !plugin list
+svc0# !plugin info write_managed_file
+svc0# !plugin disable system_reboot
+svc0# !plugin enable system_reboot
+svc0# !plugin reload
+svc0# !plugin call get_memory_stats
 
 # Export recent REPL turns into /data/scripts/web-audit.svc0, compile to SHA-256 .lock.json, and replay in <6 ms:
 svc0# !script save-history web-audit 2
@@ -226,15 +234,17 @@ uv run --project tests/prompt-eval-py python tests/prompt-eval-py/harvest_histor
 
 | Path | Description |
 | :--- | :--- |
-| [`crates/abi-contract`](crates/abi-contract) | `v0.2.0` `SysAdminTool` (34 tools incl. RPi5 GPIO/I2C & `.svc0` scripts), `AgentDecision`, `ToolSafetyClass`, `StateSnapshot`, benchmark contracts, and traits |
-| [`crates/pid1-init`](crates/pid1-init) | `/init` (`PID 1`): VFS + ext4 label + `OverlayFS` mounts, scoped `gemma-worker` `seccomp` + unload/reload, streaming IPC, `CompositeSyscallExecutor`, IoT script scheduler |
-| [`crates/script-engine`](crates/script-engine) | `#![forbid(unsafe_code)]` `.svc0` natural-language + Tier-0 interpreter, `.svc0.lock.json` compiler, `LIFO` rollback, reactive `@trigger` scheduler & `/boot/firstboot.svc0` |
-| [`crates/pkg-manager`](crates/pkg-manager) | `#![forbid(unsafe_code)]` pure-Rust Alpine `APK` v2 client, RSA-SHA1/SHA256 verifier, dependency solver, transactional rollback |
-| [`crates/svc-supervisor`](crates/svc-supervisor) | Audited `execve_verified` (`ELF`-only + `pkgdb` SHA-256 verified), `cgroup v2` slices, 64 KiB log rings, TCP health probes |
+| [`crates/abi-contract`](crates/abi-contract) | `SysAdminTool` (34 Core tools + `InvokePlugin`), Pythonic `<tool>(k=v)` parser/formatter, `PluginSpec` / `PluginHost`, `ToolSafetyClass`, `StateSnapshot::ExternalPlugin`, and traits |
+| [`crates/plugin-registry`](crates/plugin-registry) | `#![forbid(unsafe_code)]` 34 modular Core Plugins, line-oriented `.plugin` manifest parser, `pkgdb` SHA-256 byte verifier, and `< 0.05 ms` BM25 + continuity `TopKPluginRetriever` |
+| [`crates/pid1-init`](crates/pid1-init) | `/init` (`PID 1`): VFS + ext4 label + `OverlayFS` mounts, scoped `gemma-worker` `seccomp` + unload/reload, streaming IPC, `CompositeSyscallExecutor` (`InvokePlugin` 3-tier rollback), IoT script scheduler |
+| [`crates/script-engine`](crates/script-engine) | `#![forbid(unsafe_code)]` `.svc0` natural-language + Tier-0 (`!plugin call`) interpreter, `.svc0.lock.json` compiler, `LIFO` rollback, reactive `@trigger` scheduler & `/boot/firstboot.svc0` |
+| [`crates/pkg-manager`](crates/pkg-manager) | `#![forbid(unsafe_code)]` pure-Rust Alpine `APK` v2 client, RSA-SHA1/SHA256 verifier, `verify_owned_file_bytes`, `svc0-apk-pack` plugin packager, transactional rollback |
+| [`crates/svc-supervisor`](crates/svc-supervisor) | Audited `execve_verified` + `run_plugin_binary` (`ELF`-only + `pkgdb` SHA-256 verified, `SYS_close_range` + pre-`execve` `cgroup v2` sync & `cgroup.kill`), 64 KiB log rings |
 | [`crates/syscall-tools`](crates/syscall-tools) | Pure-Rust 75 ms DHCPv4 client, `/etc` bootstrap, `procfs`/`statvfs`/`rtnetlink`, managed files, RPi 5 `gpio_v2` & `i2c-dev`, CPU/RAM/Disk benchmarks |
-| [`crates/llm-harness`](crates/llm-harness) | `Gemma 3` (`270M` / `1B`) & `Gemma 4 E2B` lazy-`mmap` loaders, KMP-filtered byte DFA, split TTFT/decode timers, live English streaming |
-| [`crates/console-io`](crates/console-io) | Multi-step ReAct REPL, rolling history, Tier-0 `!` shortcuts (`!script`, `!gpio`, `!i2c`, `!wifi`, `!bench`, `!model`), RPi 5 `/dev/ttyAMA10` UART, `sunset` Ed25519 SSH2 |
+| [`crates/llm-harness`](crates/llm-harness) | `Gemma 3` (`270M` / `1B`) & `Gemma 4 E2B` lazy-`mmap` loaders, digit-DP + Pythonic `SchemaDfa` + 32-entry `SubsetDfaCache`, split TTFT/decode timers, live English streaming |
+| [`crates/console-io`](crates/console-io) | Multi-step Top-K ReAct REPL, `!plugin` CLI + dynamic `@tier0` aliases, rolling history, RPi 5 `/dev/ttyAMA10` UART, `sunset` Ed25519 SSH2 |
 | [`crates/kernel-reflex`](crates/kernel-reflex) | Non-blocking `epoll` monitor (`/dev/kmsg`, uevent, PSI), `/dev/watchdog` driver, and dead-man's-switch auto-rollback |
+| [`contrib/plugins/`](contrib/plugins) | Reference Alpine `APKBUILD.example` and `.plugin` manifests (`chrony_tracking.plugin`, `kv_put.plugin`, `health_audit.plugin`) |
 | [`scripts/`](scripts) | Rootless Podman builders & runners: `build-kernels.sh`, `build-kernel-rpi5.sh`, `mk-rpi5-image.sh`, `mk-data-disk.sh`, `qemu-smoke.sh`, `bench.py` |
 | [`tests/`](tests) | Adversarial stress & E2E suites (`reflex-stress`, `syscall-stress`, `llm-stress`, `console-stress`, `v02-e2e`), `audit-unsafe.py`, `qemu_functional.py`, `qemu_v02_e2e.py` |
 

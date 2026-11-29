@@ -4,6 +4,8 @@
 
 It runs on **Raspberry Pi 5** (4 GB or 8 GB, microSD and M.2 NVMe), `x86_64` KVM micro-VMs, and `aarch64` VMs.
 
+> **Why `svc0`?** On ARM64 Linux (such as Raspberry Pi 5), `svc #0` (Supervisor Call 0) is the CPU instruction that runs a kernel syscall directly. In `svc0-os`, `/init` replaces `/bin/sh` and `systemd` with direct, typed Rust syscalls.
+
 ---
 
 ## Administer Linux in Plain English

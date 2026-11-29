@@ -25,14 +25,17 @@ impl TopKPluginRetriever {
             return Vec::new();
         }
 
-        let enabled: Vec<&PluginSpec> = specs.iter().filter(|s| s.enabled).collect();
+        let enabled: Vec<(usize, &PluginSpec)> =
+            specs.iter().enumerate().filter(|(_, s)| s.enabled).collect();
         if enabled.is_empty() {
             return Vec::new();
         }
-        if enabled.len() <= k && query.trim().is_empty() && history.is_empty() && recent_events.is_empty() {
-            let mut out: Vec<PluginSpec> = enabled.into_iter().cloned().collect();
-            out.sort_by(|a, b| a.name.cmp(&b.name));
-            return out;
+        if enabled.len() <= k
+            && query.trim().is_empty()
+            && history.is_empty()
+            && recent_events.is_empty()
+        {
+            return enabled.into_iter().map(|(_, s)| s.clone()).collect();
         }
 
         let query_tokens = tokenize_with_stems(query);
@@ -45,7 +48,10 @@ impl TopKPluginRetriever {
 
         // Precompute document frequencies across enabled plugins for BM25 weighting.
         let n_docs = enabled.len() as f32;
-        let doc_infos: Vec<DocTokens> = enabled.iter().map(|s| DocTokens::from_spec(s)).collect();
+        let doc_infos: Vec<DocTokens> = enabled
+            .iter()
+            .map(|(_, s)| DocTokens::from_spec(s))
+            .collect();
         let avg_dl = (doc_infos.iter().map(|d| d.all_terms.len()).sum::<usize>() as f32 / n_docs)
             .max(1.0);
 
@@ -58,33 +64,46 @@ impl TopKPluginRetriever {
 
         let history_ctx = extract_history_context(specs, history);
         let event_ctx = extract_event_context(recent_events);
+        let has_ble_signal = query_has_ble_signal(&query_lower, &query_tokens)
+            || history_ctx.recent_categories.iter().any(|c| c == "ble")
+            || event_ctx.tool_boosts.keys().any(|k| k.starts_with("ble_"));
 
-        let mut scored: Vec<(f32, &PluginSpec)> = enabled
+        let mut scored: Vec<(f32, usize, &PluginSpec)> = enabled
             .iter()
             .zip(doc_infos.iter())
-            .map(|(spec, doc)| {
-                let score = score_plugin(
-                    spec,
-                    doc,
-                    &query_lower,
-                    &query_raw_words,
-                    &query_tokens,
-                    &query_bigrams,
-                    &df,
-                    n_docs,
-                    avg_dl,
-                    &history_ctx,
-                    &event_ctx,
+            .map(|((reg_idx, spec), doc)| {
+                let is_ble_core = matches!(
+                    &spec.source,
+                    PluginSource::Core { category } if category == "ble"
                 );
-                (score, *spec)
+                let score = if is_ble_core && !has_ble_signal {
+                    0.0
+                } else {
+                    score_plugin(
+                        spec,
+                        doc,
+                        &query_lower,
+                        &query_raw_words,
+                        &query_tokens,
+                        &query_bigrams,
+                        &df,
+                        n_docs,
+                        avg_dl,
+                        &history_ctx,
+                        &event_ctx,
+                    )
+                };
+                (score, *reg_idx, *spec)
             })
             .collect();
 
-        scored.sort_by(|(sa, pa), (sb, pb)| {
-            sb.total_cmp(sa).then_with(|| pa.name.cmp(&pb.name))
-        });
+        scored.sort_by(|(sa, ia, _), (sb, ib, _)| sb.total_cmp(sa).then_with(|| ia.cmp(ib)));
 
-        scored.into_iter().take(k).map(|(_, s)| s.clone()).collect()
+        scored
+            .into_iter()
+            .take(k)
+            .map(|(_, _, s)| s.clone())
+            .collect()
     }
 }
 
@@ -365,6 +384,26 @@ fn extract_history_context(specs: &[PluginSpec], history: &[ConversationTurn]) -
             "gpio_info" | "gpio_read" => &[("gpio_write", 12.0), ("gpio_read", 10.0)],
             "i2c_scan" => &[("i2c_read_reg", 13.0), ("i2c_write_reg", 10.0)],
             "i2c_read_reg" => &[("i2c_write_reg", 12.0)],
+            "ble_status" => &[
+                ("ble_configure_adapter", 12.0),
+                ("ble_scan", 11.0),
+                ("ble_configure_advertising", 10.0),
+                ("ble_configure_gatt_server", 9.0),
+            ],
+            "ble_scan" => &[
+                ("ble_gatt_inspect", 13.0),
+                ("ble_gatt_read", 12.0),
+                ("ble_pair_device", 12.0),
+                ("ble_gatt_write", 9.0),
+            ],
+            "ble_pair_device" => &[
+                ("ble_gatt_inspect", 12.0),
+                ("ble_gatt_read", 11.0),
+                ("ble_gatt_write", 10.0),
+                ("ble_unpair_device", 8.0),
+            ],
+            "ble_gatt_inspect" => &[("ble_gatt_read", 14.0), ("ble_gatt_write", 12.0)],
+            "ble_gatt_read" => &[("ble_gatt_write", 13.0), ("ble_gatt_read", 9.0)],
             _ => &[],
         };
 
@@ -445,6 +484,10 @@ fn extract_event_context(recent_events: &[KernelEvent]) -> EventContext {
                     "block" => {
                         *tool_boosts.entry("get_disk_usage").or_insert(0.0) += 6.5;
                     }
+                    "bluetooth" => {
+                        *tool_boosts.entry("ble_status").or_insert(0.0) += 6.5;
+                        *tool_boosts.entry("ble_configure_adapter").or_insert(0.0) += 5.0;
+                    }
                     _ => {}
                 }
             }
@@ -455,6 +498,33 @@ fn extract_event_context(recent_events: &[KernelEvent]) -> EventContext {
                 extra_tokens.extend(tokenize_with_stems(reason));
                 *tool_boosts.entry("read_kernel_logs").or_insert(0.0) += 4.0;
                 *tool_boosts.entry("read_service_logs").or_insert(0.0) += 4.0;
+            }
+            KernelEvent::BleAdvertisement { name, sensor, .. } => {
+                *tool_boosts.entry("ble_scan").or_insert(0.0) += 6.5;
+                *tool_boosts.entry("ble_gatt_inspect").or_insert(0.0) += 5.5;
+                *tool_boosts.entry("ble_gatt_read").or_insert(0.0) += 5.0;
+                *tool_boosts.entry("ble_pair_device").or_insert(0.0) += 4.5;
+                if let Some(n) = name {
+                    extra_tokens.extend(tokenize_with_stems(n));
+                }
+                if let Some(s) = sensor {
+                    extra_tokens.extend(tokenize_with_stems(&s.format));
+                }
+            }
+            KernelEvent::BleGattNotification { .. } => {
+                *tool_boosts.entry("ble_gatt_read").or_insert(0.0) += 6.5;
+                *tool_boosts.entry("ble_gatt_write").or_insert(0.0) += 5.5;
+                *tool_boosts.entry("ble_gatt_inspect").or_insert(0.0) += 4.5;
+            }
+            KernelEvent::BleGattWrite { .. } => {
+                *tool_boosts.entry("ble_configure_gatt_server").or_insert(0.0) += 6.5;
+                *tool_boosts.entry("ble_status").or_insert(0.0) += 5.0;
+            }
+            KernelEvent::BlePairingEvent { status, .. } => {
+                *tool_boosts.entry("ble_status").or_insert(0.0) += 6.5;
+                *tool_boosts.entry("ble_pair_device").or_insert(0.0) += 6.0;
+                *tool_boosts.entry("ble_unpair_device").or_insert(0.0) += 4.5;
+                extra_tokens.extend(tokenize_with_stems(status));
             }
         }
     }
@@ -551,6 +621,70 @@ fn light_stem(word: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn query_has_ble_signal(query_lower: &str, query_tokens: &[String]) -> bool {
+    if query_lower.contains("ble_") || query_lower.contains("handle:0x") {
+        return true;
+    }
+    // Check for MAC octet pairs (`aa:bb:cc`) in query_lower.
+    let bytes = query_lower.as_bytes();
+    if bytes.len() >= 8 {
+        for win in bytes.windows(8) {
+            if win[0].is_ascii_hexdigit()
+                && win[1].is_ascii_hexdigit()
+                && win[2] == b':'
+                && win[3].is_ascii_hexdigit()
+                && win[4].is_ascii_hexdigit()
+                && win[5] == b':'
+                && win[6].is_ascii_hexdigit()
+                && win[7].is_ascii_hexdigit()
+            {
+                return true;
+            }
+        }
+    }
+    query_tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "ble"
+                | "bluetooth"
+                | "hci"
+                | "hci0"
+                | "vhci"
+                | "gatt"
+                | "att"
+                | "characteristic"
+                | "characteristics"
+                | "bthome"
+                | "ruuvi"
+                | "ruuvitag"
+                | "mithermometer"
+                | "ibeacon"
+                | "eddystone"
+                | "beacon"
+                | "beacons"
+                | "bdaddr"
+                | "pair"
+                | "pairing"
+                | "unpair"
+                | "unbond"
+                | "bond"
+                | "bonds"
+                | "bonding"
+                | "smp"
+                | "ltk"
+                | "irk"
+                | "rpa"
+                | "passkey"
+                | "uuid"
+                | "uuids"
+                | "advertise"
+                | "advertising"
+                | "peripheral"
+                | "nordic"
+        )
+    })
 }
 
 fn make_bigrams(tokens: &[String]) -> Vec<String> {

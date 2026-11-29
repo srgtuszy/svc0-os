@@ -26,8 +26,10 @@ mkdir -p \
     "$STAGE/overlay/lower/etc/apk/keys" \
     "$STAGE/overlay/lower/etc/ssh" \
     "$STAGE/overlay/lower/etc/svc0/services" \
+    "$STAGE/overlay/lower/etc/svc0/scripts" \
     "$STAGE/overlay/lower/var/cache/apk" \
     "$STAGE/overlay/lower/var/lib/svc0" \
+    "$STAGE/overlay/lower/var/lib/svc0/ble" \
     "$STAGE/overlay/lower/var/www" \
     "$STAGE/overlay/upper" \
     "$STAGE/overlay/work" \
@@ -52,6 +54,37 @@ cat > "$STAGE/overlay/lower/var/www/index.html" <<'EOF'
 <html><head><title>svc0-os</title></head>
 <body><h1>Hello from svc0-os v0.2.0 (Pure-Rust Conversational Agent OS)</h1></body></html>
 EOF
+
+cat > "$STAGE/overlay/lower/etc/svc0/scripts/ble-thermostat-guard.svc0" <<'EOF'
+# Passive BTHome/MiThermometer/RuuviTag BLE thermal guard driving RP1 GPIO relay
+@param relay_pin = "17" "RP1 GPIO output pin for cooling relay"
+@trigger on ble-sensor * temp >= 28C
+@cooldown 30s
+@on-error rollback
+
+!gpio set ${relay_pin} high
+!write /var/www/ble-last-alert.txt sensor=${ble_addr} rssi=${ble_rssi} temp_c=${ble_temp_c}
+EOF
+
+cat > "$STAGE/overlay/lower/etc/svc0/scripts/ble-health-beacon.svc0" <<'EOF'
+# Periodic BTHome v2 node health advertisement broadcaster (disabled until enabled via !script enable)
+@trigger every 30s
+@on-error continue
+
+@when ble-powered
+  !ble adv bthome --interval-ms 1000
+@end
+EOF
+
+cat > "$STAGE/overlay/lower/etc/svc0/scripts/ble-secure-gatt.svc0" <<'EOF'
+# Harden BLE controller with LE Secure Connections + RPA privacy + Environmental GATT server
+@param passkey = "246810" "6-digit MITM passkey for BLE Secure Connections"
+@on-error rollback
+
+!ble config --power on --connectable on --bondable on --sc only --io display --privacy on --passkey ${passkey}
+!ble serve env-telemetry --sec high
+EOF
+printf '["ble-thermostat-guard","ble-health-beacon"]\n' > "$STAGE/overlay/lower/etc/svc0/scripts/triggers.json"
 
 if [[ -n "${SVC0_SSH_PUBKEY:-}" && -f "${SVC0_SSH_PUBKEY}" ]]; then
     cp -f "$SVC0_SSH_PUBKEY" "$STAGE/overlay/lower/etc/ssh/authorized_keys"

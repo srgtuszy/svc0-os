@@ -134,7 +134,7 @@ def main():
     vm.expect("!prove-noshell", r"EPERM \(blocked by kernel BPF seccomp\)", what="seccomp execve=EPERM")
     vm.expect("!ping", r"PONG pid=1\b", what="PONG pid=1")
 
-    # Plugin registry (both base and full modes): >= 34 core plugins listed, info renders signature.
+    # Plugin registry (both base and full modes): 44 core plugins listed, info renders signature.
     mark = len(vm.text)
     vm.expect("!plugin list", r"\[ok\] plugin_list \(ReadOnly, \d+ us\)", 20, "!plugin list [ok]")
     # `run_script` is the last core spec row; wait for its full row over serial before checking rows.
@@ -142,9 +142,9 @@ def main():
     listed = vm.text[mark:]
     core_rows = re.findall(r"^\s+([a-z][a-z0-9_]*)\s+core/[a-z]+\s+(?:ReadOnly|Reversible|Destructive)\s+yes\b",
                            listed, re.M)
-    if len(set(core_rows)) != 34:
-        vm.fail(f"!plugin list shows {len(set(core_rows))} enabled core plugin rows (expected 34)")
-    for core in ("list_processes", "kill_process", "get_memory_stats", "gpio_read", "write_managed_file"):
+    if len(set(core_rows)) != 44:
+        vm.fail(f"!plugin list shows {len(set(core_rows))} enabled core plugin rows (expected 44)")
+    for core in ("list_processes", "kill_process", "get_memory_stats", "gpio_read", "ble_status", "write_managed_file"):
         if not re.search(rf"\b{core}\s+core/", listed):
             vm.fail(f"!plugin list missing core plugin row {core}")
     vm.expect("!plugin info get_memory_stats",

@@ -34,6 +34,7 @@ pub const RESERVED_TIER0_COMMANDS: &[&str] = &[
     "!wifi",
     "!gpio",
     "!i2c",
+    "!ble",
     "!script",
     "!plugin",
     "!prove-noshell",
@@ -437,6 +438,11 @@ fn validate_param_type(ty: &ParamType) -> Result<(), String> {
                 return Err(format!("invalid uint bounds {min}..{max} (min > max)"));
             }
         }
+        ParamType::Int { min, max } => {
+            if min > max {
+                return Err(format!("invalid int bounds {min}..{max} (min > max)"));
+            }
+        }
         ParamType::Bool => {}
         ParamType::Enum { values } => {
             if values.is_empty() {
@@ -468,6 +474,12 @@ fn validate_string_constraint(c: &StringConstraint) -> Result<(), String> {
         }
         StringConstraint::SafeToken { max_len } if *max_len == 0 => {
             Err("token max_len must be >= 1".to_string())
+        }
+        StringConstraint::HexBytes {
+            min_bytes,
+            max_bytes,
+        } if (*min_bytes as u16) > *max_bytes || *max_bytes == 0 => {
+            Err(format!("invalid hex_bytes bounds {min_bytes}..{max_bytes}"))
         }
         _ => Ok(()),
     }
@@ -619,7 +631,56 @@ fn parse_type_spec(spec: &str) -> Result<ParamType, String> {
                 max: u64::MAX,
             })
         }
+        "i8" => {
+            return Ok(ParamType::Int {
+                min: i8::MIN as i64,
+                max: i8::MAX as i64,
+            })
+        }
+        "i16" => {
+            return Ok(ParamType::Int {
+                min: i16::MIN as i64,
+                max: i16::MAX as i64,
+            })
+        }
+        "i32" => {
+            return Ok(ParamType::Int {
+                min: i32::MIN as i64,
+                max: i32::MAX as i64,
+            })
+        }
+        "i64" => {
+            return Ok(ParamType::Int {
+                min: i64::MIN,
+                max: i64::MAX,
+            })
+        }
         "bool" => return Ok(ParamType::Bool),
+        "bdaddr" => {
+            return Ok(ParamType::Str {
+                constraint: StringConstraint::BleAddress,
+            })
+        }
+        "ble_uuid" => {
+            return Ok(ParamType::Str {
+                constraint: StringConstraint::BleUuid,
+            })
+        }
+        "gatt_target" => {
+            return Ok(ParamType::Str {
+                constraint: StringConstraint::BleGattTarget,
+            })
+        }
+        "ble_ad_ltv_hex" => {
+            return Ok(ParamType::Str {
+                constraint: StringConstraint::BleAdLtvHex { allow_empty: false },
+            })
+        }
+        "ble_scan_rsp_hex" => {
+            return Ok(ParamType::Str {
+                constraint: StringConstraint::BleAdLtvHex { allow_empty: true },
+            })
+        }
         "ident" => {
             return Ok(ParamType::Str {
                 constraint: StringConstraint::Identifier {
@@ -678,6 +739,26 @@ fn parse_type_spec(spec: &str) -> Result<ParamType, String> {
         "uint" | "u64" => {
             let (min, max) = parse_u64_range(inner)?;
             Ok(ParamType::Uint { min, max })
+        }
+        "int" | "i64" => {
+            let (min, max) = parse_i64_range(inner)?;
+            Ok(ParamType::Int { min, max })
+        }
+        "hex" | "hex_bytes" => {
+            let (min, max) = parse_u64_range(inner)?;
+            let min_bytes = u8::try_from(min)
+                .map_err(|_| format!("hex min_bytes {min} exceeds u8::MAX in '{spec}'"))?;
+            let max_bytes = u16::try_from(max)
+                .map_err(|_| format!("hex max_bytes {max} exceeds u16::MAX in '{spec}'"))?;
+            if (min_bytes as u16) > max_bytes || max_bytes == 0 {
+                return Err(format!("invalid hex_bytes range {min}..{max} in '{spec}'"));
+            }
+            Ok(ParamType::Str {
+                constraint: StringConstraint::HexBytes {
+                    min_bytes,
+                    max_bytes,
+                },
+            })
         }
         "enum" => {
             let mut values = Vec::new();
@@ -751,6 +832,28 @@ fn parse_u64_range(inner: &str) -> Result<(u64, u64), String> {
         .map_err(|_| format!("invalid range upper bound '{b}'"))?;
     if min > max {
         return Err(format!("range min {min} exceeds max {max}"));
+    }
+    Ok((min, max))
+}
+
+fn parse_i64_range(inner: &str) -> Result<(i64, i64), String> {
+    let (a, b) = if let Some((l, r)) = inner.split_once("..=") {
+        (l, r)
+    } else if let Some((l, r)) = inner.split_once("..") {
+        (l, r)
+    } else {
+        return Err(format!("expected 'min..max' range, got '{inner}'"));
+    };
+    let min: i64 = a
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid signed range lower bound '{a}'"))?;
+    let max: i64 = b
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid signed range upper bound '{b}'"))?;
+    if min > max {
+        return Err(format!("signed range min {min} exceeds max {max}"));
     }
     Ok((min, max))
 }

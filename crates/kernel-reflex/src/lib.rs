@@ -166,6 +166,11 @@ impl EpollReflexController {
             SysAdminTool::RunPackageBinary { binary, args } => {
                 format!("Confirm executing '{binary}' with args {args:?}? [y/N]")
             }
+            SysAdminTool::BleUnpairDevice { bdaddr } => {
+                format!(
+                    "Confirm unpairing BLE device '{bdaddr}' and purging stored LTK/IRK bond keys? [y/N]"
+                )
+            }
             _ => format!("Confirm destructive {}? [y/N]", tool.name()),
         }
     }
@@ -255,8 +260,12 @@ impl ReflexController for EpollReflexController {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use abi_contract::{ProcessSummary, RebootMode, SignalKind, StateSnapshot, ToolOutput, ToolResult};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use abi_contract::{
+        BleAddrType, BleAdvPreset, BleGattPermission, BleIoCapability, BleScMode, BleSecurityLevel,
+        BleSensorTelemetry, ProcessSummary, RebootMode, SignalKind, StateSnapshot, ToolOutput,
+        ToolResult,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     struct MockExecutor {
         exec_ok: bool,
@@ -307,6 +316,40 @@ mod tests {
                     mtu: 1500,
                     ipv4_addrs: vec!["10.0.2.15/24".into()],
                 })),
+                SysAdminTool::BleConfigureAdapter { .. } => {
+                    Ok(Some(StateSnapshot::BleAdapterConfig {
+                        previous_json: r#"{"powered":true}"#.into(),
+                    }))
+                }
+                SysAdminTool::BleConfigureAdvertising { instance, .. } => {
+                    Ok(Some(StateSnapshot::BleAdvertising {
+                        instance: instance.unwrap_or(1),
+                        previous_json: None,
+                    }))
+                }
+                SysAdminTool::BlePairDevice { bdaddr, .. } => Ok(Some(StateSnapshot::BleBond {
+                    bdaddr: bdaddr.clone(),
+                    previous_bonds_json: None,
+                    had_bond: false,
+                })),
+                SysAdminTool::BleGattWrite {
+                    bdaddr,
+                    target,
+                    addr_type,
+                    security,
+                    ..
+                } => Ok(Some(StateSnapshot::BleGattCharacteristic {
+                    bdaddr: bdaddr.clone(),
+                    addr_type: addr_type.unwrap_or(BleAddrType::Public),
+                    security: security.unwrap_or(BleSecurityLevel::Low),
+                    target: target.clone(),
+                    previous_value_hex: Some("00".into()),
+                })),
+                SysAdminTool::BleConfigureGattServer { .. } => {
+                    Ok(Some(StateSnapshot::BleLocalGattTable {
+                        previous_json: r#"{"enabled":false}"#.into(),
+                    }))
+                }
                 _ => Ok(None),
             }
         }
@@ -562,5 +605,356 @@ mod tests {
         assert!(matches!(out, GuardedExecutionOutcome::Executed(r) if r.ok));
         assert!(exec.paused_during_probe.load(Ordering::SeqCst));
         assert!(!lazy_ctl.watchdog().is_background_petting_paused());
+    }
+
+    #[test]
+    fn ble_unpair_requires_confirmation_with_ltk_irk_warning_and_executes_when_confirmed() {
+        let controller = EpollReflexController::with_software_watchdog(10)
+            .with_settle_delay(Duration::ZERO);
+        let exec = MockExecutor::new(true, Ok(()));
+        let tool = SysAdminTool::BleUnpairDevice {
+            bdaddr: "AA:BB:CC:DD:EE:FF".into(),
+        };
+
+        let unconfirmed = controller.execute_guarded(&tool, &exec, false);
+        match unconfirmed {
+            GuardedExecutionOutcome::ConfirmationRequired {
+                tool: returned_tool,
+                prompt,
+            } => {
+                assert_eq!(returned_tool, tool);
+                assert_eq!(
+                    prompt,
+                    "Confirm unpairing BLE device 'AA:BB:CC:DD:EE:FF' and purging stored LTK/IRK bond keys? [y/N]"
+                );
+            }
+            other => panic!("expected ConfirmationRequired, got {other:?}"),
+        }
+        assert_eq!(exec.exec_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(exec.snapshot_calls.load(Ordering::SeqCst), 0);
+
+        let confirmed = controller.execute_guarded(&tool, &exec, true);
+        assert!(matches!(confirmed, GuardedExecutionOutcome::Executed(r) if r.ok));
+        assert_eq!(exec.exec_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn invalid_ble_parameters_rejected_before_snapshot_or_execute() {
+        let controller = EpollReflexController::with_software_watchdog(10)
+            .with_settle_delay(Duration::ZERO);
+        let exec = MockExecutor::new(true, Ok(()));
+
+        let invalid_tools = [
+            SysAdminTool::BleUnpairDevice {
+                bdaddr: "invalid-mac".into(),
+            },
+            SysAdminTool::BlePairDevice {
+                bdaddr: "AA:BB:CC:DD:EE".into(),
+                addr_type: Some(BleAddrType::Public),
+                security: Some(BleSecurityLevel::High),
+                passkey: None,
+            },
+            SysAdminTool::BleConfigureAdvertising {
+                enabled: true,
+                instance: Some(1),
+                preset: Some(BleAdvPreset::Custom),
+                // Declared AD element length=0x05 exceeds remaining 3 bytes.
+                raw_adv_hex: Some("05094142".into()),
+                raw_scan_rsp_hex: None,
+                beacon_target: None,
+                interval_ms: None,
+                tx_power_dbm: None,
+                connectable: None,
+                raw_unchecked: Some(false),
+            },
+            SysAdminTool::BleConfigureAdapter {
+                powered: Some(true),
+                name: None,
+                connectable: None,
+                bondable: None,
+                sc_mode: None,
+                io_cap: None,
+                privacy: None,
+                passkey: Some(1_000_000),
+            },
+            SysAdminTool::BleGattWrite {
+                bdaddr: "AA:BB:CC:DD:EE:FF".into(),
+                target: "180f".into(),
+                value_hex: "abc".into(),
+                with_response: None,
+                addr_type: None,
+                security: None,
+            },
+            SysAdminTool::BleConfigureGattServer {
+                enabled: true,
+                profile: None,
+                service_uuid: None,
+                char_uuid: None,
+                value_hex: None,
+                permissions: None,
+                security: None,
+            },
+        ];
+
+        for tool in &invalid_tools {
+            let out = controller.execute_guarded(tool, &exec, true);
+            assert!(
+                matches!(out, GuardedExecutionOutcome::Rejected(_)),
+                "expected Rejected for {tool:?}, got {out:?}"
+            );
+        }
+        assert_eq!(exec.snapshot_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(exec.exec_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn reversible_ble_tools_pause_watchdog_petting_and_auto_rollback_on_probe_failure() {
+        struct BleRollbackExecutor<'a> {
+            controller: &'a EpollReflexController,
+            paused_during_probe: AtomicBool,
+            probe_should_fail: AtomicBool,
+            snapshot_calls: AtomicUsize,
+            exec_calls: AtomicUsize,
+            probe_calls: AtomicUsize,
+            restore_calls: AtomicUsize,
+            last_restored: Mutex<Option<StateSnapshot>>,
+        }
+
+        impl SyscallExecutor for BleRollbackExecutor<'_> {
+            fn execute(&self, tool: &SysAdminTool) -> ToolResult {
+                self.exec_calls.fetch_add(1, Ordering::SeqCst);
+                ToolResult::success(
+                    tool,
+                    15,
+                    ToolOutput::Mutated {
+                        summary: format!("executed {}", tool.name()),
+                    },
+                )
+            }
+
+            fn snapshot_before(&self, tool: &SysAdminTool) -> Result<Option<StateSnapshot>, String> {
+                self.snapshot_calls.fetch_add(1, Ordering::SeqCst);
+                match tool {
+                    SysAdminTool::BleConfigureAdvertising { instance, .. } => {
+                        Ok(Some(StateSnapshot::BleAdvertising {
+                            instance: instance.unwrap_or(1),
+                            previous_json: None,
+                        }))
+                    }
+                    SysAdminTool::BleConfigureAdapter { .. } => {
+                        Ok(Some(StateSnapshot::BleAdapterConfig {
+                            previous_json: r#"{"powered":true}"#.into(),
+                        }))
+                    }
+                    SysAdminTool::BlePairDevice { bdaddr, .. } => Ok(Some(StateSnapshot::BleBond {
+                        bdaddr: bdaddr.clone(),
+                        previous_bonds_json: None,
+                        had_bond: false,
+                    })),
+                    SysAdminTool::BleGattWrite {
+                        bdaddr,
+                        target,
+                        addr_type,
+                        security,
+                        ..
+                    } => Ok(Some(StateSnapshot::BleGattCharacteristic {
+                        bdaddr: bdaddr.clone(),
+                        addr_type: addr_type.unwrap_or(BleAddrType::Public),
+                        security: security.unwrap_or(BleSecurityLevel::Medium),
+                        target: target.clone(),
+                        previous_value_hex: Some("01".into()),
+                    })),
+                    SysAdminTool::BleConfigureGattServer { .. } => {
+                        Ok(Some(StateSnapshot::BleLocalGattTable {
+                            previous_json: r#"{"enabled":false}"#.into(),
+                        }))
+                    }
+                    other => Err(format!("unexpected snapshot request for {other:?}")),
+                }
+            }
+
+            fn restore_snapshot(&self, snapshot: &StateSnapshot) -> Result<String, String> {
+                self.restore_calls.fetch_add(1, Ordering::SeqCst);
+                if let Ok(mut guard) = self.last_restored.lock() {
+                    *guard = Some(snapshot.clone());
+                }
+                Ok(format!("restored {snapshot:?}"))
+            }
+
+            fn health_probe(&self, _snapshot: &StateSnapshot) -> Result<(), String> {
+                self.probe_calls.fetch_add(1, Ordering::SeqCst);
+                let paused = self.controller.watchdog().is_background_petting_paused();
+                self.paused_during_probe.store(paused, Ordering::SeqCst);
+                if self.probe_should_fail.load(Ordering::SeqCst) {
+                    Err("ble controller health probe failed".into())
+                } else {
+                    Ok(())
+                }
+            }
+
+            fn describe_pid(&self, _pid: u32) -> Option<ProcessSummary> {
+                None
+            }
+        }
+
+        let reversible_ble_tools = [
+            SysAdminTool::BleConfigureAdvertising {
+                enabled: true,
+                instance: Some(1),
+                preset: Some(BleAdvPreset::BthomeTelemetry),
+                raw_adv_hex: None,
+                raw_scan_rsp_hex: None,
+                beacon_target: None,
+                interval_ms: Some(1000),
+                tx_power_dbm: Some(0),
+                connectable: Some(false),
+                raw_unchecked: None,
+            },
+            SysAdminTool::BleConfigureAdapter {
+                powered: Some(true),
+                name: Some("svc0-ble".into()),
+                connectable: Some(true),
+                bondable: Some(true),
+                sc_mode: Some(BleScMode::Only),
+                io_cap: Some(BleIoCapability::DisplayYesNo),
+                privacy: Some(true),
+                passkey: Some(123456),
+            },
+            SysAdminTool::BlePairDevice {
+                bdaddr: "11:22:33:44:55:66".into(),
+                addr_type: Some(BleAddrType::Random),
+                security: Some(BleSecurityLevel::Fips),
+                passkey: Some(654321),
+            },
+            SysAdminTool::BleGattWrite {
+                bdaddr: "11:22:33:44:55:66".into(),
+                target: "181a".into(),
+                value_hex: "deadbeef".into(),
+                with_response: Some(true),
+                addr_type: Some(BleAddrType::Public),
+                security: Some(BleSecurityLevel::Medium),
+            },
+            SysAdminTool::BleConfigureGattServer {
+                enabled: true,
+                profile: Some("env_telemetry".into()),
+                service_uuid: None,
+                char_uuid: None,
+                value_hex: None,
+                permissions: Some(BleGattPermission::ReadNotify),
+                security: Some(BleSecurityLevel::High),
+            },
+        ];
+
+        for tool in &reversible_ble_tools {
+            let controller = EpollReflexController::with_software_watchdog(10)
+                .with_settle_delay(Duration::ZERO);
+            let mut rx = controller.subscribe();
+            let exec = BleRollbackExecutor {
+                controller: &controller,
+                paused_during_probe: AtomicBool::new(false),
+                probe_should_fail: AtomicBool::new(true),
+                snapshot_calls: AtomicUsize::new(0),
+                exec_calls: AtomicUsize::new(0),
+                probe_calls: AtomicUsize::new(0),
+                restore_calls: AtomicUsize::new(0),
+                last_restored: Mutex::new(None),
+            };
+
+            let outcome = controller.execute_guarded(tool, &exec, false);
+            match outcome {
+                GuardedExecutionOutcome::RolledBack {
+                    attempted,
+                    probe_error,
+                    restored_summary,
+                } => {
+                    assert!(attempted.ok);
+                    assert_eq!(probe_error, "ble controller health probe failed");
+                    assert!(restored_summary.starts_with("restored "));
+                }
+                other => panic!("expected RolledBack for {}, got {other:?}", tool.name()),
+            }
+
+            assert!(
+                exec.paused_during_probe.load(Ordering::SeqCst),
+                "watchdog background petting must be paused during health_probe for {}",
+                tool.name()
+            );
+            assert!(!controller.watchdog().is_background_petting_paused());
+            assert_eq!(exec.snapshot_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(exec.exec_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(exec.probe_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(exec.restore_calls.load(Ordering::SeqCst), 1);
+            assert!(exec.last_restored.lock().unwrap().is_some());
+            assert_eq!(controller.watchdog().pet_count(), 2);
+
+            let ev = rx.try_recv().expect("RollbackTriggered broadcast");
+            match &ev {
+                KernelEvent::RollbackTriggered {
+                    tool_name,
+                    reason,
+                    restored_summary,
+                } => {
+                    assert_eq!(tool_name, tool.name());
+                    assert_eq!(reason, "ble controller health probe failed");
+                    assert!(restored_summary.starts_with("restored "));
+                }
+                other => panic!("expected RollbackTriggered, got {other:?}"),
+            }
+            assert_eq!(controller.recent_events(5), vec![ev]);
+        }
+    }
+
+    #[test]
+    fn external_ble_events_broadcast_and_store_in_event_hub() {
+        let controller = EpollReflexController::with_software_watchdog(10);
+        let mut rx = controller.subscribe();
+
+        let ble_events = vec![
+            KernelEvent::BleAdvertisement {
+                bdaddr: "A4:C1:38:01:02:03".into(),
+                rssi_dbm: -54,
+                name: Some("ATC_010203".into()),
+                adv_hex: "0201060b16d2fc4002c4090164".into(),
+                sensor: Some(BleSensorTelemetry {
+                    format: "bthome_v2".into(),
+                    temperature_c: Some(25.0),
+                    humidity_pct: None,
+                    pressure_hpa: None,
+                    battery_pct: Some(100),
+                    voltage_mv: None,
+                    illuminance_lux: None,
+                    motion: None,
+                    contact_open: None,
+                    button_event: None,
+                    extra: None,
+                }),
+            },
+            KernelEvent::BleGattNotification {
+                bdaddr: "A4:C1:38:01:02:03".into(),
+                uuid: "2a6e".into(),
+                handle: 0x0012,
+                value_hex: "c409".into(),
+            },
+            KernelEvent::BleGattWrite {
+                peer_bdaddr: "12:34:56:78:9A:BC".into(),
+                uuid: "6e400002-b5a3-f393-e0a9-e50e24dcca9e".into(),
+                value_hex: "68656c6c6f".into(),
+            },
+            KernelEvent::BlePairingEvent {
+                bdaddr: "12:34:56:78:9A:BC".into(),
+                authenticated: true,
+                status: "bonded_sc_mitm".into(),
+            },
+        ];
+
+        for ev in &ble_events {
+            controller.push_synthetic_or_external_event(ev.clone());
+        }
+
+        for expected in &ble_events {
+            let received = rx.try_recv().expect("BLE event broadcast received");
+            assert_eq!(&received, expected);
+        }
+        assert_eq!(controller.recent_events(10), ble_events);
     }
 }

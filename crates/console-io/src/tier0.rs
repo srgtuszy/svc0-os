@@ -4,7 +4,7 @@ use abi_contract::{
     BenchOptions, BenchScope, ChaosKind, CpuGovernor, PluginCall, PluginFilter, RebootMode,
     ServiceAction, SignalKind, SysAdminTool, MAX_PROCESS_ROWS,
 };
-use script_engine::{parse_gpio_cli, parse_i2c_cli, parse_plugin_call_tokens};
+use script_engine::{parse_ble_cli, parse_gpio_cli, parse_i2c_cli, parse_plugin_call_tokens};
 
 /// Action requested by `!auto [on|off]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +149,7 @@ pub fn parse_tier0_command(line: &str) -> Option<Result<Tier0Command, String>> {
         "!wifi" => parse_wifi(rest).map(Tier0Command::Tool),
         "!gpio" => parse_gpio_cli(rest).map(Tier0Command::Tool),
         "!i2c" => parse_i2c_cli(rest).map(Tier0Command::Tool),
+        "!ble" => parse_ble_cli(rest).map(Tier0Command::Tool),
         "!script" => parse_script_cli(rest).map(Tier0Command::Script),
         "!plugin" => parse_plugin_cli(rest).map(Tier0Command::Plugin),
         "!prove-noshell" => expect_no_args(cmd, rest, Tier0Command::ProveNoShell),
@@ -209,6 +210,8 @@ pub fn help_text() -> &'static str {
         "                                      Raspberry Pi 5 RP1 / gpio_v2 line I/O\n",
         "  !i2c <scan <bus>|read <bus> <addr> <reg> [len]|write <bus> <addr> <reg> <val>>\n",
         "                                      Raspberry Pi 5 I2C sensor scan & register I/O\n",
+        "  !ble [status|config|scan|adv|pair|unpair|gatt|read|write|serve] ...\n",
+        "                                      BLE 5.0 IoT sensors, GATT, auth & raw AD packets\n",
         "  !script <list|show|check|run|compile|save-history|enable|disable|logs> ...\n",
         "                                      Run, compile, or schedule .svc0 IoT scripts\n",
         "  !plugin <list [--core|--pkg]|info <n>|enable <n>|disable <n>|reload|call <n> [k=v ...]>\n",
@@ -995,6 +998,25 @@ mod tests {
             parse_tier0_shortcut("!psi"),
             Some(SysAdminTool::GetPsiPressure)
         );
+        assert_eq!(
+            parse_tier0_shortcut("!ble"),
+            Some(SysAdminTool::BleStatus)
+        );
+    }
+
+    #[test]
+    fn parses_ble_tier0_commands_and_help() {
+        assert_eq!(
+            parse_tier0_command("!ble"),
+            Some(Ok(Tier0Command::Tool(SysAdminTool::BleStatus)))
+        );
+        assert_eq!(
+            parse_tier0_command("  !ble   status "),
+            Some(Ok(Tier0Command::Tool(SysAdminTool::BleStatus)))
+        );
+        let help = help_text();
+        assert!(help.contains("!ble [status|config|scan|adv|pair|unpair|gatt|read|write|serve]"));
+        assert!(help.contains("BLE 5.0 IoT sensors, GATT, auth & raw AD packets"));
     }
 
     #[test]

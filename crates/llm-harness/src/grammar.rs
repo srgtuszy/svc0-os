@@ -182,9 +182,38 @@ impl NfaBuilder {
         end
     }
 
-    /// JSON bounded unsigned integer delegating to [`Self::add_uint_range`].
+    /// General signed decimal range NFA builder (`i64::MIN <= min <= max <= i64::MAX`)
+    /// disallowing leading zeros and `"-0"`, with zero reachable dead states.
+    fn add_int_range(&mut self, from: usize, min: i64, max: i64) -> usize {
+        assert!(min <= max, "add_int_range: min ({min}) > max ({max})");
+        if min >= 0 {
+            return self.add_uint_range(from, min as u64, max as u64);
+        }
+        if max < 0 {
+            let neg = self.new_state();
+            self.add_byte(from, b'-', neg);
+            return self.add_uint_range(neg, max.unsigned_abs(), min.unsigned_abs());
+        }
+        let end = self.new_state();
+        let pos_end = self.add_uint_range(from, 0, max as u64);
+        self.add_eps(pos_end, end);
+        let neg = self.new_state();
+        self.add_byte(from, b'-', neg);
+        let neg_end = self.add_uint_range(neg, 1, min.unsigned_abs());
+        self.add_eps(neg_end, end);
+        end
+    }
+
+    /// JSON bounded integer delegating to [`Self::add_uint_range`] and [`Self::add_int_range`].
     fn add_uint(&mut self, from: usize, field_name: &str, min_two: bool) -> usize {
+        if field_name == "tx_power_dbm" {
+            return self.add_int_range(from, -40, 20);
+        }
         let (min, max) = match field_name {
+            "instance" => (1, 5),
+            "passkey" => (0, 999_999),
+            "duration_ms" => (100, 30_000),
+            "interval_ms" => (20, 10_240),
             "chip" | "bus" => (0, 15),
             "pin" => (0, 63),
             "addr" => (8, 119),
@@ -207,13 +236,14 @@ impl NfaBuilder {
         end
     }
 
-    fn add_string_field(&mut self, from: usize, field_name: &str) -> usize {
+    fn add_string_field(&mut self, from: usize, tag: &str, field_name: &str) -> usize {
         let q_open = self.add_literal(from, "\"");
         let inner_end = match field_name {
             "iface" => self.add_interface_name(q_open),
             "key" => self.add_sysctl_key(q_open),
             "path" => self.add_mount_path(q_open),
             "query" => self.add_identifier(q_open, 48, true, false, false),
+            "name" if tag == "ble_configure_adapter" => self.add_printable_ascii(q_open, 1, 32),
             "name" => self.add_identifier(q_open, 48, true, false, true),
             "service" => self.add_identifier(q_open, 32, false, false, false),
             "binary" => self.add_identifier(q_open, 32, true, true, true),
@@ -222,6 +252,14 @@ impl NfaBuilder {
             "ssid" => self.add_printable_ascii(q_open, 1, 32),
             "psk" => self.add_printable_ascii(q_open, 8, 63),
             "script" => self.add_script_target(q_open),
+            "bdaddr" => self.add_ble_bdaddr_inner(q_open),
+            "service_uuid" | "char_uuid" => self.add_ble_uuid_inner(q_open),
+            "target" => self.add_ble_gatt_target_inner(q_open),
+            "value_hex" => self.add_hex_bytes_inner(q_open, 1, 64),
+            "raw_adv_hex" => self.add_ble_ad_ltv_hex(q_open, false),
+            "raw_scan_rsp_hex" => self.add_ble_ad_ltv_hex(q_open, true),
+            "profile" => self.add_identifier(q_open, 24, false, false, false),
+            "filter" | "beacon_target" => self.add_ble_safe_filter_inner(q_open, 32),
             _ => self.add_safe_token(q_open, 256),
         };
         self.add_literal(inner_end, "\"")
@@ -270,6 +308,23 @@ impl NfaBuilder {
                 self.add_safe_token(q_open, *max_len as usize)
             }
             StringConstraint::KeyValueArg => self.add_kv_arg_inner(q_open),
+            StringConstraint::BleAddress => self.add_ble_bdaddr_inner(q_open),
+            StringConstraint::BleUuid => self.add_ble_uuid_inner(q_open),
+            StringConstraint::BleGattTarget => self.add_ble_gatt_target_inner(q_open),
+            StringConstraint::HexBytes {
+                min_bytes,
+                max_bytes,
+            } => {
+                if (*min_bytes as u16) > *max_bytes || *max_bytes == 0 {
+                    return Err(format!(
+                        "StringConstraint::HexBytes invalid bounds {min_bytes}..{max_bytes}"
+                    ));
+                }
+                self.add_hex_bytes_inner(q_open, *min_bytes as usize, *max_bytes as usize)
+            }
+            StringConstraint::BleAdLtvHex { allow_empty } => {
+                self.add_ble_ad_ltv_hex(q_open, *allow_empty)
+            }
         };
         Ok(self.add_literal(inner_end, "\""))
     }
@@ -281,6 +336,12 @@ impl NfaBuilder {
                     return Err(format!("ParamType::Uint min ({min}) > max ({max})"));
                 }
                 Ok(self.add_uint_range(from, *min, *max))
+            }
+            ParamType::Int { min, max } => {
+                if min > max {
+                    return Err(format!("ParamType::Int min ({min}) > max ({max})"));
+                }
+                Ok(self.add_int_range(from, *min, *max))
             }
             ParamType::Bool => Ok(self.add_bool(from)),
             ParamType::Enum { values } => {
@@ -419,7 +480,7 @@ impl NfaBuilder {
             }
         }
         let end = self.new_state();
-        if max_len > 64 {
+        if max_len > 128 {
             let mut cur = from;
             for _ in 0..min_len {
                 let nxt = self.new_state();
@@ -434,11 +495,12 @@ impl NfaBuilder {
             return end;
         }
 
+        let bounded_max = max_len.min(64).max(min_len);
         if min_len == 0 {
             self.add_eps(from, end);
         }
         let mut prev = from;
-        for i in 1..=max_len {
+        for i in 1..=bounded_max {
             let next = self.new_state();
             self.add_bytes(prev, &chars, next);
             if i >= min_len {
@@ -499,6 +561,220 @@ impl NfaBuilder {
             }
         }
         end
+    }
+
+    fn add_ble_bdaddr_inner(&mut self, from: usize) -> usize {
+        // Exact 17-char MAC: [0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}
+        let hex = b"0123456789abcdefABCDEF";
+        let mut cur = from;
+        for oct in 0..6 {
+            if oct > 0 {
+                let colon = self.new_state();
+                self.add_byte(cur, b':', colon);
+                cur = colon;
+            }
+            let h1 = self.new_state();
+            self.add_bytes(cur, hex, h1);
+            let h2 = self.new_state();
+            self.add_bytes(h1, hex, h2);
+            cur = h2;
+        }
+        cur
+    }
+
+    fn add_ble_gatt_target_inner(&mut self, from: usize) -> usize {
+        let end = self.new_state();
+
+        // 4-hex UUID or 36-char 8-4-4-4-12 UUID
+        let uuid_end = self.add_ble_uuid_inner(from);
+        self.add_eps(uuid_end, end);
+
+        // "handle:0x"[non-zero 1..=4 hex]
+        let h_prefix = self.add_literal(from, "handle:0x");
+        let h_end = self.add_nonzero_hex_u16(h_prefix);
+        self.add_eps(h_end, end);
+
+        // "0x"[non-zero 1..=4 hex]
+        let x_prefix = self.add_literal(from, "0x");
+        let x_end = self.add_nonzero_hex_u16(x_prefix);
+        self.add_eps(x_end, end);
+
+        // Identifier alias `[a-zA-Z1-9_-][a-zA-Z0-9_-]{0,23}` (never starts with `'0'` so `"0x0"` is excluded)
+        let mut first = Vec::new();
+        first.extend(b'a'..=b'z');
+        first.extend(b'A'..=b'Z');
+        first.extend(b'1'..=b'9');
+        first.extend([b'_', b'-']);
+        let mut rest = first.clone();
+        rest.push(b'0');
+
+        let mut prev = self.new_state();
+        self.add_bytes(from, &first, prev);
+        self.add_eps(prev, end);
+        for _ in 1..24 {
+            let nxt = self.new_state();
+            self.add_bytes(prev, &rest, nxt);
+            self.add_eps(nxt, end);
+            prev = nxt;
+        }
+        end
+    }
+
+    fn add_hex_bytes_inner(&mut self, from: usize, min_bytes: usize, max_bytes: usize) -> usize {
+        let hex = b"0123456789abcdefABCDEF";
+        let end = self.new_state();
+        if min_bytes == 0 {
+            self.add_eps(from, end);
+        }
+        let cap = max_bytes.min(64).max(min_bytes);
+        let mut prev = from;
+        for i in 1..=cap {
+            let h1 = self.new_state();
+            let h2 = self.new_state();
+            self.add_bytes(prev, hex, h1);
+            self.add_bytes(h1, hex, h2);
+            if i >= min_bytes {
+                self.add_eps(h2, end);
+            }
+            prev = h2;
+        }
+        end
+    }
+
+    fn add_ble_safe_filter_inner(&mut self, from: usize, max_len: usize) -> usize {
+        let mut allowed = Vec::new();
+        allowed.extend(b'a'..=b'z');
+        allowed.extend(b'A'..=b'Z');
+        allowed.extend(b'0'..=b'9');
+        allowed.extend([b'_', b'.', b':', b'/', b'-']);
+        let end = self.new_state();
+        let mut prev = from;
+        for _ in 0..max_len {
+            let nxt = self.new_state();
+            self.add_bytes(prev, &allowed, nxt);
+            self.add_eps(nxt, end);
+            prev = nxt;
+        }
+        end
+    }
+
+    /// Emit 4-hex short UUID (`[0-9a-fA-F]{4}`) or 36-char canonical UUID (`8-4-4-4-12`).
+    fn add_ble_uuid_inner(&mut self, from: usize) -> usize {
+        let hex = b"0123456789abcdefABCDEF";
+        let end = self.new_state();
+        let mut cur = from;
+        for _ in 0..4 {
+            let nxt = self.new_state();
+            self.add_bytes(cur, hex, nxt);
+            cur = nxt;
+        }
+        self.add_eps(cur, end);
+        // Complete first 8 hex digits, then `-4-4-4-12`
+        for _ in 0..4 {
+            let nxt = self.new_state();
+            self.add_bytes(cur, hex, nxt);
+            cur = nxt;
+        }
+        for &seg_len in &[4usize, 4, 4, 12] {
+            let dash = self.new_state();
+            self.add_byte(cur, b'-', dash);
+            cur = dash;
+            for _ in 0..seg_len {
+                let nxt = self.new_state();
+                self.add_bytes(cur, hex, nxt);
+                cur = nxt;
+            }
+        }
+        self.add_eps(cur, end);
+        end
+    }
+
+    /// Emit non-zero 1..=4 hex digits (`0x0001..=0xffff`, rejecting `0`, `00`, `000`, `0000`).
+    fn add_nonzero_hex_u16(&mut self, from: usize) -> usize {
+        let hex = b"0123456789abcdefABCDEF";
+        let nz_hex = b"123456789abcdefABCDEF";
+        let end = self.new_state();
+
+        let z1 = self.new_state();
+        let z2 = self.new_state();
+        let z3 = self.new_state();
+        let nz1 = self.new_state();
+        let nz2 = self.new_state();
+        let nz3 = self.new_state();
+        let nz4 = self.new_state();
+
+        self.add_byte(from, b'0', z1);
+        self.add_bytes(from, nz_hex, nz1);
+
+        self.add_byte(z1, b'0', z2);
+        self.add_bytes(z1, nz_hex, nz2);
+        self.add_bytes(nz1, hex, nz2);
+
+        self.add_byte(z2, b'0', z3);
+        self.add_bytes(z2, nz_hex, nz3);
+        self.add_bytes(nz2, hex, nz3);
+
+        self.add_bytes(z3, nz_hex, nz4);
+        self.add_bytes(nz3, hex, nz4);
+
+        for st in [nz1, nz2, nz3, nz4] {
+            self.add_eps(st, end);
+        }
+        end
+    }
+
+    /// Emit bounded BLE Advertising Data LTV hex (`1..=4` elements, each `[len=01..=1f][hex^{2*len}]`),
+    /// guaranteeing every accepted sequence passes `validate_ble_ad_ltv` and stays `<= 128 B <= 251 B`.
+    fn add_ble_ad_ltv_hex(&mut self, from: usize, allow_empty: bool) -> usize {
+        let end = self.new_state();
+        if allow_empty {
+            self.add_eps(from, end);
+        }
+        let mut cur = from;
+        for _ in 0..4 {
+            let elem_end = self.add_one_ltv_element(cur);
+            self.add_eps(elem_end, end);
+            cur = elem_end;
+        }
+        end
+    }
+
+    fn add_one_ltv_element(&mut self, from: usize) -> usize {
+        let hex = b"0123456789abcdefABCDEF";
+        let mut tail = Vec::with_capacity(63);
+        for _ in 0..=62 {
+            tail.push(self.new_state());
+        }
+        for k in 1..=62 {
+            self.add_bytes(tail[k], hex, tail[k - 1]);
+        }
+
+        // First length nibble `'0'`: second nibble `'1'..='9'`, `'a'..='f'` -> 1..=15 bytes
+        let n0 = self.new_state();
+        self.add_byte(from, b'0', n0);
+        for d in 1u8..=9 {
+            self.add_byte(n0, b'0' + d, tail[2 * usize::from(d)]);
+        }
+        for (idx, (lo, hi)) in (b'a'..=b'f').zip(b'A'..=b'F').enumerate() {
+            let len = 10 + idx;
+            self.add_byte(n0, lo, tail[2 * len]);
+            self.add_byte(n0, hi, tail[2 * len]);
+        }
+
+        // First length nibble `'1'`: second nibble `'0'..='9'`, `'a'..='f'` -> 16..=31 bytes
+        let n1 = self.new_state();
+        self.add_byte(from, b'1', n1);
+        for d in 0u8..=9 {
+            let len = 16 + usize::from(d);
+            self.add_byte(n1, b'0' + d, tail[2 * len]);
+        }
+        for (idx, (lo, hi)) in (b'a'..=b'f').zip(b'A'..=b'F').enumerate() {
+            let len = 26 + idx;
+            self.add_byte(n1, lo, tail[2 * len]);
+            self.add_byte(n1, hi, tail[2 * len]);
+        }
+
+        tail[0]
     }
 
     fn add_safe_token(&mut self, from: usize, max_len: usize) -> usize {
@@ -720,7 +996,6 @@ impl NfaBuilder {
             }
             return end;
         }
-
         // Build lowercase trie over FORBIDDEN_SHELL_BINARIES
         let mut trie_children: Vec<BTreeMap<u8, usize>> = vec![BTreeMap::new()];
         let mut trie_terminal: Vec<bool> = vec![false];
@@ -809,20 +1084,23 @@ impl NfaBuilder {
     }
 
     /// Emit managed file path under `/etc/`, `/var/www/`, or `/data/` without `..`, trailing `/`,
-    /// `/etc/apk/keys*`, or `PROTECTED_FILE_PATHS`.
+    /// `.lock.json`, `/etc/apk/keys*`, `/etc/svc0/{plugins,services}*`, or `PROTECTED_FILE_PATHS`.
     fn add_managed_file_path(&mut self, from: usize) -> usize {
-        // Safe relative path segment chars: non-dot `[a-zA-Z0-9_-]`, single `.` allowed when not `..`
+        // Compile managed-path grammar into a compact local DFA (~600 states) with `.lock.json`
+        // excluded locally so `.lock.json` KMP product states never multiply non-path string fields.
+        let mut sub_nfa = NfaBuilder::default();
+        let sub_start = sub_nfa.new_state();
+        let sub_end = sub_nfa.new_state();
+
         let mut seg_non_dot = Vec::new();
         seg_non_dot.extend(b'a'..=b'z');
         seg_non_dot.extend(b'A'..=b'Z');
         seg_non_dot.extend(b'0'..=b'9');
         seg_non_dot.extend([b'_', b'-']);
 
-        let end = self.new_state();
         for &prefix in &["/var/www/", "/data/", "/etc/"] {
-            let p_state = self.add_literal(from, prefix);
+            let p_state = sub_nfa.add_literal(sub_start, prefix);
             if prefix == "/etc/" {
-                // Exclude exact protected `/etc/...` suffixes and `/etc/apk/keys*` via prefix trie
                 let forbidden_etc = [
                     "shadow",
                     "gshadow",
@@ -831,22 +1109,61 @@ impl NfaBuilder {
                     "ssh/ssh_host_ed25519_key",
                     "wpa_supplicant/wpa_supplicant.conf",
                     "apk/keys",
+                    "svc0/plugins",
+                    "svc0/services",
                 ];
-                let rel_end = self.add_rel_path_excluding(p_state, &forbidden_etc, "apk/keys");
-                self.add_eps(rel_end, end);
+                let forbidden_etc_prefixes = ["apk/keys", "svc0/plugins", "svc0/services"];
+                let rel_end =
+                    sub_nfa.add_rel_path_excluding(p_state, &forbidden_etc, &forbidden_etc_prefixes);
+                sub_nfa.add_eps(rel_end, sub_end);
             } else if prefix == "/data/" {
                 let forbidden_data = [
                     "etc/ssh/ssh_host_ed25519_key",
                     "etc/wpa_supplicant/wpa_supplicant.conf",
+                    "var/lib/svc0/ble/bonds.json",
+                    "overlay/upper/var/lib/svc0/ble/bonds.json",
+                    "etc/svc0/plugins",
+                    "etc/svc0/services",
                 ];
-                let rel_end = self.add_rel_path_excluding(p_state, &forbidden_data, "");
-                self.add_eps(rel_end, end);
+                let forbidden_data_prefixes = ["etc/svc0/plugins", "etc/svc0/services"];
+                let rel_end = sub_nfa.add_rel_path_excluding(
+                    p_state,
+                    &forbidden_data,
+                    &forbidden_data_prefixes,
+                );
+                sub_nfa.add_eps(rel_end, sub_end);
             } else {
-                let rel_end = self.add_rel_path_simple(p_state, &seg_non_dot);
-                self.add_eps(rel_end, end);
+                let rel_end = sub_nfa.add_rel_path_simple(p_state, &seg_non_dot);
+                sub_nfa.add_eps(rel_end, sub_end);
             }
         }
         let _ = PROTECTED_FILE_PATHS;
+
+        let mut sub_accept = BTreeSet::new();
+        sub_accept.insert(sub_end);
+        let sub_dfa = sub_nfa
+            .determinize(sub_start, &sub_accept)
+            .without_substring(b".lock.json");
+
+        let end = self.new_state();
+        let mut mapped = Vec::with_capacity(sub_dfa.states.len());
+        for _ in 0..sub_dfa.states.len() {
+            mapped.push(self.new_state());
+        }
+        if let Some(&entry) = mapped.first() {
+            self.add_eps(from, entry);
+        }
+        for (i, st) in sub_dfa.states.iter().enumerate() {
+            let src = mapped[i];
+            if st.is_accept {
+                self.add_eps(src, end);
+            }
+            for (byte, &dst) in st.transitions.iter().enumerate() {
+                if dst != INVALID_STATE {
+                    self.add_byte(src, byte as u8, mapped[dst as usize]);
+                }
+            }
+        }
         end
     }
 
@@ -898,7 +1215,7 @@ impl NfaBuilder {
         &mut self,
         from: usize,
         exact_forbidden: &[&str],
-        forbidden_prefix: &str,
+        forbidden_prefixes: &[&str],
     ) -> usize {
         let mut seg_non_dot = Vec::new();
         seg_non_dot.extend(b'a'..=b'z');
@@ -927,7 +1244,7 @@ impl NfaBuilder {
                 n = nxt;
             }
             trie_exact_bad[n] = true;
-            if !forbidden_prefix.is_empty() && w == forbidden_prefix {
+            if forbidden_prefixes.contains(&w) {
                 trie_prefix_bad[n] = true;
             }
         }
@@ -1266,6 +1583,21 @@ impl SchemaDfa {
             }
             let after_open_paren = nfa.add_literal(start, &format!("{}(", spec.name));
 
+            if spec.name == "ble_configure_advertising" {
+                let before_close =
+                    emit_pythonic_ble_configure_advertising(&mut nfa, after_open_paren, spec)?;
+                let closed = nfa.add_literal(before_close, ")");
+                nfa.add_eps(closed, accept);
+                continue;
+            }
+            if spec.name == "ble_configure_gatt_server" {
+                let before_close =
+                    emit_pythonic_ble_configure_gatt_server(&mut nfa, after_open_paren, spec)?;
+                let closed = nfa.add_literal(before_close, ")");
+                nfa.add_eps(closed, accept);
+                continue;
+            }
+
             // Two-track optional parameter NFA so an optional first parameter `p_0`
             // (e.g. `gpio_read(chip?: u8, pin: u8)` -> `gpio_read(pin=17)`) never emits a leading comma.
             let mut cur_empty: Option<usize> = Some(after_open_paren);
@@ -1405,32 +1737,8 @@ impl SchemaDfa {
                 .as_ref()
                 .ok_or_else(|| "variant subschema missing `object` validation".to_string())?;
             let tag_name = extract_tool_tag(ov)?;
-            let mut cur = nfa.add_literal(tag_start, &format!("\"{tag_name}\""));
-
-            for (field_name, field_schema) in canonical_property_order(&tag_name, &ov.properties) {
-                let is_required = ov.required.contains(field_name);
-                let field_start = nfa.new_state();
-                if !is_required {
-                    nfa.add_eps(cur, field_start);
-                }
-                let after_comma = nfa.add_literal(cur, ",");
-                let after_ws_c = nfa.add_opt_space(after_comma);
-                let after_fname = nfa.add_literal(after_ws_c, &format!("\"{field_name}\""));
-                let after_ws_f = nfa.add_opt_space(after_fname);
-                let after_fcolon = nfa.add_literal(after_ws_f, ":");
-                let val_start = nfa.add_opt_space(after_fcolon);
-
-                let val_end = emit_property_value(
-                    &mut nfa,
-                    val_start,
-                    &tag_name,
-                    field_name,
-                    field_schema,
-                    &tool_root,
-                )?;
-                nfa.add_eps(val_end, field_start);
-                cur = field_start;
-            }
+            let tag_end = nfa.add_literal(tag_start, &format!("\"{tag_name}\""));
+            let cur = emit_variant_fields(&mut nfa, tag_end, &tag_name, ov, &tool_root, true)?;
 
             let inner_before_close = nfa.add_opt_space(cur);
             let inner_closed = nfa.add_literal(inner_before_close, "}");
@@ -1485,35 +1793,8 @@ impl SchemaDfa {
                 .ok_or_else(|| "variant subschema missing `object` validation".to_string())?;
 
             let tag_name = extract_tool_tag(ov)?;
-            let mut cur = nfa.add_literal(tag_start, &format!("\"{tag_name}\""));
-
-            // Sort/emit non-`tool` properties in canonical struct order for each variant
-            for (field_name, field_schema) in canonical_property_order(&tag_name, &ov.properties)
-            {
-                let is_required = ov.required.contains(field_name);
-                let field_start = nfa.new_state();
-                if !is_required {
-                    // Optional field may be omitted completely
-                    nfa.add_eps(cur, field_start);
-                }
-
-                let after_comma = nfa.add_literal(cur, ",");
-                let after_ws_c = nfa.add_opt_space(after_comma);
-                let after_fname = nfa.add_literal(after_ws_c, &format!("\"{field_name}\""));
-                let after_fcolon = nfa.add_literal(after_fname, ":");
-                let val_start = nfa.add_opt_space(after_fcolon);
-
-                let val_end = emit_property_value(
-                    &mut nfa,
-                    val_start,
-                    &tag_name,
-                    field_name,
-                    field_schema,
-                    root,
-                )?;
-                nfa.add_eps(val_end, field_start);
-                cur = field_start;
-            }
+            let tag_end = nfa.add_literal(tag_start, &format!("\"{tag_name}\""));
+            let cur = emit_variant_fields(&mut nfa, tag_end, &tag_name, ov, root, false)?;
 
             let closed = nfa.add_literal(cur, "}");
             nfa.add_eps(closed, accept);
@@ -1559,9 +1840,6 @@ impl SchemaDfa {
     fn apply_global_exclusions(dfa: Self) -> Self {
         const FORBIDDEN_SH_PATH: &[u8] = &[b'/', b'b', b'i', b'n', b'/', b's', b'h'];
         dfa.without_substring(FORBIDDEN_SH_PATH)
-            .without_substring(b".lock.json")
-            .without_substring(b"/svc0/plugins")
-            .without_substring(b"/svc0/services")
     }
 
     /// Intersect this DFA with the complement of `.*needle.*` (KMP product construction)
@@ -1676,6 +1954,122 @@ impl SchemaDfa {
     }
 }
 
+fn emit_py_req_param(
+    nfa: &mut NfaBuilder,
+    from: usize,
+    spec: &PluginSpec,
+    param_name: &str,
+) -> Result<usize, String> {
+    let p = spec
+        .params
+        .iter()
+        .find(|p| p.name == param_name)
+        .ok_or_else(|| format!("plugin '{}' missing parameter '{param_name}'", spec.name))?;
+    let comma = nfa.add_literal(from, ",");
+    let ws = nfa.add_opt_space(comma);
+    let eq = nfa.add_literal(ws, &format!("{param_name}="));
+    nfa.add_param_type(eq, &p.ty)
+}
+
+fn emit_py_opt_param(
+    nfa: &mut NfaBuilder,
+    from: usize,
+    spec: &PluginSpec,
+    param_name: &str,
+) -> Result<usize, String> {
+    let next = nfa.new_state();
+    nfa.add_eps(from, next);
+    let val_end = emit_py_req_param(nfa, from, spec, param_name)?;
+    nfa.add_eps(val_end, next);
+    Ok(next)
+}
+
+fn emit_pythonic_ble_configure_advertising(
+    nfa: &mut NfaBuilder,
+    after_open_paren: usize,
+    spec: &PluginSpec,
+) -> Result<usize, String> {
+    let en_eq = nfa.add_literal(after_open_paren, "enabled=");
+    let false_end = nfa.add_literal(en_eq, "false");
+    let true_end = nfa.add_literal(en_eq, "true");
+
+    // Path A (`enabled=false`): `instance` optional, `preset` optional -> `after_preset_ok`
+    let a_inst = emit_py_opt_param(nfa, false_end, spec, "instance")?;
+    let after_preset_ok = emit_py_opt_param(nfa, a_inst, spec, "preset")?;
+
+    // Path B/C (`enabled=true`): `instance` optional
+    let t_inst = emit_py_opt_param(nfa, true_end, spec, "instance")?;
+    // Path B: non-custom preset -> joins `after_preset_ok`
+    let b_comma = nfa.add_literal(t_inst, ",");
+    let b_ws = nfa.add_opt_space(b_comma);
+    let b_eq = nfa.add_literal(b_ws, "preset=");
+    let b_preset_end = nfa.add_enum_strings(
+        b_eq,
+        &[
+            "bthome_telemetry".into(),
+            "ibeacon".into(),
+            "eddystone_url".into(),
+            "gatt_peripheral".into(),
+        ],
+    );
+    nfa.add_eps(b_preset_end, after_preset_ok);
+
+    // Path C: omitted or `"custom"` preset -> `after_preset_custom`
+    let after_preset_custom = nfa.new_state();
+    nfa.add_eps(t_inst, after_preset_custom);
+    let c_comma = nfa.add_literal(t_inst, ",");
+    let c_ws = nfa.add_opt_space(c_comma);
+    let c_custom = nfa.add_literal(c_ws, "preset=\"custom\"");
+    nfa.add_eps(c_custom, after_preset_custom);
+
+    // `raw_adv_hex`: optional on Path A/B, present on Subpath C1, omitted on Subpath C2
+    let after_raw_adv = emit_py_opt_param(nfa, after_preset_ok, spec, "raw_adv_hex")?;
+    let c1_adv = emit_py_req_param(nfa, after_preset_custom, spec, "raw_adv_hex")?;
+    nfa.add_eps(c1_adv, after_raw_adv);
+
+    let after_scan_rsp = emit_py_opt_param(nfa, after_raw_adv, spec, "raw_scan_rsp_hex")?;
+    let after_beacon = emit_py_opt_param(nfa, after_scan_rsp, spec, "beacon_target")?;
+
+    // Subpath C2 (`raw_adv_hex` omitted): `raw_scan_rsp_hex` optional, `beacon_target` required
+    let c2_scan = emit_py_opt_param(nfa, after_preset_custom, spec, "raw_scan_rsp_hex")?;
+    let c2_bt = emit_py_req_param(nfa, c2_scan, spec, "beacon_target")?;
+    nfa.add_eps(c2_bt, after_beacon);
+
+    let mut cur = after_beacon;
+    for tail in ["interval_ms", "tx_power_dbm", "connectable", "raw_unchecked"] {
+        cur = emit_py_opt_param(nfa, cur, spec, tail)?;
+    }
+    Ok(cur)
+}
+
+fn emit_pythonic_ble_configure_gatt_server(
+    nfa: &mut NfaBuilder,
+    after_open_paren: usize,
+    spec: &PluginSpec,
+) -> Result<usize, String> {
+    let en_eq = nfa.add_literal(after_open_paren, "enabled=");
+    let false_end = nfa.add_literal(en_eq, "false");
+    let true_end = nfa.add_literal(en_eq, "true");
+
+    // Path A (`enabled=false`): `profile` optional, `service_uuid` optional
+    let a_prof = emit_py_opt_param(nfa, false_end, spec, "profile")?;
+    let after_svc = emit_py_opt_param(nfa, a_prof, spec, "service_uuid")?;
+
+    // Path B1 (`enabled=true`, `profile` present): joins `a_prof` (`service_uuid` optional)
+    let b1_prof = emit_py_req_param(nfa, true_end, spec, "profile")?;
+    nfa.add_eps(b1_prof, a_prof);
+
+    // Path B2 (`enabled=true`, `profile` omitted): `service_uuid` required
+    let b2_svc = emit_py_req_param(nfa, true_end, spec, "service_uuid")?;
+    nfa.add_eps(b2_svc, after_svc);
+
+    let mut cur = after_svc;
+    for tail in ["char_uuid", "value_hex", "permissions", "security"] {
+        cur = emit_py_opt_param(nfa, cur, spec, tail)?;
+    }
+    Ok(cur)
+}
+
 fn extract_tool_tag(ov: &schemars::schema::ObjectValidation) -> Result<String, String> {
     let tool_schema = ov
         .properties
@@ -1692,6 +2086,238 @@ fn extract_tool_tag(ov: &schemars::schema::ObjectValidation) -> Result<String, S
         }
     }
     Err("could not extract `tool` tag string from schema".to_string())
+}
+
+fn emit_field_value_start(
+    nfa: &mut NfaBuilder,
+    cur: usize,
+    field_name: &str,
+    opt_space_before_colon: bool,
+) -> usize {
+    let after_comma = nfa.add_literal(cur, ",");
+    let after_ws_c = nfa.add_opt_space(after_comma);
+    let after_fname = nfa.add_literal(after_ws_c, &format!("\"{field_name}\""));
+    let after_ws_f = if opt_space_before_colon {
+        nfa.add_opt_space(after_fname)
+    } else {
+        after_fname
+    };
+    let after_fcolon = nfa.add_literal(after_ws_f, ":");
+    nfa.add_opt_space(after_fcolon)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_schema_field(
+    nfa: &mut NfaBuilder,
+    cur: usize,
+    tag_name: &str,
+    field_name: &str,
+    force_required: bool,
+    ov: &schemars::schema::ObjectValidation,
+    root: &RootSchema,
+    opt_space_before_colon: bool,
+) -> Result<usize, String> {
+    let field_schema = ov
+        .properties
+        .get(field_name)
+        .ok_or_else(|| format!("variant `{tag_name}` missing `{field_name}` property"))?;
+    let is_required = force_required || ov.required.contains(field_name);
+    let next = nfa.new_state();
+    if !is_required {
+        nfa.add_eps(cur, next);
+    }
+    let val_start = emit_field_value_start(nfa, cur, field_name, opt_space_before_colon);
+    let val_end = emit_property_value(nfa, val_start, tag_name, field_name, field_schema, root)?;
+    nfa.add_eps(val_end, next);
+    Ok(next)
+}
+
+fn emit_variant_fields(
+    nfa: &mut NfaBuilder,
+    tag_end: usize,
+    tag_name: &str,
+    ov: &schemars::schema::ObjectValidation,
+    root: &RootSchema,
+    opt_space_before_colon: bool,
+) -> Result<usize, String> {
+    if tag_name == "ble_configure_advertising" {
+        return emit_ble_configure_advertising_fields(
+            nfa,
+            tag_end,
+            tag_name,
+            ov,
+            root,
+            opt_space_before_colon,
+        );
+    }
+    if tag_name == "ble_configure_gatt_server" {
+        return emit_ble_configure_gatt_server_fields(
+            nfa,
+            tag_end,
+            tag_name,
+            ov,
+            root,
+            opt_space_before_colon,
+        );
+    }
+    let mut cur = tag_end;
+    for (field_name, field_schema) in canonical_property_order(tag_name, &ov.properties) {
+        let is_required = ov.required.contains(field_name);
+        let field_start = nfa.new_state();
+        if !is_required {
+            nfa.add_eps(cur, field_start);
+        }
+        let val_start = emit_field_value_start(nfa, cur, field_name, opt_space_before_colon);
+        let val_end = emit_property_value(nfa, val_start, tag_name, field_name, field_schema, root)?;
+        nfa.add_eps(val_end, field_start);
+        cur = field_start;
+    }
+    Ok(cur)
+}
+
+fn emit_ble_configure_advertising_fields(
+    nfa: &mut NfaBuilder,
+    tag_end: usize,
+    tag_name: &str,
+    ov: &schemars::schema::ObjectValidation,
+    root: &RootSchema,
+    opt_ws: bool,
+) -> Result<usize, String> {
+    // 1. `enabled` (required boolean)
+    let en_val = emit_field_value_start(nfa, tag_end, "enabled", opt_ws);
+    let false_end = nfa.add_literal(en_val, "false");
+    let true_end = nfa.add_literal(en_val, "true");
+
+    // 2. Path A (`enabled: false`): `instance` optional, `preset` optional -> `after_preset_ok`
+    let a_inst = emit_schema_field(nfa, false_end, tag_name, "instance", false, ov, root, opt_ws)?;
+    let after_preset_ok =
+        emit_schema_field(nfa, a_inst, tag_name, "preset", false, ov, root, opt_ws)?;
+
+    // 3. Path B/C (`enabled: true`): `instance` optional
+    let t_inst = emit_schema_field(nfa, true_end, tag_name, "instance", false, ov, root, opt_ws)?;
+    // Path B: required non-custom preset -> joins `after_preset_ok`
+    let b_preset_val = emit_field_value_start(nfa, t_inst, "preset", opt_ws);
+    let b_preset_end = nfa.add_enum_strings(
+        b_preset_val,
+        &[
+            "bthome_telemetry".into(),
+            "ibeacon".into(),
+            "eddystone_url".into(),
+            "gatt_peripheral".into(),
+        ],
+    );
+    nfa.add_eps(b_preset_end, after_preset_ok);
+
+    // Path C: omitted / `null` / `"custom"` preset -> `after_preset_custom`
+    let after_preset_custom = nfa.new_state();
+    nfa.add_eps(t_inst, after_preset_custom);
+    let c_preset_val = emit_field_value_start(nfa, t_inst, "preset", opt_ws);
+    let c_custom = nfa.add_literal(c_preset_val, "\"custom\"");
+    let c_null = nfa.add_literal(c_preset_val, "null");
+    nfa.add_eps(c_custom, after_preset_custom);
+    nfa.add_eps(c_null, after_preset_custom);
+
+    // 4. `raw_adv_hex`: optional on Path A/B, required non-null on Subpath C1, null/omitted on Subpath C2
+    let after_raw_adv = emit_schema_field(
+        nfa,
+        after_preset_ok,
+        tag_name,
+        "raw_adv_hex",
+        false,
+        ov,
+        root,
+        opt_ws,
+    )?;
+
+    let c2_adv_omitted = nfa.new_state();
+    nfa.add_eps(after_preset_custom, c2_adv_omitted);
+    let c_adv_val = emit_field_value_start(nfa, after_preset_custom, "raw_adv_hex", opt_ws);
+    let c_adv_null = nfa.add_literal(c_adv_val, "null");
+    nfa.add_eps(c_adv_null, c2_adv_omitted);
+    let c_adv_str = nfa.add_string_field(c_adv_val, tag_name, "raw_adv_hex");
+    nfa.add_eps(c_adv_str, after_raw_adv);
+
+    // 5. `raw_scan_rsp_hex` & `beacon_target`: both optional after `after_raw_adv`;
+    //    on Subpath C2 `beacon_target` is required non-null.
+    let after_scan_rsp = emit_schema_field(
+        nfa,
+        after_raw_adv,
+        tag_name,
+        "raw_scan_rsp_hex",
+        false,
+        ov,
+        root,
+        opt_ws,
+    )?;
+    let after_beacon = emit_schema_field(
+        nfa,
+        after_scan_rsp,
+        tag_name,
+        "beacon_target",
+        false,
+        ov,
+        root,
+        opt_ws,
+    )?;
+
+    let c2_scan_rsp = emit_schema_field(
+        nfa,
+        c2_adv_omitted,
+        tag_name,
+        "raw_scan_rsp_hex",
+        false,
+        ov,
+        root,
+        opt_ws,
+    )?;
+    let c2_bt_val = emit_field_value_start(nfa, c2_scan_rsp, "beacon_target", opt_ws);
+    let c2_bt_str = nfa.add_string_field(c2_bt_val, tag_name, "beacon_target");
+    nfa.add_eps(c2_bt_str, after_beacon);
+
+    // 6. Tail optional fields
+    let mut cur = after_beacon;
+    for f in ["interval_ms", "tx_power_dbm", "connectable", "raw_unchecked"] {
+        cur = emit_schema_field(nfa, cur, tag_name, f, false, ov, root, opt_ws)?;
+    }
+    Ok(cur)
+}
+
+fn emit_ble_configure_gatt_server_fields(
+    nfa: &mut NfaBuilder,
+    tag_end: usize,
+    tag_name: &str,
+    ov: &schemars::schema::ObjectValidation,
+    root: &RootSchema,
+    opt_ws: bool,
+) -> Result<usize, String> {
+    let en_val = emit_field_value_start(nfa, tag_end, "enabled", opt_ws);
+    let false_end = nfa.add_literal(en_val, "false");
+    let true_end = nfa.add_literal(en_val, "true");
+
+    // Path A (`enabled: false`): `profile` optional, `service_uuid` optional
+    let a_prof = emit_schema_field(nfa, false_end, tag_name, "profile", false, ov, root, opt_ws)?;
+    let after_svc =
+        emit_schema_field(nfa, a_prof, tag_name, "service_uuid", false, ov, root, opt_ws)?;
+
+    // Path B (`enabled: true`): either `profile` non-null (joining `a_prof`), OR `profile` null/omitted + `service_uuid` non-null
+    let b1_prof_val = emit_field_value_start(nfa, true_end, "profile", opt_ws);
+    let b1_prof_str = nfa.add_string_field(b1_prof_val, tag_name, "profile");
+    nfa.add_eps(b1_prof_str, a_prof);
+
+    let b2_prof = nfa.new_state();
+    nfa.add_eps(true_end, b2_prof);
+    let b2_prof_val = emit_field_value_start(nfa, true_end, "profile", opt_ws);
+    let b2_prof_null = nfa.add_literal(b2_prof_val, "null");
+    nfa.add_eps(b2_prof_null, b2_prof);
+    let b2_svc_val = emit_field_value_start(nfa, b2_prof, "service_uuid", opt_ws);
+    let b2_svc_str = nfa.add_string_field(b2_svc_val, tag_name, "service_uuid");
+    nfa.add_eps(b2_svc_str, after_svc);
+
+    let mut cur = after_svc;
+    for f in ["char_uuid", "value_hex", "permissions", "security"] {
+        cur = emit_schema_field(nfa, cur, tag_name, f, false, ov, root, opt_ws)?;
+    }
+    Ok(cur)
 }
 
 /// Preserve canonical field order matching `SysAdminTool` serde serialization
@@ -1724,6 +2350,50 @@ fn canonical_property_order<'a>(
         "i2c_read_reg" => &["bus", "addr", "reg", "len"],
         "i2c_write_reg" => &["bus", "addr", "reg", "value"],
         "run_script" => &["script", "args"],
+        "ble_configure_adapter" => &[
+            "powered",
+            "name",
+            "connectable",
+            "bondable",
+            "sc_mode",
+            "io_cap",
+            "privacy",
+            "passkey",
+        ],
+        "ble_scan" => &["duration_ms", "filter", "decode_iot"],
+        "ble_configure_advertising" => &[
+            "enabled",
+            "instance",
+            "preset",
+            "raw_adv_hex",
+            "raw_scan_rsp_hex",
+            "beacon_target",
+            "interval_ms",
+            "tx_power_dbm",
+            "connectable",
+            "raw_unchecked",
+        ],
+        "ble_pair_device" => &["bdaddr", "addr_type", "security", "passkey"],
+        "ble_unpair_device" => &["bdaddr"],
+        "ble_gatt_inspect" => &["bdaddr", "addr_type", "security"],
+        "ble_gatt_read" => &["bdaddr", "target", "addr_type", "security"],
+        "ble_gatt_write" => &[
+            "bdaddr",
+            "target",
+            "value_hex",
+            "with_response",
+            "addr_type",
+            "security",
+        ],
+        "ble_configure_gatt_server" => &[
+            "enabled",
+            "profile",
+            "service_uuid",
+            "char_uuid",
+            "value_hex",
+            "permissions",
+            "security",
+        ],
         _ => &[],
     };
 
@@ -1841,7 +2511,7 @@ fn emit_object_value(
             nfa.add_uint(from, field_name, min_two)
         }
         Some(InstanceType::Boolean) => nfa.add_bool(from),
-        Some(InstanceType::String) => nfa.add_string_field(from, field_name),
+        Some(InstanceType::String) => nfa.add_string_field(from, tag, field_name),
         Some(InstanceType::Array) => nfa.add_string_array(from, tag),
         other => {
             return Err(format!(
@@ -2975,5 +3645,269 @@ mod tests {
         assert!(router_dfa.is_dead_state_free());
         assert!(!dfa_accepts(&router_dfa, "reply()"));
         assert!(dfa_accepts(&router_dfa, "kv_put(key=\"a\", value=\"b\")"));
+    }
+
+    #[test]
+    fn ble_tools_dfa_accepts_all_10_variants_enforces_bounds_and_stays_under_state_budget() {
+        let sys_dfa = SchemaDfa::from_sysadmin_schema().expect("compile SysAdminTool DFA");
+        let agent_dfa = SchemaDfa::from_agent_decision_schema().expect("compile AgentDecision DFA");
+
+        eprintln!(
+            "DFA state counts: sysadmin={}, agent_decision={}",
+            sys_dfa.state_count(),
+            agent_dfa.state_count()
+        );
+        assert!(
+            sys_dfa.state_count() < 25_000,
+            "SysAdminTool DFA state count {} exceeded 25,000",
+            sys_dfa.state_count()
+        );
+        assert!(
+            agent_dfa.state_count() < 25_000,
+            "AgentDecision DFA state count {} exceeded 25,000",
+            agent_dfa.state_count()
+        );
+
+        let valid_ble_tools = [
+            SysAdminTool::BleStatus,
+            SysAdminTool::BleConfigureAdapter {
+                powered: Some(true),
+                name: Some("svc0 edge".into()),
+                connectable: Some(true),
+                bondable: Some(true),
+                sc_mode: Some(abi_contract::BleScMode::Only),
+                io_cap: Some(abi_contract::BleIoCapability::DisplayYesNo),
+                privacy: Some(true),
+                passkey: Some(0),
+            },
+            SysAdminTool::BleConfigureAdapter {
+                powered: Some(false),
+                name: None,
+                connectable: None,
+                bondable: None,
+                sc_mode: None,
+                io_cap: None,
+                privacy: None,
+                passkey: Some(999_999),
+            },
+            SysAdminTool::BleScan {
+                duration_ms: Some(100),
+                filter: Some("BTHome-1".into()),
+                decode_iot: Some(true),
+            },
+            SysAdminTool::BleScan {
+                duration_ms: Some(30_000),
+                filter: None,
+                decode_iot: Some(false),
+            },
+            SysAdminTool::BleConfigureAdvertising {
+                enabled: false,
+                instance: Some(1),
+                preset: None,
+                raw_adv_hex: None,
+                raw_scan_rsp_hex: None,
+                beacon_target: None,
+                interval_ms: None,
+                tx_power_dbm: None,
+                connectable: None,
+                raw_unchecked: None,
+            },
+            SysAdminTool::BleConfigureAdvertising {
+                enabled: true,
+                instance: Some(5),
+                preset: Some(abi_contract::BleAdvPreset::BthomeTelemetry),
+                raw_adv_hex: None,
+                raw_scan_rsp_hex: None,
+                beacon_target: None,
+                interval_ms: Some(20),
+                tx_power_dbm: Some(-40),
+                connectable: Some(false),
+                raw_unchecked: Some(false),
+            },
+            SysAdminTool::BleConfigureAdvertising {
+                enabled: true,
+                instance: Some(2),
+                preset: Some(abi_contract::BleAdvPreset::Custom),
+                raw_adv_hex: Some("020106050973766330".into()),
+                raw_scan_rsp_hex: Some("03030f18".into()),
+                beacon_target: None,
+                interval_ms: Some(10_240),
+                tx_power_dbm: Some(20),
+                connectable: Some(true),
+                raw_unchecked: Some(false),
+            },
+            SysAdminTool::BleConfigureAdvertising {
+                enabled: true,
+                instance: None,
+                preset: None,
+                raw_adv_hex: None,
+                raw_scan_rsp_hex: Some(String::new()),
+                beacon_target: Some("https://svc0.local/iot".into()),
+                interval_ms: Some(250),
+                tx_power_dbm: Some(0),
+                connectable: Some(true),
+                raw_unchecked: None,
+            },
+            SysAdminTool::BlePairDevice {
+                bdaddr: "AA:BB:CC:11:22:33".into(),
+                addr_type: Some(abi_contract::BleAddrType::Random),
+                security: Some(abi_contract::BleSecurityLevel::Fips),
+                passkey: Some(123_456),
+            },
+            SysAdminTool::BleUnpairDevice {
+                bdaddr: "aa:bb:cc:11:22:33".into(),
+            },
+            SysAdminTool::BleGattInspect {
+                bdaddr: "11:22:33:44:55:66".into(),
+                addr_type: Some(abi_contract::BleAddrType::Public),
+                security: Some(abi_contract::BleSecurityLevel::Medium),
+            },
+            SysAdminTool::BleGattRead {
+                bdaddr: "11:22:33:44:55:66".into(),
+                target: "181a".into(),
+                addr_type: None,
+                security: None,
+            },
+            SysAdminTool::BleGattRead {
+                bdaddr: "11:22:33:44:55:66".into(),
+                target: "0000180f-0000-1000-8000-00805f9b34fb".into(),
+                addr_type: None,
+                security: Some(abi_contract::BleSecurityLevel::High),
+            },
+            SysAdminTool::BleGattRead {
+                bdaddr: "11:22:33:44:55:66".into(),
+                target: "handle:0x0012".into(),
+                addr_type: None,
+                security: None,
+            },
+            SysAdminTool::BleGattRead {
+                bdaddr: "11:22:33:44:55:66".into(),
+                target: "battery_level".into(),
+                addr_type: None,
+                security: None,
+            },
+            SysAdminTool::BleGattWrite {
+                bdaddr: "11:22:33:44:55:66".into(),
+                target: "0x001a".into(),
+                value_hex: "deadbeef".into(),
+                with_response: Some(true),
+                addr_type: Some(abi_contract::BleAddrType::Public),
+                security: Some(abi_contract::BleSecurityLevel::Low),
+            },
+            SysAdminTool::BleConfigureGattServer {
+                enabled: false,
+                profile: None,
+                service_uuid: None,
+                char_uuid: None,
+                value_hex: None,
+                permissions: None,
+                security: None,
+            },
+            SysAdminTool::BleConfigureGattServer {
+                enabled: true,
+                profile: Some("env_telemetry".into()),
+                service_uuid: None,
+                char_uuid: Some("2a6e".into()),
+                value_hex: Some("6409".into()),
+                permissions: Some(abi_contract::BleGattPermission::ReadNotify),
+                security: Some(abi_contract::BleSecurityLevel::Medium),
+            },
+            SysAdminTool::BleConfigureGattServer {
+                enabled: true,
+                profile: None,
+                service_uuid: Some("6e400001-b5a3-f393-e0a9-e50e24dcca9e".into()),
+                char_uuid: Some("6e400002-b5a3-f393-e0a9-e50e24dcca9e".into()),
+                value_hex: Some("01".into()),
+                permissions: Some(abi_contract::BleGattPermission::ReadWriteNotify),
+                security: Some(abi_contract::BleSecurityLevel::High),
+            },
+        ];
+
+        for tool in valid_ble_tools {
+            assert!(tool.validate().is_ok(), "contract rejected {tool:?}");
+            let tool_json = serde_json::to_string(&tool).unwrap();
+            let s1 = sys_dfa
+                .step_bytes(sys_dfa.start_state(), tool_json.as_bytes())
+                .unwrap_or_else(|| panic!("SysAdminTool DFA rejected: {tool_json}"));
+            assert!(sys_dfa.is_accept(s1), "SysAdminTool DFA did not accept: {tool_json}");
+
+            let dec = AgentDecision::Tool { tool };
+            let dec_json = serde_json::to_string(&dec).unwrap();
+            let s2 = agent_dfa
+                .step_bytes(agent_dfa.start_state(), dec_json.as_bytes())
+                .unwrap_or_else(|| panic!("AgentDecision DFA rejected: {dec_json}"));
+            assert!(
+                agent_dfa.is_accept(s2),
+                "AgentDecision DFA did not accept: {dec_json}"
+            );
+        }
+
+        let overlong_hex = format!(
+            r#"{{"tool":"ble_gatt_write","bdaddr":"AA:BB:CC:11:22:33","target":"181a","value_hex":"{}"}}"#,
+            "ab".repeat(65)
+        );
+        let invalid_ble_jsons = [
+            // Protected BLE bond vault & /boot/ble.conf
+            r#"{"tool":"read_config_file","file_path":"/var/lib/svc0/ble/bonds.json"}"#,
+            r#"{"tool":"read_config_file","file_path":"/data/var/lib/svc0/ble/bonds.json"}"#,
+            r#"{"tool":"read_config_file","file_path":"/data/overlay/upper/var/lib/svc0/ble/bonds.json"}"#,
+            r#"{"tool":"read_config_file","file_path":"/boot/ble.conf"}"#,
+            r#"{"tool":"write_managed_file","file_path":"/data/var/lib/svc0/ble/bonds.json","content":"{}"}"#,
+            r#"{"tool":"write_managed_file","file_path":"/data/overlay/upper/var/lib/svc0/ble/bonds.json","content":"{}"}"#,
+            r#"{"tool":"write_managed_file","file_path":"/boot/ble.conf","content":"x"}"#,
+            // Out-of-bounds integers
+            r#"{"tool":"ble_configure_adapter","passkey":1000000}"#,
+            r#"{"tool":"ble_scan","duration_ms":99}"#,
+            r#"{"tool":"ble_scan","duration_ms":30001}"#,
+            r#"{"tool":"ble_configure_advertising","enabled":false,"instance":0}"#,
+            r#"{"tool":"ble_configure_advertising","enabled":false,"instance":6}"#,
+            r#"{"tool":"ble_configure_advertising","enabled":false,"interval_ms":19}"#,
+            r#"{"tool":"ble_configure_advertising","enabled":false,"interval_ms":10241}"#,
+            r#"{"tool":"ble_configure_advertising","enabled":false,"tx_power_dbm":-41}"#,
+            r#"{"tool":"ble_configure_advertising","enabled":false,"tx_power_dbm":21}"#,
+            // Adapter name > 32 chars
+            r#"{"tool":"ble_configure_adapter","name":"abcdefghijklmnopqrstuvwxyz0123456"}"#,
+            // Invalid MAC / GATT target / hex
+            r#"{"tool":"ble_unpair_device","bdaddr":"AA:BB:CC:11:22"}"#,
+            r#"{"tool":"ble_unpair_device","bdaddr":"GG:BB:CC:11:22:33"}"#,
+            r#"{"tool":"ble_gatt_read","bdaddr":"AA:BB:CC:11:22:33","target":"handle:0x0"}"#,
+            r#"{"tool":"ble_gatt_read","bdaddr":"AA:BB:CC:11:22:33","target":"handle:0x0000"}"#,
+            r#"{"tool":"ble_gatt_read","bdaddr":"AA:BB:CC:11:22:33","target":"0x0000"}"#,
+            r#"{"tool":"ble_gatt_write","bdaddr":"AA:BB:CC:11:22:33","target":"181a","value_hex":""}"#,
+            r#"{"tool":"ble_gatt_write","bdaddr":"AA:BB:CC:11:22:33","target":"181a","value_hex":"abc"}"#,
+            // Overlong value_hex (> 64 byte pairs / > 128 hex chars)
+            overlong_hex.as_str(),
+            // Cross-field invariants
+            r#"{"tool":"ble_configure_advertising","enabled":true}"#,
+            r#"{"tool":"ble_configure_advertising","enabled":true,"preset":"custom"}"#,
+            r#"{"tool":"ble_configure_advertising","enabled":true,"preset":"custom","raw_adv_hex":"02010609097376"}"#,
+            r#"{"tool":"ble_configure_gatt_server","enabled":true}"#,
+        ];
+
+        for bad in &invalid_ble_jsons {
+            let acc1 = sys_dfa
+                .step_bytes(sys_dfa.start_state(), bad.as_bytes())
+                .is_some_and(|s| sys_dfa.is_accept(s));
+            assert!(!acc1, "SysAdminTool DFA erroneously accepted invalid BLE JSON: {bad}");
+
+            let wrapped = format!(r#"{{"action":"tool","tool":{bad}}}"#);
+            let acc2 = agent_dfa
+                .step_bytes(agent_dfa.start_state(), wrapped.as_bytes())
+                .is_some_and(|s| agent_dfa.is_accept(s));
+            assert!(
+                !acc2,
+                "AgentDecision DFA erroneously accepted invalid BLE JSON: {wrapped}"
+            );
+        }
+
+        // Max bounded value_hex (64 byte pairs = 128 hex chars) MUST be accepted
+        let max_val_hex = format!(
+            r#"{{"tool":"ble_gatt_write","bdaddr":"AA:BB:CC:11:22:33","target":"181a","value_hex":"{}"}}"#,
+            "ab".repeat(64)
+        );
+        let s_max = sys_dfa
+            .step_bytes(sys_dfa.start_state(), max_val_hex.as_bytes())
+            .expect("128-hex value_hex should step in DFA");
+        assert!(sys_dfa.is_accept(s_max));
     }
 }

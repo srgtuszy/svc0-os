@@ -90,7 +90,7 @@ impl PluginRegistry {
         }
     }
 
-    /// Create an in-memory registry seeded with all 34 compiled-in Core Plugins.
+    /// Create an in-memory registry seeded with all 44 compiled-in Core Plugins.
     pub fn with_core_plugins() -> Self {
         Self {
             config: PluginRegistryConfig::default(),
@@ -98,7 +98,7 @@ impl PluginRegistry {
         }
     }
 
-    /// Create a registry from `config`, loading all 34 Core Plugins, persisted enable/disable
+    /// Create a registry from `config`, loading all 44 Core Plugins, persisted enable/disable
     /// overrides from `config.state_file`, and verified external `.plugin` manifests.
     pub fn new(config: PluginRegistryConfig) -> Self {
         let reg = Self {

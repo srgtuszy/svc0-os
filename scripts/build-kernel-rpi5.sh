@@ -46,6 +46,17 @@ if [[ ! -f "$FW_DIR/brcm/brcmfmac43455-sdio.raspberrypi,5-model-b.bin" ]]; then
     cp -f "$FW_DIR/brcm/brcmfmac43455-sdio.raspberrypi,5-model-b.txt" \
         "$FW_DIR/brcm/brcmfmac43455-sdio.txt"
 
+    if [[ -f "$FW_STAGE/lib/firmware/brcm/BCM4345C0.hcd.zst" ]]; then
+        zstd -d -q -f "$FW_STAGE/lib/firmware/brcm/BCM4345C0.hcd.zst" \
+            -o "$FW_DIR/brcm/BCM4345C0.hcd"
+    elif [[ -f "$FW_STAGE/lib/firmware/brcm/BCM4345C0.hcd" ]]; then
+        cp -f "$FW_STAGE/lib/firmware/brcm/BCM4345C0.hcd" "$FW_DIR/brcm/BCM4345C0.hcd"
+    fi
+    if [[ -f "$FW_DIR/brcm/BCM4345C0.hcd" ]]; then
+        cp -f "$FW_DIR/brcm/BCM4345C0.hcd" \
+            "$FW_DIR/brcm/BCM4345C0.raspberrypi,5-model-b.hcd"
+    fi
+
     cp -f "$FW_STAGE/lib/firmware/regulatory.db" "$FW_DIR/regulatory.db"
     cp -f "$FW_STAGE/lib/firmware/regulatory.db.p7s" "$FW_DIR/regulatory.db.p7s"
     rm -rf "$FW_STAGE"
@@ -66,8 +77,11 @@ BDIR="$WORK_BASE/build-bcm2712"
 mkdir -p "$BDIR"
 
 EXTRA_FW_LIST="brcm/brcmfmac43455-sdio.raspberrypi,5-model-b.bin brcm/brcmfmac43455-sdio.raspberrypi,5-model-b.clm_blob brcm/brcmfmac43455-sdio.raspberrypi,5-model-b.txt brcm/brcmfmac43455-sdio.bin brcm/brcmfmac43455-sdio.clm_blob brcm/brcmfmac43455-sdio.txt regulatory.db regulatory.db.p7s"
+if [[ -f "$FW_DIR/brcm/BCM4345C0.hcd" ]]; then
+    EXTRA_FW_LIST="$EXTRA_FW_LIST brcm/BCM4345C0.hcd brcm/BCM4345C0.raspberrypi,5-model-b.hcd"
+fi
 
-echo "[rpi5-kernel] Configuring bcm2712_defconfig (4K pages, CONFIG_MODULES=n, RP1 Eth + CYW43455 Wi-Fi + NVMe + OverlayFS)..."
+echo "[rpi5-kernel] Configuring bcm2712_defconfig (4K pages, CONFIG_MODULES=n, RP1 Eth + CYW43455 Wi-Fi/BLE + NVMe + OverlayFS)..."
 make -C "$SRC_DIR" O="$BDIR" ARCH=arm64 LLVM=1 bcm2712_defconfig
 
 "$SRC_DIR/scripts/config" --file "$BDIR/.config" \
@@ -79,7 +93,6 @@ make -C "$SRC_DIR" O="$BDIR" ARCH=arm64 LLVM=1 bcm2712_defconfig
     --disable DEBUG_INFO_BTF \
     --disable SOUND \
     --disable DRM \
-    --disable BLUETOOTH \
     --disable MEDIA_SUPPORT \
     --disable NFS_FS \
     --disable BTRFS_FS \
@@ -134,6 +147,25 @@ make -C "$SRC_DIR" O="$BDIR" ARCH=arm64 LLVM=1 bcm2712_defconfig
     --enable BRCMUTIL \
     --enable BRCMFMAC \
     --enable BRCMFMAC_SDIO \
+    --enable RFKILL \
+    --enable CRYPTO \
+    --enable CRYPTO_AES \
+    --enable CRYPTO_CCM \
+    --enable CRYPTO_CMAC \
+    --enable CRYPTO_ECDH \
+    --enable CRYPTO_SHA256 \
+    --enable SERIAL_DEV_BUS \
+    --enable SERIAL_DEV_CTRL_TTYPORT \
+    --enable BT \
+    --enable BT_BREDR \
+    --enable BT_LE \
+    --enable BT_BCM \
+    --enable BT_HCIUART \
+    --enable BT_HCIUART_SERDEV \
+    --enable BT_HCIUART_H4 \
+    --enable BT_HCIUART_BCM \
+    --enable BT_HCIBTUSB \
+    --enable BT_HCIVHCI \
     --enable FW_LOADER \
     --enable FW_LOADER_COMPRESS \
     --enable FW_LOADER_COMPRESS_ZSTD \

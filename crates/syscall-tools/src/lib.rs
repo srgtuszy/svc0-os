@@ -4,6 +4,7 @@
 //! (`rustix`, `procfs`, `rtnetlink`, `libc` `ioctl`/`getifaddrs`) with zero subprocesses.
 
 pub mod bench;
+pub mod ble;
 pub mod dhcp;
 pub mod iot;
 pub mod managed_files;
@@ -11,17 +12,43 @@ pub mod net;
 pub mod process;
 pub mod system_stats;
 
+pub use ble::{ensure_ble_background_agent, vhci::VhciTestController};
 pub use net::{
     acquire_dhcp_on_interface, bring_up_default_networking, ensure_etc_network_files,
     get_net_interface, set_link_state, spawn_background_dhcp_watcher,
 };
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use abi_contract::{
-    ProcessSummary, StateSnapshot, SysAdminTool, SyscallExecutor, ToolOutput, ToolResult,
+    KernelEvent, ProcessSummary, StateSnapshot, SysAdminTool, SyscallExecutor, ToolOutput,
+    ToolResult,
 };
+
+type BleEventSink = Arc<dyn Fn(KernelEvent) + Send + Sync>;
+
+fn ble_event_sink_slot() -> &'static Mutex<Option<BleEventSink>> {
+    static SINK: OnceLock<Mutex<Option<BleEventSink>>> = OnceLock::new();
+    SINK.get_or_init(|| Mutex::new(None))
+}
+
+/// Register the PID 1 `KernelEvent` sink receiving asynchronous BLE advertisements,
+/// GATT notifications, local GATT server writes, and SMP pairing events.
+pub fn register_ble_event_sink(sink: BleEventSink) {
+    if let Ok(mut guard) = ble_event_sink_slot().lock() {
+        *guard = Some(sink);
+    }
+}
+
+/// Emit an asynchronous BLE `KernelEvent` to the registered PID 1 reflex sink, if any.
+pub fn emit_ble_event(ev: KernelEvent) {
+    let sink = ble_event_sink_slot().lock().ok().and_then(|g| g.clone());
+    if let Some(cb) = sink {
+        cb(ev);
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct KernelSyscallExecutor {
@@ -144,6 +171,16 @@ impl KernelSyscallExecutor {
             | SysAdminTool::InvokePlugin { .. } => {
                 Err(format!("{} requires v0.2 subsystem wiring", tool.display_name()))
             }
+            SysAdminTool::BleStatus
+            | SysAdminTool::BleConfigureAdapter { .. }
+            | SysAdminTool::BleScan { .. }
+            | SysAdminTool::BleConfigureAdvertising { .. }
+            | SysAdminTool::BlePairDevice { .. }
+            | SysAdminTool::BleUnpairDevice { .. }
+            | SysAdminTool::BleGattInspect { .. }
+            | SysAdminTool::BleGattRead { .. }
+            | SysAdminTool::BleGattWrite { .. }
+            | SysAdminTool::BleConfigureGattServer { .. } => ble::execute_ble_tool(&self.root, tool),
         }
     }
 }
@@ -192,6 +229,13 @@ impl SyscallExecutor for KernelSyscallExecutor {
             SysAdminTool::I2cWriteReg { bus, addr, reg, .. } => Ok(Some(iot::snapshot_i2c_reg(
                 &self.root, *bus, *addr, *reg,
             )?)),
+            SysAdminTool::BleConfigureAdapter { .. }
+            | SysAdminTool::BleConfigureAdvertising { .. }
+            | SysAdminTool::BlePairDevice { .. }
+            | SysAdminTool::BleGattWrite { .. }
+            | SysAdminTool::BleConfigureGattServer { .. } => {
+                ble::snapshot_ble_before(&self.root, tool)
+            }
             _ => Ok(None),
         }
     }
@@ -228,6 +272,13 @@ impl SyscallExecutor for KernelSyscallExecutor {
             StateSnapshot::ExternalPlugin { plugin, .. } => {
                 Err(format!("external plugin rollback handler not bound for '{plugin}'"))
             }
+            StateSnapshot::BleAdapterConfig { .. }
+            | StateSnapshot::BleAdvertising { .. }
+            | StateSnapshot::BleBond { .. }
+            | StateSnapshot::BleGattCharacteristic { .. }
+            | StateSnapshot::BleLocalGattTable { .. } => {
+                ble::restore_ble_snapshot(&self.root, snapshot)
+            }
         }
     }
 
@@ -247,6 +298,13 @@ impl SyscallExecutor for KernelSyscallExecutor {
             | StateSnapshot::ServiceSpec { .. }
             | StateSnapshot::WifiConnection { .. }
             | StateSnapshot::ExternalPlugin { .. } => Ok(()),
+            StateSnapshot::BleAdapterConfig { .. }
+            | StateSnapshot::BleAdvertising { .. }
+            | StateSnapshot::BleBond { .. }
+            | StateSnapshot::BleGattCharacteristic { .. }
+            | StateSnapshot::BleLocalGattTable { .. } => {
+                ble::probe_ble_snapshot(&self.root, snapshot)
+            }
         }
     }
 

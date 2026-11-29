@@ -11,6 +11,7 @@ description = "Adversarial black-box tests for crates/console-io (owned by @veri
 [dependencies]
 abi-contract = { path = "../../crates/abi-contract" }
 console-io = { path = "../../crates/console-io" }
+script-engine = { path = "../../crates/script-engine" }
 kernel-reflex = { path = "../../crates/kernel-reflex" }
 critical-section = { version = "1.2", features = ["std"] }
 sunset = { version = "0.6", features = ["std", "openssh-key"] }

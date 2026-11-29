@@ -669,6 +669,7 @@ fn format_scalar_plugin_value(val: &PluginValue) -> Option<String> {
     match val {
         PluginValue::Bool(b) => Some(if *b { "true" } else { "false" }.to_string()),
         PluginValue::Uint(n) => Some(n.to_string()),
+        PluginValue::Int(n) => Some(n.to_string()),
         PluginValue::Str(s) => Some(s.clone()),
         PluginValue::StrList(_) => None,
     }
@@ -697,7 +698,7 @@ fn expand_argv_template(
                     }
                     Some(val) => {
                         if let Some(s) = format_scalar_plugin_value(val) {
-                            if s.starts_with('-') {
+                            if matches!(val, PluginValue::Str(_)) && s.starts_with('-') {
                                 return Err(format!(
                                     "leading '-' disallowed in argv parameter '{key}' for plugin '{}'",
                                     spec.name
@@ -770,6 +771,7 @@ fn plugin_args_to_script_kv(args: &BTreeMap<String, PluginValue>) -> Vec<String>
             let val_s = match v {
                 PluginValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
                 PluginValue::Uint(n) => n.to_string(),
+                PluginValue::Int(n) => n.to_string(),
                 PluginValue::Str(s) => s.clone(),
                 PluginValue::StrList(items) => items.join(","),
             };

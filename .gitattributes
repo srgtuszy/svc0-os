@@ -1,0 +1,4 @@
+scripts/** linguist-vendored=true
+tests/*.py linguist-vendored=true
+tests/**/*.py linguist-vendored=true
+vendor/** linguist-vendored=true

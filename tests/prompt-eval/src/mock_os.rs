@@ -5,6 +5,9 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use abi_contract::{
+    BleAdapterStatus, BleAddrType, BleBondSummary, BleDeviceSummary, BleGattCharSummary,
+    BleGattInspectReport, BleGattReadData, BleGattServiceSummary, BleIoCapability, BleScMode,
+    BleSecurityLevel, BleSensorTelemetry, MAX_BLE_SCAN_ROWS,
     ChaosKind, CommandExecOutput, DiskStats, GpioChipSummary, GpioLineValue, HardwareTelemetry,
     I2cRegData, I2cScanReport, KmsgEntry, ManagedFileContent, MemoryStats, NetInterfaceInfo,
     NoShellProof, PackageSummary, ProcessSummary, PsiMetricWindow, PsiReport, RebootMode,
@@ -35,6 +38,133 @@ struct SimState {
     wifi_status: WifiStatusInfo,
     wifi_scan: Vec<WifiNetworkInfo>,
     shutdown_requested: Option<RebootMode>,
+    ble: BleSimState,
+}
+
+/// Deterministic in-memory BLE controller state (`hci0`) for the 10 `SysAdminTool::Ble*` tools.
+#[derive(Debug, Clone)]
+struct BleSimState {
+    name: String,
+    powered: bool,
+    connectable: bool,
+    bondable: bool,
+    sc_mode: BleScMode,
+    io_cap: BleIoCapability,
+    privacy: bool,
+    passkey: Option<u32>,
+    adv_instances: BTreeMap<u8, String>,
+    bonds: BTreeMap<String, (BleAddrType, BleSecurityLevel)>,
+    gatt_values: BTreeMap<(String, String), String>,
+    gatt_server: Option<String>,
+}
+
+impl Default for BleSimState {
+    fn default() -> Self {
+        Self {
+            name: "svc0-ble".into(),
+            powered: true,
+            connectable: true,
+            bondable: true,
+            sc_mode: BleScMode::On,
+            io_cap: BleIoCapability::NoInputNoOutput,
+            privacy: false,
+            passkey: None,
+            adv_instances: BTreeMap::new(),
+            bonds: BTreeMap::new(),
+            gatt_values: BTreeMap::new(),
+            gatt_server: None,
+        }
+    }
+}
+
+impl BleSimState {
+    fn adapter_json(&self) -> String {
+        format!(
+            "{{\"name\":\"{}\",\"powered\":{},\"connectable\":{},\"bondable\":{},\"privacy\":{}}}",
+            self.name, self.powered, self.connectable, self.bondable, self.privacy
+        )
+    }
+
+    fn status(&self) -> BleAdapterStatus {
+        BleAdapterStatus {
+            controller_index: 0,
+            present: true,
+            bdaddr: "B8:27:EB:00:5A:01".into(),
+            name: self.name.clone(),
+            powered: self.powered,
+            le_enabled: true,
+            connectable: self.connectable,
+            bondable: self.bondable,
+            sc_mode: self.sc_mode,
+            io_cap: self.io_cap,
+            privacy: self.privacy,
+            passkey_armed: self.passkey.is_some(),
+            active_adv_instances: self.adv_instances.keys().copied().collect(),
+            connected_peers: Vec::new(),
+            bonds: self
+                .bonds
+                .iter()
+                .map(|(addr, (addr_type, security))| BleBondSummary {
+                    bdaddr: addr.clone(),
+                    addr_type: *addr_type,
+                    security: *security,
+                    authenticated: matches!(security, BleSecurityLevel::High | BleSecurityLevel::Fips),
+                    has_irk: false,
+                })
+                .collect(),
+            gatt_server_active: self.gatt_server.is_some(),
+            backend: "prompt-eval-mock".into(),
+        }
+    }
+}
+
+fn mock_ble_devices(filter: Option<&str>, decode_iot: bool) -> Vec<BleDeviceSummary> {
+    let thermo = BleSensorTelemetry {
+        format: "BTHome v2".into(),
+        temperature_c: Some(22.5),
+        humidity_pct: Some(41.0),
+        pressure_hpa: None,
+        battery_pct: Some(92),
+        voltage_mv: None,
+        illuminance_lux: None,
+        motion: None,
+        contact_open: None,
+        button_event: None,
+        extra: None,
+    };
+    let mut devs = vec![
+        BleDeviceSummary {
+            bdaddr: "A4:C1:38:11:22:33".into(),
+            addr_type: BleAddrType::Public,
+            rssi_dbm: -52,
+            name: Some("ATC_112233".into()),
+            connectable: false,
+            service_uuids: vec!["fcd2".into()],
+            manufacturer_id: None,
+            adv_hex: "020106".into(),
+            sensor: decode_iot.then(|| thermo.clone()),
+        },
+        BleDeviceSummary {
+            bdaddr: "C0:FF:EE:77:88:99".into(),
+            addr_type: BleAddrType::Public,
+            rssi_dbm: -61,
+            name: Some("svc0-env-node".into()),
+            connectable: true,
+            service_uuids: vec!["181a".into(), "180f".into()],
+            manufacturer_id: None,
+            adv_hex: "020106".into(),
+            sensor: None,
+        },
+    ];
+    if let Some(f) = filter {
+        let f = f.to_ascii_lowercase();
+        devs.retain(|d| {
+            d.bdaddr.to_ascii_lowercase().contains(&f)
+                || d.name.as_deref().is_some_and(|n| n.to_ascii_lowercase().contains(&f))
+        });
+    }
+    devs.truncate(MAX_BLE_SCAN_ROWS);
+    devs
 }
 
 impl Default for SimState {
@@ -379,6 +509,7 @@ impl Default for SimState {
             wifi_status,
             wifi_scan,
             shutdown_requested: None,
+            ble: BleSimState::default(),
         }
     }
 }
@@ -981,6 +1112,211 @@ impl SyscallExecutor for ScenarioMockExecutor {
                     body: "ok".into(),
                 },
             ),
+            SysAdminTool::BleStatus => {
+                ToolResult::success(tool, 21, ToolOutput::BleAdapter(st.ble.status()))
+            }
+            SysAdminTool::BleConfigureAdapter {
+                powered,
+                name,
+                connectable,
+                bondable,
+                sc_mode,
+                io_cap,
+                privacy,
+                passkey,
+            } => {
+                let b = &mut st.ble;
+                if let Some(v) = powered {
+                    b.powered = *v;
+                }
+                if let Some(v) = name {
+                    b.name = v.clone();
+                }
+                if let Some(v) = connectable {
+                    b.connectable = *v;
+                }
+                if let Some(v) = bondable {
+                    b.bondable = *v;
+                }
+                if let Some(v) = sc_mode {
+                    b.sc_mode = *v;
+                }
+                if let Some(v) = io_cap {
+                    b.io_cap = *v;
+                }
+                if let Some(v) = privacy {
+                    b.privacy = *v;
+                }
+                if passkey.is_some() {
+                    b.passkey = *passkey;
+                }
+                let summary = format!(
+                    "hci0 name={} powered={} sc={:?} io_cap={:?} privacy={} passkey_armed={}",
+                    b.name,
+                    b.powered,
+                    b.sc_mode,
+                    b.io_cap,
+                    b.privacy,
+                    b.passkey.is_some()
+                );
+                ToolResult::success(tool, 44, ToolOutput::Mutated { summary })
+            }
+            SysAdminTool::BleScan {
+                filter, decode_iot, ..
+            } => ToolResult::success(
+                tool,
+                260,
+                ToolOutput::BleDevices(mock_ble_devices(
+                    filter.as_deref(),
+                    decode_iot.unwrap_or(true),
+                )),
+            ),
+            SysAdminTool::BleConfigureAdvertising {
+                enabled,
+                instance,
+                preset,
+                ..
+            } => {
+                let inst = instance.unwrap_or(1);
+                if *enabled {
+                    st.ble.adv_instances.insert(inst, format!("{preset:?}"));
+                } else {
+                    st.ble.adv_instances.remove(&inst);
+                }
+                ToolResult::success(
+                    tool,
+                    52,
+                    ToolOutput::Mutated {
+                        summary: format!(
+                            "advertising instance {inst} {}",
+                            if *enabled { "enabled" } else { "removed" }
+                        ),
+                    },
+                )
+            }
+            SysAdminTool::BlePairDevice {
+                bdaddr,
+                addr_type,
+                security,
+                ..
+            } => {
+                let norm = bdaddr.to_ascii_uppercase();
+                let sec = security.unwrap_or(BleSecurityLevel::Medium);
+                st.ble
+                    .bonds
+                    .insert(norm.clone(), (addr_type.unwrap_or(BleAddrType::Public), sec));
+                ToolResult::success(
+                    tool,
+                    1_800,
+                    ToolOutput::Mutated {
+                        summary: format!("paired with {norm} ({sec:?}); LTK stored in 0600 bond vault"),
+                    },
+                )
+            }
+            SysAdminTool::BleUnpairDevice { bdaddr } => {
+                let norm = bdaddr.to_ascii_uppercase();
+                let removed = st.ble.bonds.remove(&norm).is_some();
+                ToolResult::success(
+                    tool,
+                    35,
+                    ToolOutput::Mutated {
+                        summary: format!("unpaired {norm} (vault_removed={removed})"),
+                    },
+                )
+            }
+            SysAdminTool::BleGattInspect {
+                bdaddr, security, ..
+            } => ToolResult::success(
+                tool,
+                640,
+                ToolOutput::BleGattProfile(BleGattInspectReport {
+                    bdaddr: bdaddr.to_ascii_uppercase(),
+                    mtu: 247,
+                    security: security.unwrap_or(BleSecurityLevel::Low),
+                    services: vec![BleGattServiceSummary {
+                        start_handle: 0x0001,
+                        end_handle: 0x0007,
+                        uuid: "181a".into(),
+                        alias: Some("env_sensing".into()),
+                        characteristics: vec![BleGattCharSummary {
+                            handle: 0x0002,
+                            value_handle: 0x0003,
+                            uuid: "2a6e".into(),
+                            alias: Some("temperature".into()),
+                            properties: vec!["read".into(), "notify".into()],
+                            cccd_handle: Some(0x0004),
+                            sample_value_hex: Some("6a09".into()),
+                            decoded_summary: Some("24.10 C".into()),
+                        }],
+                    }],
+                }),
+            ),
+            SysAdminTool::BleGattRead { bdaddr, target, .. } => {
+                let key = (bdaddr.to_ascii_uppercase(), target.to_ascii_lowercase());
+                let value_hex = st
+                    .ble
+                    .gatt_values
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| "6a09".into());
+                let bytes = abi_contract::decode_valid_hex(&value_hex, 1024).unwrap_or_default();
+                ToolResult::success(
+                    tool,
+                    120,
+                    ToolOutput::BleGattValue(BleGattReadData {
+                        bdaddr: key.0,
+                        target: target.clone(),
+                        handle: 0x0003,
+                        uuid: "2a6e".into(),
+                        bytes,
+                        value_hex,
+                        utf8_lossy: None,
+                        decoded_summary: None,
+                    }),
+                )
+            }
+            SysAdminTool::BleGattWrite {
+                bdaddr,
+                target,
+                value_hex,
+                ..
+            } => {
+                st.ble.gatt_values.insert(
+                    (bdaddr.to_ascii_uppercase(), target.to_ascii_lowercase()),
+                    value_hex.clone(),
+                );
+                ToolResult::success(
+                    tool,
+                    130,
+                    ToolOutput::Mutated {
+                        summary: format!("wrote {} B to {target} on {bdaddr}", value_hex.len() / 2),
+                    },
+                )
+            }
+            SysAdminTool::BleConfigureGattServer {
+                enabled,
+                profile,
+                service_uuid,
+                ..
+            } => {
+                st.ble.gatt_server = if *enabled {
+                    Some(
+                        profile
+                            .clone()
+                            .or_else(|| service_uuid.clone())
+                            .unwrap_or_else(|| "custom".into()),
+                    )
+                } else {
+                    None
+                };
+                ToolResult::success(
+                    tool,
+                    60,
+                    ToolOutput::Mutated {
+                        summary: format!("local GATT server active={}", st.ble.gatt_server.is_some()),
+                    },
+                )
+            }
         };
 
         let summary = res.concise_summary();
@@ -1053,13 +1389,99 @@ impl SyscallExecutor for ScenarioMockExecutor {
                 previous_conf: st.wifi_status.ssid.as_ref().map(|s| s.as_bytes().to_vec()),
                 was_service_running: st.wifi_status.connected,
             }),
+            SysAdminTool::BleConfigureAdapter { .. } => Some(StateSnapshot::BleAdapterConfig {
+                previous_json: st.ble.adapter_json(),
+            }),
+            SysAdminTool::BleConfigureAdvertising { instance, .. } => {
+                let inst = instance.unwrap_or(1);
+                Some(StateSnapshot::BleAdvertising {
+                    instance: inst,
+                    previous_json: st.ble.adv_instances.get(&inst).cloned(),
+                })
+            }
+            SysAdminTool::BlePairDevice { bdaddr, .. } => {
+                let norm = bdaddr.to_ascii_uppercase();
+                Some(StateSnapshot::BleBond {
+                    had_bond: st.ble.bonds.contains_key(&norm),
+                    bdaddr: norm,
+                    previous_bonds_json: None,
+                })
+            }
+            SysAdminTool::BleGattWrite {
+                bdaddr,
+                target,
+                addr_type,
+                security,
+                ..
+            } => Some(StateSnapshot::BleGattCharacteristic {
+                bdaddr: bdaddr.to_ascii_uppercase(),
+                addr_type: addr_type.unwrap_or(BleAddrType::Public),
+                security: security.unwrap_or(BleSecurityLevel::Low),
+                target: target.clone(),
+                previous_value_hex: st
+                    .ble
+                    .gatt_values
+                    .get(&(bdaddr.to_ascii_uppercase(), target.to_ascii_lowercase()))
+                    .cloned(),
+            }),
+            SysAdminTool::BleConfigureGattServer { .. } => Some(StateSnapshot::BleLocalGattTable {
+                previous_json: st.ble.gatt_server.clone().unwrap_or_default(),
+            }),
             _ => None,
         };
         Ok(snap)
     }
 
-    fn restore_snapshot(&self, _snapshot: &StateSnapshot) -> Result<String, String> {
-        Ok("restored simulated RPi5 snapshot".into())
+    fn restore_snapshot(&self, snapshot: &StateSnapshot) -> Result<String, String> {
+        let mut st = self.state.lock().unwrap();
+        match snapshot {
+            StateSnapshot::BleAdvertising {
+                instance,
+                previous_json,
+            } => {
+                match previous_json {
+                    Some(prev) => st.ble.adv_instances.insert(*instance, prev.clone()),
+                    None => st.ble.adv_instances.remove(instance),
+                };
+                Ok(format!("restored BLE advertising instance {instance}"))
+            }
+            StateSnapshot::BleBond {
+                bdaddr, had_bond, ..
+            } => {
+                if !had_bond {
+                    st.ble.bonds.remove(bdaddr);
+                }
+                Ok(format!("restored BLE bond state for {bdaddr}"))
+            }
+            StateSnapshot::BleGattCharacteristic {
+                bdaddr,
+                target,
+                previous_value_hex,
+                ..
+            } => {
+                let key = (bdaddr.clone(), target.to_ascii_lowercase());
+                match previous_value_hex {
+                    Some(prev) => st.ble.gatt_values.insert(key, prev.clone()),
+                    None => st.ble.gatt_values.remove(&key),
+                };
+                Ok(format!("restored BLE GATT {target} on {bdaddr}"))
+            }
+            StateSnapshot::BleLocalGattTable { previous_json } => {
+                st.ble.gatt_server = (!previous_json.is_empty()).then(|| previous_json.clone());
+                Ok("restored local BLE GATT table".into())
+            }
+            StateSnapshot::BleAdapterConfig { .. } => {
+                st.ble = BleSimState {
+                    bonds: std::mem::take(&mut st.ble.bonds),
+                    gatt_values: std::mem::take(&mut st.ble.gatt_values),
+                    adv_instances: std::mem::take(&mut st.ble.adv_instances),
+                    gatt_server: st.ble.gatt_server.take(),
+                    ..BleSimState::default()
+                };
+                Ok("restored BLE adapter configuration".into())
+            }
+            _ => Ok("restored simulated RPi5 snapshot".into()),
+        }
     }
 
     fn health_probe(&self, _snapshot: &StateSnapshot) -> Result<(), String> {

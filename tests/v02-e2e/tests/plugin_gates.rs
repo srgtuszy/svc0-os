@@ -298,7 +298,7 @@ fn signed_apk_plugin_install_verify_owned_file_and_manifest_tamper_rejection() {
         spec.source
     );
     assert_eq!(reg.list_plugins(PluginFilter::Package).len(), 1);
-    assert_eq!(reg.list_plugins(PluginFilter::Core).len(), 34);
+    assert_eq!(reg.list_plugins(PluginFilter::Core).len(), 44);
     assert_eq!(reg.resolve_tier0_alias("!fwflush").map(|s| s.name), Some("fw_flush".into()));
 
     // Unowned rogue manifest dropped into /etc/svc0/plugins is never loaded.

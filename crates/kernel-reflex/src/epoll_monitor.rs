@@ -105,7 +105,8 @@ impl EventHub {
 /// Parse a single `/dev/kmsg` record (`<prio>,<seq>,<ts>,<flags>;<message>`).
 ///
 /// Emits `KernelEvent::KernelLogAlert` when syslog severity `level <= 4` (warning or worse)
-/// or when the message contains `"Out of memory"`, `"Killed process"`, or `"watchdog"`.
+/// or when the message contains critical OOM/watchdog markers or critical Bluetooth firmware/HCI/SMP
+/// error signatures (while suppressing routine `Bluetooth:` / `SMP:` info chatter).
 pub fn parse_kmsg_line(raw: &str) -> Option<KernelEvent> {
     let trimmed = raw.trim_end_matches(&['\r', '\n'][..]);
     let (header, msg_part) = trimmed.split_once(';')?;
@@ -124,9 +125,22 @@ pub fn parse_kmsg_line(raw: &str) -> Option<KernelEvent> {
         return None;
     }
 
+    let is_bt_critical = message.contains("BCM: firmware Patch file not found")
+        || (message.contains("Bluetooth: hci")
+            && (message.contains("tx timeout")
+                || message.contains("hardware error")
+                || message.contains("failed")))
+        || (message.contains("Bluetooth:")
+            && message.contains("SMP")
+            && (message.contains("fail")
+                || message.contains("error")
+                || message.contains("timeout")
+                || message.contains("reject")));
+
     let is_critical_keyword = message.contains("Out of memory")
         || message.contains("Killed process")
-        || message.to_ascii_lowercase().contains("watchdog");
+        || message.to_ascii_lowercase().contains("watchdog")
+        || is_bt_critical;
 
     if level <= 4 || is_critical_keyword {
         Some(KernelEvent::KernelLogAlert {
@@ -683,6 +697,36 @@ mod tests {
         assert!(parse_kmsg_line("6,303,100,-;virtio_net virtio1 eth0: link up\n").is_none());
         // Malformed line is ignored
         assert!(parse_kmsg_line("not-a-kmsg-record").is_none());
+    }
+
+    #[test]
+    fn kmsg_parser_surfaces_ble_errors_without_info_noise() {
+        // Critical Bluetooth errors at warn/err levels surface cleanly
+        assert!(parse_kmsg_line("3,400,100,-;Bluetooth: hci0: command 0x2001 tx timeout\n").is_some());
+        assert!(parse_kmsg_line("4,401,100,-;Bluetooth: hci0: SMP pairing failed (-5)\n").is_some());
+        assert!(parse_kmsg_line("4,402,100,-;SMP: pairing key rejection\n").is_some());
+
+        // Broadcom firmware missing is often emitted at info level (6) in Linux btbcm.c
+        let fw_missing = parse_kmsg_line(
+            "6,403,100,-;Bluetooth: hci0: BCM: firmware Patch file not found, tried:\n",
+        )
+        .expect("BCM firmware missing must surface");
+        assert_eq!(
+            fw_missing,
+            KernelEvent::KernelLogAlert {
+                level: 6,
+                seq: 403,
+                message: "Bluetooth: hci0: BCM: firmware Patch file not found, tried:".into(),
+            }
+        );
+
+        // Critical HCI hardware error at info level surfaces
+        assert!(parse_kmsg_line("6,404,100,-;Bluetooth: hci0: hardware error 0x10\n").is_some());
+
+        // Routine Bluetooth & CPU SMP info chatter at level 6 does NOT create noise
+        assert!(parse_kmsg_line("6,405,100,-;Bluetooth: Core ver 2.22\n").is_none());
+        assert!(parse_kmsg_line("6,406,100,-;Bluetooth: hci0: BCM: chip id 107\n").is_none());
+        assert!(parse_kmsg_line("6,407,100,-;SMP: Total of 4 processors activated\n").is_none());
     }
 
     #[test]

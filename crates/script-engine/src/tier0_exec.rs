@@ -3,8 +3,10 @@
 use std::collections::BTreeMap;
 
 use abi_contract::{
-    BenchOptions, BenchScope, ChaosKind, CpuGovernor, PluginCall, PluginSpec, PluginValue,
-    RebootMode, ServiceAction, SignalKind, SysAdminTool, MAX_BINARY_ARGS, MAX_PROCESS_ROWS,
+    decode_valid_hex, is_valid_ble_uuid, BenchOptions, BenchScope, BleAddrType, BleAdvPreset,
+    BleGattPermission, BleIoCapability, BleScMode, BleSecurityLevel, ChaosKind, CpuGovernor,
+    PluginCall, PluginSpec, PluginValue, RebootMode, ServiceAction, SignalKind, SysAdminTool,
+    MAX_BINARY_ARGS, MAX_BLE_GATT_HEX_CHARS, MAX_PROCESS_ROWS,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +144,861 @@ pub fn parse_i2c_cli(rest: &str) -> Result<SysAdminTool, String> {
         }
         other => Err(format!(
             "unknown !i2c subcommand '{other}' (expected scan, read, or write)"
+        )),
+    }
+}
+
+fn split_ble_args(rest: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+
+    for ch in rest.chars() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            None => {
+                if ch.is_whitespace() {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                } else if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    in_token = true;
+                } else {
+                    cur.push(ch);
+                    in_token = true;
+                }
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err("unclosed quote in !ble command".to_string());
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    Ok(tokens)
+}
+
+fn next_flag_val<'a>(
+    tok: &'a str,
+    args: &'a [String],
+    idx: &mut usize,
+    flag_name: &str,
+) -> Result<&'a str, String> {
+    if let Some((_k, v)) = tok.split_once('=') {
+        if v.is_empty() {
+            return Err(format!("missing value for {flag_name}="));
+        }
+        *idx += 1;
+        Ok(v)
+    } else {
+        let Some(v) = args.get(*idx + 1) else {
+            return Err(format!("missing value after {flag_name}"));
+        };
+        *idx += 2;
+        Ok(v.as_str())
+    }
+}
+
+fn flag_key(tok: &str) -> &str {
+    tok.split_once('=').map(|(k, _)| k).unwrap_or(tok)
+}
+
+fn parse_on_off(raw: &str, flag: &str) -> Result<bool, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" => Ok(true),
+        "off" | "false" | "0" => Ok(false),
+        other => Err(format!("invalid {flag} value '{other}' (expected on or off)")),
+    }
+}
+
+fn parse_sc_mode(raw: &str) -> Result<BleScMode, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "off" => Ok(BleScMode::Off),
+        "on" => Ok(BleScMode::On),
+        "only" => Ok(BleScMode::Only),
+        other => Err(format!("invalid --sc value '{other}' (expected off, on, or only)")),
+    }
+}
+
+fn parse_io_cap(raw: &str) -> Result<BleIoCapability, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "no-io" | "no_io" | "noio" | "no_input_no_output" => Ok(BleIoCapability::NoInputNoOutput),
+        "display" | "display-only" | "display_only" => Ok(BleIoCapability::DisplayOnly),
+        "yesno" | "yes-no" | "display-yes-no" | "display_yes_no" => Ok(BleIoCapability::DisplayYesNo),
+        "keyboard" | "keyboard-only" | "keyboard_only" => Ok(BleIoCapability::KeyboardOnly),
+        "kb-display" | "kb_display" | "keyboard-display" | "keyboard_display" => {
+            Ok(BleIoCapability::KeyboardDisplay)
+        }
+        other => Err(format!(
+            "invalid --io capability '{other}' (expected no-io, display, yesno, keyboard, or kb-display)"
+        )),
+    }
+}
+
+fn parse_sec_level(raw: &str) -> Result<BleSecurityLevel, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "low" => Ok(BleSecurityLevel::Low),
+        "medium" | "med" => Ok(BleSecurityLevel::Medium),
+        "high" => Ok(BleSecurityLevel::High),
+        "fips" => Ok(BleSecurityLevel::Fips),
+        other => Err(format!(
+            "invalid --sec level '{other}' (expected low, medium, high, or fips)"
+        )),
+    }
+}
+
+fn parse_addr_type(raw: &str) -> Option<BleAddrType> {
+    match raw.to_ascii_lowercase().as_str() {
+        "public" => Some(BleAddrType::Public),
+        "random" => Some(BleAddrType::Random),
+        _ => None,
+    }
+}
+
+fn parse_gatt_perm(raw: &str) -> Result<BleGattPermission, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "r" | "read" => Ok(BleGattPermission::Read),
+        "rw" | "read_write" | "read-write" => Ok(BleGattPermission::ReadWrite),
+        "rn" | "read_notify" | "read-notify" => Ok(BleGattPermission::ReadNotify),
+        "rwn" | "read_write_notify" | "read-write-notify" => Ok(BleGattPermission::ReadWriteNotify),
+        other => Err(format!(
+            "invalid --perm '{other}' (expected r, rw, rn, rwn, read, read_write, read_notify, or read_write_notify)"
+        )),
+    }
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn encode_ble_payload(raw: &str) -> Result<String, String> {
+    if let Some(txt) = raw.strip_prefix("utf8:") {
+        return Ok(bytes_to_hex(txt.as_bytes()));
+    }
+    if let Some(num) = raw.strip_prefix("u8:") {
+        let v = num
+            .trim()
+            .parse::<u8>()
+            .map_err(|_| format!("invalid u8 payload '{raw}' (expected u8:<0..255>)"))?;
+        return Ok(format!("{v:02x}"));
+    }
+    if let Some(num) = raw.strip_prefix("u16le:") {
+        let v = num
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| format!("invalid u16le payload '{raw}' (expected u16le:<0..65535>)"))?;
+        return Ok(bytes_to_hex(&v.to_le_bytes()));
+    }
+    if let Some(num) = raw.strip_prefix("i16le:") {
+        let v = num
+            .trim()
+            .parse::<i16>()
+            .map_err(|_| format!("invalid i16le payload '{raw}' (expected i16le:<-32768..32767>)"))?;
+        return Ok(bytes_to_hex(&v.to_le_bytes()));
+    }
+    let bytes = decode_valid_hex(raw, MAX_BLE_GATT_HEX_CHARS)?;
+    Ok(bytes_to_hex(&bytes))
+}
+
+pub fn parse_ble_cli(rest: &str) -> Result<SysAdminTool, String> {
+    let args = split_ble_args(rest)?;
+    let tool = if args.is_empty() {
+        SysAdminTool::BleStatus
+    } else {
+        let sub = args[0].to_ascii_lowercase();
+        let tail = &args[1..];
+        match sub.as_str() {
+            "status" | "bonds" => {
+                if !tail.is_empty() {
+                    return Err(format!("usage: !ble {sub} takes no arguments"));
+                }
+                SysAdminTool::BleStatus
+            }
+            "config" | "auth" => parse_ble_config_args(&sub, tail)?,
+            "scan" => parse_ble_scan_args(tail)?,
+            "adv" => parse_ble_adv_args(tail)?,
+            "pair" => parse_ble_pair_args(tail)?,
+            "unpair" => {
+                if tail.len() != 1 {
+                    return Err("usage: !ble unpair <mac>".to_string());
+                }
+                SysAdminTool::BleUnpairDevice {
+                    bdaddr: tail[0].clone(),
+                }
+            }
+            "gatt" => parse_ble_gatt_args(tail)?,
+            "read" => parse_ble_read_args(tail)?,
+            "write" => parse_ble_write_args(tail)?,
+            "serve" => parse_ble_serve_args(tail)?,
+            other => {
+                return Err(format!(
+                    "unknown !ble subcommand '{other}' (expected status, bonds, config, auth, scan, adv, pair, unpair, gatt, read, write, or serve)"
+                ));
+            }
+        }
+    };
+
+    tool.validate().map_err(|e| e.to_string())?;
+    Ok(tool)
+}
+
+fn parse_ble_config_args(sub: &str, args: &[String]) -> Result<SysAdminTool, String> {
+    let mut powered = None;
+    let mut name = None;
+    let mut connectable = None;
+    let mut bondable = None;
+    let mut sc_mode = None;
+    let mut io_cap = None;
+    let mut privacy = None;
+    let mut passkey = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if sub == "auth" && tok.eq_ignore_ascii_case("sc-only") {
+            sc_mode = Some(BleScMode::Only);
+            i += 1;
+            continue;
+        }
+        match flag_key(tok) {
+            "--power" => {
+                let v = next_flag_val(tok, args, &mut i, "--power")?;
+                powered = Some(parse_on_off(v, "--power")?);
+            }
+            "--name" => {
+                let v = next_flag_val(tok, args, &mut i, "--name")?;
+                name = Some(v.to_string());
+            }
+            "--connectable" => {
+                let v = next_flag_val(tok, args, &mut i, "--connectable")?;
+                connectable = Some(parse_on_off(v, "--connectable")?);
+            }
+            "--bondable" => {
+                let v = next_flag_val(tok, args, &mut i, "--bondable")?;
+                bondable = Some(parse_on_off(v, "--bondable")?);
+            }
+            "--sc" => {
+                let v = next_flag_val(tok, args, &mut i, "--sc")?;
+                sc_mode = Some(parse_sc_mode(v)?);
+            }
+            "--io" => {
+                let v = next_flag_val(tok, args, &mut i, "--io")?;
+                io_cap = Some(parse_io_cap(v)?);
+            }
+            "--privacy" => {
+                let v = next_flag_val(tok, args, &mut i, "--privacy")?;
+                privacy = Some(parse_on_off(v, "--privacy")?);
+            }
+            "--passkey" => {
+                let v = next_flag_val(tok, args, &mut i, "--passkey")?;
+                let pk = v
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --passkey '{v}' (expected 0..=999999)"))?;
+                passkey = Some(pk);
+            }
+            other => {
+                return Err(format!("unknown !ble {sub} flag '{other}'"));
+            }
+        }
+    }
+
+    Ok(SysAdminTool::BleConfigureAdapter {
+        powered,
+        name,
+        connectable,
+        bondable,
+        sc_mode,
+        io_cap,
+        privacy,
+        passkey,
+    })
+}
+
+fn parse_ble_scan_args(args: &[String]) -> Result<SysAdminTool, String> {
+    let mut duration_ms = None;
+    let mut filter = None;
+    let mut decode_iot = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        match flag_key(tok) {
+            "--iot" => {
+                if tok.contains('=') {
+                    return Err("--iot takes no value".to_string());
+                }
+                decode_iot = Some(true);
+                i += 1;
+            }
+            "--filter" => {
+                let v = next_flag_val(tok, args, &mut i, "--filter")?;
+                filter = Some(v.to_string());
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown !ble scan flag '{other}'"));
+            }
+            pos => {
+                if duration_ms.is_some() {
+                    return Err(format!("unexpected extra !ble scan argument '{pos}'"));
+                }
+                let ms = pos
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid scan duration_ms '{pos}'"))?;
+                duration_ms = Some(ms);
+                i += 1;
+            }
+        }
+    }
+
+    Ok(SysAdminTool::BleScan {
+        duration_ms,
+        filter,
+        decode_iot,
+    })
+}
+
+fn parse_ble_adv_args(args: &[String]) -> Result<SysAdminTool, String> {
+    let Some(mode_raw) = args.first() else {
+        return Err(
+            "usage: !ble adv <off|raw <hex>|bthome|ibeacon [uuid:maj:min]|eddystone <url>|peripheral> [flags...]"
+                .to_string(),
+        );
+    };
+    let mode = mode_raw.to_ascii_lowercase();
+    let tail = &args[1..];
+
+    let mut instance = None;
+    let mut interval_ms = None;
+    let mut tx_power_dbm = None;
+    let mut connectable = None;
+    let mut raw_scan_rsp_hex = None;
+    let mut raw_unchecked = None;
+    let mut positionals: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < tail.len() {
+        let tok = tail[i].as_str();
+        match flag_key(tok) {
+            "--instance" => {
+                let v = next_flag_val(tok, tail, &mut i, "--instance")?;
+                let inst = v
+                    .parse::<u8>()
+                    .map_err(|_| format!("invalid --instance '{v}' (expected 1..=5)"))?;
+                instance = Some(inst);
+            }
+            "--interval-ms" => {
+                let v = next_flag_val(tok, tail, &mut i, "--interval-ms")?;
+                let ms = v
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --interval-ms '{v}'"))?;
+                interval_ms = Some(ms);
+            }
+            "--tx-power" => {
+                let v = next_flag_val(tok, tail, &mut i, "--tx-power")?;
+                let dbm = v
+                    .parse::<i32>()
+                    .map_err(|_| format!("invalid --tx-power '{v}'"))?;
+                tx_power_dbm = Some(dbm);
+            }
+            "--connectable" => {
+                let v = next_flag_val(tok, tail, &mut i, "--connectable")?;
+                connectable = Some(parse_on_off(v, "--connectable")?);
+            }
+            "--scan-rsp" => {
+                let v = next_flag_val(tok, tail, &mut i, "--scan-rsp")?;
+                let stripped = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")).unwrap_or(v);
+                raw_scan_rsp_hex = Some(stripped.to_string());
+            }
+            "--raw-unchecked" => {
+                if tok.contains('=') {
+                    return Err("--raw-unchecked takes no value".to_string());
+                }
+                raw_unchecked = Some(true);
+                i += 1;
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown !ble adv flag '{other}'"));
+            }
+            _ => {
+                positionals.push(tok.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    match mode.as_str() {
+        "off" => {
+            if !positionals.is_empty()
+                || interval_ms.is_some()
+                || tx_power_dbm.is_some()
+                || connectable.is_some()
+                || raw_scan_rsp_hex.is_some()
+                || raw_unchecked.is_some()
+            {
+                return Err("usage: !ble adv off [--instance <1..5>]".to_string());
+            }
+            Ok(SysAdminTool::BleConfigureAdvertising {
+                enabled: false,
+                instance,
+                preset: None,
+                raw_adv_hex: None,
+                raw_scan_rsp_hex: None,
+                beacon_target: None,
+                interval_ms: None,
+                tx_power_dbm: None,
+                connectable: None,
+                raw_unchecked: None,
+            })
+        }
+        "raw" => {
+            if positionals.len() != 1 {
+                return Err(
+                    "usage: !ble adv raw <adv_hex> [--scan-rsp <rsp_hex>] [--interval-ms <ms>] [--tx-power <dbm>] [--connectable <on|off>] [--instance <1..5>] [--raw-unchecked]"
+                        .to_string(),
+                );
+            }
+            let adv = positionals[0]
+                .strip_prefix("0x")
+                .or_else(|| positionals[0].strip_prefix("0X"))
+                .unwrap_or(&positionals[0])
+                .to_string();
+            Ok(SysAdminTool::BleConfigureAdvertising {
+                enabled: true,
+                instance,
+                preset: Some(BleAdvPreset::Custom),
+                raw_adv_hex: Some(adv),
+                raw_scan_rsp_hex,
+                beacon_target: None,
+                interval_ms,
+                tx_power_dbm,
+                connectable,
+                raw_unchecked,
+            })
+        }
+        "bthome" => {
+            if !positionals.is_empty() {
+                return Err(
+                    "usage: !ble adv bthome [--interval-ms <ms>] [--tx-power <dbm>] [--instance <1..5>]"
+                        .to_string(),
+                );
+            }
+            Ok(SysAdminTool::BleConfigureAdvertising {
+                enabled: true,
+                instance,
+                preset: Some(BleAdvPreset::BthomeTelemetry),
+                raw_adv_hex: None,
+                raw_scan_rsp_hex,
+                beacon_target: None,
+                interval_ms,
+                tx_power_dbm,
+                connectable,
+                raw_unchecked,
+            })
+        }
+        "ibeacon" => {
+            let beacon_target = match positionals.len() {
+                0 => None,
+                1 => {
+                    let segs: Vec<&str> = positionals[0].split(':').collect();
+                    if segs.len() != 3
+                        || !is_valid_ble_uuid(segs[0])
+                        || segs[1].parse::<u16>().is_err()
+                        || segs[2].parse::<u16>().is_err()
+                    {
+                        return Err(
+                            "invalid iBeacon target (expected <uuid:major:minor> with 16-bit/128-bit UUID and u16 major/minor)"
+                                .to_string(),
+                        );
+                    }
+                    Some(positionals[0].clone())
+                }
+                3 => {
+                    if !is_valid_ble_uuid(&positionals[0])
+                        || positionals[1].parse::<u16>().is_err()
+                        || positionals[2].parse::<u16>().is_err()
+                    {
+                        return Err(
+                            "invalid iBeacon arguments (expected <uuid> <major:u16> <minor:u16>)"
+                                .to_string(),
+                        );
+                    }
+                    Some(format!(
+                        "{}:{}:{}",
+                        positionals[0], positionals[1], positionals[2]
+                    ))
+                }
+                _ => {
+                    return Err(
+                        "usage: !ble adv ibeacon [<uuid:major:minor> | <uuid> <major> <minor>] [--tx-power <dbm>] [--interval-ms <ms>] [--instance <1..5>]"
+                            .to_string(),
+                    );
+                }
+            };
+            Ok(SysAdminTool::BleConfigureAdvertising {
+                enabled: true,
+                instance,
+                preset: Some(BleAdvPreset::Ibeacon),
+                raw_adv_hex: None,
+                raw_scan_rsp_hex,
+                beacon_target,
+                interval_ms,
+                tx_power_dbm,
+                connectable,
+                raw_unchecked,
+            })
+        }
+        "eddystone" => {
+            if positionals.len() != 1 {
+                return Err(
+                    "usage: !ble adv eddystone <url> [--interval-ms <ms>] [--tx-power <dbm>] [--instance <1..5>]"
+                        .to_string(),
+                );
+            }
+            Ok(SysAdminTool::BleConfigureAdvertising {
+                enabled: true,
+                instance,
+                preset: Some(BleAdvPreset::EddystoneUrl),
+                raw_adv_hex: None,
+                raw_scan_rsp_hex,
+                beacon_target: Some(positionals.remove(0)),
+                interval_ms,
+                tx_power_dbm,
+                connectable,
+                raw_unchecked,
+            })
+        }
+        "peripheral" => {
+            if !positionals.is_empty() {
+                return Err(
+                    "usage: !ble adv peripheral [--interval-ms <ms>] [--tx-power <dbm>] [--instance <1..5>]"
+                        .to_string(),
+                );
+            }
+            Ok(SysAdminTool::BleConfigureAdvertising {
+                enabled: true,
+                instance,
+                preset: Some(BleAdvPreset::GattPeripheral),
+                raw_adv_hex: None,
+                raw_scan_rsp_hex,
+                beacon_target: None,
+                interval_ms,
+                tx_power_dbm,
+                connectable: Some(connectable.unwrap_or(true)),
+                raw_unchecked,
+            })
+        }
+        other => Err(format!(
+            "unknown !ble adv mode '{other}' (expected off, raw, bthome, ibeacon, eddystone, or peripheral)"
+        )),
+    }
+}
+
+fn parse_ble_pair_args(args: &[String]) -> Result<SysAdminTool, String> {
+    let mut bdaddr: Option<String> = None;
+    let mut addr_type = None;
+    let mut security = None;
+    let mut passkey = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        match flag_key(tok) {
+            "--sec" => {
+                let v = next_flag_val(tok, args, &mut i, "--sec")?;
+                security = Some(parse_sec_level(v)?);
+            }
+            "--passkey" => {
+                let v = next_flag_val(tok, args, &mut i, "--passkey")?;
+                let pk = v
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --passkey '{v}'"))?;
+                passkey = Some(pk);
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown !ble pair flag '{other}'"));
+            }
+            pos => {
+                if bdaddr.is_none() {
+                    bdaddr = Some(pos.to_string());
+                } else if addr_type.is_none() {
+                    addr_type = Some(parse_addr_type(pos).ok_or_else(|| {
+                        format!("invalid BLE address type '{pos}' (expected public or random)")
+                    })?);
+                } else {
+                    return Err(format!("unexpected extra !ble pair argument '{pos}'"));
+                }
+                i += 1;
+            }
+        }
+    }
+
+    let Some(mac) = bdaddr else {
+        return Err(
+            "usage: !ble pair <mac> [public|random] [--sec <low|medium|high|fips>] [--passkey <pin>]"
+                .to_string(),
+        );
+    };
+
+    Ok(SysAdminTool::BlePairDevice {
+        bdaddr: mac,
+        addr_type,
+        security,
+        passkey,
+    })
+}
+
+fn parse_ble_gatt_args(args: &[String]) -> Result<SysAdminTool, String> {
+    let mut bdaddr: Option<String> = None;
+    let mut addr_type = None;
+    let mut security = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        match flag_key(tok) {
+            "--sec" => {
+                let v = next_flag_val(tok, args, &mut i, "--sec")?;
+                security = Some(parse_sec_level(v)?);
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown !ble gatt flag '{other}'"));
+            }
+            pos => {
+                if bdaddr.is_none() {
+                    bdaddr = Some(pos.to_string());
+                } else if addr_type.is_none() {
+                    addr_type = Some(parse_addr_type(pos).ok_or_else(|| {
+                        format!("invalid BLE address type '{pos}' (expected public or random)")
+                    })?);
+                } else {
+                    return Err(format!("unexpected extra !ble gatt argument '{pos}'"));
+                }
+                i += 1;
+            }
+        }
+    }
+
+    let Some(mac) = bdaddr else {
+        return Err(
+            "usage: !ble gatt <mac> [public|random] [--sec <low|medium|high|fips>]".to_string(),
+        );
+    };
+
+    Ok(SysAdminTool::BleGattInspect {
+        bdaddr: mac,
+        addr_type,
+        security,
+    })
+}
+
+fn parse_ble_read_args(args: &[String]) -> Result<SysAdminTool, String> {
+    let mut positionals: Vec<String> = Vec::new();
+    let mut security = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        match flag_key(tok) {
+            "--sec" => {
+                let v = next_flag_val(tok, args, &mut i, "--sec")?;
+                security = Some(parse_sec_level(v)?);
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown !ble read flag '{other}'"));
+            }
+            _ => {
+                positionals.push(tok.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    if positionals.len() < 2 || positionals.len() > 3 {
+        return Err(
+            "usage: !ble read <mac> <target> [public|random] [--sec <low|medium|high|fips>]"
+                .to_string(),
+        );
+    }
+
+    let addr_type = if let Some(raw_at) = positionals.get(2) {
+        Some(parse_addr_type(raw_at).ok_or_else(|| {
+            format!("invalid BLE address type '{raw_at}' (expected public or random)")
+        })?)
+    } else {
+        None
+    };
+
+    Ok(SysAdminTool::BleGattRead {
+        bdaddr: positionals[0].clone(),
+        target: positionals[1].clone(),
+        addr_type,
+        security,
+    })
+}
+
+fn parse_ble_write_args(args: &[String]) -> Result<SysAdminTool, String> {
+    let mut positionals: Vec<String> = Vec::new();
+    let mut with_response = None;
+    let mut security = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        match flag_key(tok) {
+            "--no-rsp" => {
+                if tok.contains('=') {
+                    return Err("--no-rsp takes no value".to_string());
+                }
+                with_response = Some(false);
+                i += 1;
+            }
+            "--sec" => {
+                let v = next_flag_val(tok, args, &mut i, "--sec")?;
+                security = Some(parse_sec_level(v)?);
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown !ble write flag '{other}'"));
+            }
+            _ => {
+                positionals.push(tok.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    if positionals.len() < 3 || positionals.len() > 4 {
+        return Err(
+            "usage: !ble write <mac> <target> <payload> [--no-rsp] [public|random] [--sec <low|medium|high|fips>]"
+                .to_string(),
+        );
+    }
+
+    let value_hex = encode_ble_payload(&positionals[2])?;
+    let addr_type = if let Some(raw_at) = positionals.get(3) {
+        Some(parse_addr_type(raw_at).ok_or_else(|| {
+            format!("invalid BLE address type '{raw_at}' (expected public or random)")
+        })?)
+    } else {
+        None
+    };
+
+    Ok(SysAdminTool::BleGattWrite {
+        bdaddr: positionals[0].clone(),
+        target: positionals[1].clone(),
+        value_hex,
+        with_response,
+        addr_type,
+        security,
+    })
+}
+
+fn parse_ble_serve_args(args: &[String]) -> Result<SysAdminTool, String> {
+    let Some(mode_raw) = args.first() else {
+        return Err(
+            "usage: !ble serve <off | env-telemetry | nordic-uart | custom <svc_uuid> <char_uuid> <payload>> [flags...]"
+                .to_string(),
+        );
+    };
+    let mode = mode_raw.to_ascii_lowercase();
+    let tail = &args[1..];
+
+    let mut permissions = None;
+    let mut security = None;
+    let mut positionals: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < tail.len() {
+        let tok = tail[i].as_str();
+        match flag_key(tok) {
+            "--perm" => {
+                let v = next_flag_val(tok, tail, &mut i, "--perm")?;
+                permissions = Some(parse_gatt_perm(v)?);
+            }
+            "--sec" => {
+                let v = next_flag_val(tok, tail, &mut i, "--sec")?;
+                security = Some(parse_sec_level(v)?);
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown !ble serve flag '{other}'"));
+            }
+            _ => {
+                positionals.push(tok.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    match mode.as_str() {
+        "off" => {
+            if !positionals.is_empty() || permissions.is_some() || security.is_some() {
+                return Err("usage: !ble serve off".to_string());
+            }
+            Ok(SysAdminTool::BleConfigureGattServer {
+                enabled: false,
+                profile: None,
+                service_uuid: None,
+                char_uuid: None,
+                value_hex: None,
+                permissions: None,
+                security: None,
+            })
+        }
+        "env-telemetry" | "env_telemetry" | "nordic-uart" | "nordic_uart" => {
+            if !positionals.is_empty() || permissions.is_some() {
+                return Err(format!(
+                    "usage: !ble serve {mode_raw} [--sec <low|medium|high|fips>]"
+                ));
+            }
+            let norm = if mode.starts_with("env") {
+                "env_telemetry"
+            } else {
+                "nordic_uart"
+            };
+            Ok(SysAdminTool::BleConfigureGattServer {
+                enabled: true,
+                profile: Some(norm.to_string()),
+                service_uuid: None,
+                char_uuid: None,
+                value_hex: None,
+                permissions: None,
+                security,
+            })
+        }
+        "custom" => {
+            if positionals.len() != 3 {
+                return Err(
+                    "usage: !ble serve custom <svc_uuid> <char_uuid> <payload> [--perm <r|rw|rn|rwn>] [--sec <low|medium|high|fips>]"
+                        .to_string(),
+                );
+            }
+            let value_hex = encode_ble_payload(&positionals[2])?;
+            Ok(SysAdminTool::BleConfigureGattServer {
+                enabled: true,
+                profile: Some("custom".to_string()),
+                service_uuid: Some(positionals[0].clone()),
+                char_uuid: Some(positionals[1].clone()),
+                value_hex: Some(value_hex),
+                permissions,
+                security,
+            })
+        }
+        other => Err(format!(
+            "unknown !ble serve profile '{other}' (expected off, env-telemetry, nordic-uart, or custom)"
         )),
     }
 }
@@ -422,6 +1279,7 @@ pub fn parse_script_tier0_line(line: &str) -> Result<ScriptTier0Action, String> 
         }
         "!gpio" => parse_gpio_cli(rest).map(ScriptTier0Action::Tool),
         "!i2c" => parse_i2c_cli(rest).map(ScriptTier0Action::Tool),
+        "!ble" => parse_ble_cli(rest).map(ScriptTier0Action::Tool),
         "!plugin" => parse_plugin_script_cli(rest).map(ScriptTier0Action::PluginCall),
         "!prove-noshell" => Ok(ScriptTier0Action::ProveNoShell),
         "!chaos" => {
@@ -701,6 +1559,18 @@ fn parse_cli_plugin_value(src: &str, mut pos: usize) -> Result<(PluginValue, usi
                     .parse::<u64>()
                     .map_err(|_| format!("integer '{tok}' overflows u64"))?;
                 Ok((PluginValue::Uint(n), pos))
+            } else if let Some(digits) = tok.strip_prefix('-') {
+                if !digits.is_empty()
+                    && !digits.starts_with('0')
+                    && digits.bytes().all(|b| b.is_ascii_digit())
+                {
+                    let n = tok
+                        .parse::<i64>()
+                        .map_err(|_| format!("signed integer '{tok}' overflows i64"))?;
+                    Ok((PluginValue::Int(n), pos))
+                } else {
+                    Ok((PluginValue::Str(tok.to_string()), pos))
+                }
             } else {
                 Ok((PluginValue::Str(tok.to_string()), pos))
             }

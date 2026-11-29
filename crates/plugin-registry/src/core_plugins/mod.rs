@@ -1,5 +1,6 @@
-//! Modular specifications for all 34 built-in core `svc0-os` syscall tools.
+//! Modular specifications for all 44 built-in core `svc0-os` syscall tools.
 
+pub mod ble;
 pub mod files;
 pub mod iot;
 pub mod network;
@@ -12,9 +13,9 @@ pub mod tuning;
 
 use abi_contract::{ParamType, PluginExecSpec, PluginParamSpec, PluginSource, PluginSpec, ToolSafetyClass};
 
-/// Return all 34 built-in core `svc0-os` tool plugins as [`PluginSpec`]s.
+/// Return all 44 built-in core `svc0-os` tool plugins as [`PluginSpec`]s.
 pub fn core_plugin_specs() -> Vec<PluginSpec> {
-    let mut specs = Vec::with_capacity(34);
+    let mut specs = Vec::with_capacity(44);
     specs.extend(process::specs());
     specs.extend(telemetry::specs());
     specs.extend(network::specs());
@@ -23,11 +24,12 @@ pub fn core_plugin_specs() -> Vec<PluginSpec> {
     specs.extend(services::specs());
     specs.extend(files::specs());
     specs.extend(iot::specs());
+    specs.extend(ble::specs());
     specs.extend(scripts::specs());
     specs
 }
 
-/// Returns `true` if `name` is one of the 34 compiled-in core plugin names.
+/// Returns `true` if `name` is one of the 44 compiled-in core plugin names.
 pub fn is_core_plugin_name(name: &str) -> bool {
     CORE_PLUGIN_NAMES.contains(&name)
 }
@@ -65,6 +67,16 @@ pub(crate) const CORE_PLUGIN_NAMES: &[&str] = &[
     "i2c_scan",
     "i2c_read_reg",
     "i2c_write_reg",
+    "ble_status",
+    "ble_configure_adapter",
+    "ble_scan",
+    "ble_configure_advertising",
+    "ble_pair_device",
+    "ble_unpair_device",
+    "ble_gatt_inspect",
+    "ble_gatt_read",
+    "ble_gatt_write",
+    "ble_configure_gatt_server",
     "list_scripts",
     "run_script",
 ];

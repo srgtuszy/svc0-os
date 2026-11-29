@@ -8,10 +8,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    validate_binary_and_args, validate_script_invocation, AgentDecision, ContractValidationError,
-    ConversationTurn, CpuGovernor, KernelEvent, RebootMode, ServiceAction, SignalKind,
-    SysAdminTool, ToolSafetyClass, ALLOWED_MANAGED_FILE_PREFIXES, FORBIDDEN_SHELL_BINARIES,
-    MAX_BINARY_ARGS, PROTECTED_FILE_PATHS,
+    decode_valid_hex, is_valid_bdaddr, is_valid_ble_gatt_target, is_valid_ble_uuid,
+    is_valid_managed_file_path, validate_binary_and_args, validate_ble_ad_ltv,
+    validate_script_invocation, AgentDecision, BleAddrType, BleAdvPreset, BleGattPermission,
+    BleIoCapability, BleScMode, BleSecurityLevel, ContractValidationError, ConversationTurn,
+    CpuGovernor, KernelEvent, RebootMode, ServiceAction, SignalKind, SysAdminTool, ToolSafetyClass,
+    FORBIDDEN_SHELL_BINARIES, MAX_BINARY_ARGS, MAX_BLE_ADV_HEX_CHARS,
 };
 
 /// Default Top-K plugin candidates retrieved per conversational turn.
@@ -49,6 +51,19 @@ pub enum StringConstraint {
     SafeToken { max_len: u16 },
     /// `.svc0` script `key=value` argument binding (`[a-zA-Z_][a-zA-Z0-9_]*=<val>`).
     KeyValueArg,
+    /// Canonical 6-octet BLE MAC address (`"AA:BB:CC:DD:EE:FF"`).
+    BleAddress,
+    /// 16-bit short (`"181a"`) or 128-bit (`"8-4-4-4-12"`) BLE UUID.
+    BleUuid,
+    /// BLE GATT target selector (UUID, `handle:0xNNNN` / `0xNNNN`, or IoT alias).
+    BleGattTarget,
+    /// Even-length ASCII hex byte payload within `min_bytes..=max_bytes`.
+    HexBytes { min_bytes: u8, max_bytes: u16 },
+    /// Bluetooth Core Spec Advertising Data LTV hex (`[len, ad_type, value...]`).
+    BleAdLtvHex {
+        #[serde(default)]
+        allow_empty: bool,
+    },
 }
 
 impl StringConstraint {
@@ -69,6 +84,20 @@ impl StringConstraint {
             }
             Self::SafeToken { max_len } => format!("token[..{max_len}]"),
             Self::KeyValueArg => "key=val".to_string(),
+            Self::BleAddress => "bdaddr".to_string(),
+            Self::BleUuid => "ble_uuid".to_string(),
+            Self::BleGattTarget => "gatt_target".to_string(),
+            Self::HexBytes {
+                min_bytes,
+                max_bytes,
+            } => format!("hex[{min_bytes}..{max_bytes}B]"),
+            Self::BleAdLtvHex { allow_empty } => {
+                if *allow_empty {
+                    "ad_ltv_hex?".to_string()
+                } else {
+                    "ad_ltv_hex".to_string()
+                }
+            }
         }
     }
 
@@ -136,21 +165,7 @@ impl StringConstraint {
                 Ok(())
             }
             Self::ManagedFilePath => {
-                if s.is_empty()
-                    || s.len() > 512
-                    || s.contains("..")
-                    || s.contains('\0')
-                    || s.ends_with('/')
-                    || !ALLOWED_MANAGED_FILE_PREFIXES
-                        .iter()
-                        .any(|prefix| s.starts_with(prefix))
-                    || PROTECTED_FILE_PATHS.contains(&s)
-                    || s.starts_with("/etc/apk/keys")
-                    || crate::is_protected_svc0_control_path(s)
-                    || !s
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-'))
-                {
+                if !is_valid_managed_file_path(s) {
                     return Err(format!("disallowed managed file path '{s}'"));
                 }
                 Ok(())
@@ -192,6 +207,52 @@ impl StringConstraint {
             }
             Self::KeyValueArg => validate_script_invocation("ok", &[s.to_string()])
                 .map_err(|e| e.to_string()),
+            Self::BleAddress => {
+                if is_valid_bdaddr(s) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "invalid BLE MAC address '{s}' (expected XX:XX:XX:XX:XX:XX)"
+                    ))
+                }
+            }
+            Self::BleUuid => {
+                if is_valid_ble_uuid(s) {
+                    Ok(())
+                } else {
+                    Err(format!("invalid BLE UUID '{s}'"))
+                }
+            }
+            Self::BleGattTarget => {
+                if is_valid_ble_gatt_target(s) {
+                    Ok(())
+                } else {
+                    Err(format!("invalid BLE GATT target '{s}'"))
+                }
+            }
+            Self::HexBytes {
+                min_bytes,
+                max_bytes,
+            } => {
+                let bytes = decode_valid_hex(s, (*max_bytes as usize) * 2)?;
+                if bytes.len() < (*min_bytes as usize) || bytes.len() > (*max_bytes as usize) {
+                    return Err(format!(
+                        "hex payload byte length {} outside {min_bytes}..={max_bytes}",
+                        bytes.len()
+                    ));
+                }
+                Ok(())
+            }
+            Self::BleAdLtvHex { allow_empty } => {
+                let bytes = decode_valid_hex(s, MAX_BLE_ADV_HEX_CHARS)?;
+                if bytes.is_empty() {
+                    if *allow_empty {
+                        return Ok(());
+                    }
+                    return Err("BLE AD LTV hex payload must not be empty".to_string());
+                }
+                validate_ble_ad_ltv(&bytes)
+            }
         }
     }
 }
@@ -202,6 +263,8 @@ impl StringConstraint {
 pub enum ParamType {
     /// Bounded unsigned integer `[min..=max]`.
     Uint { min: u64, max: u64 },
+    /// Bounded signed integer `[min..=max]`.
+    Int { min: i64, max: i64 },
     /// Boolean (`true` | `false`).
     Bool,
     /// Closed string enumeration (`values` non-empty).
@@ -221,6 +284,7 @@ impl ParamType {
             Self::Uint { min: 0, max } if *max >= 999_999_999 => "u32".to_string(),
             Self::Uint { min: 2, max } if *max >= 999_999_999 => "u32[>=2]".to_string(),
             Self::Uint { min, max } => format!("u64[{min}..{max}]"),
+            Self::Int { min, max } => format!("i64[{min}..{max}]"),
             Self::Bool => "bool".to_string(),
             Self::Enum { values } => values.join("|"),
             Self::Str { constraint } => constraint.compact_label(),
@@ -230,9 +294,18 @@ impl ParamType {
 
     pub fn validate_value(&self, val: &PluginValue) -> Result<(), String> {
         match (self, val) {
-            (Self::Uint { min, max }, PluginValue::Uint(n)) => {
-                if n < min || n > max {
+            (Self::Uint { min, max }, v) if v.as_u64().is_some() => {
+                let n = v.as_u64().unwrap();
+                if n < *min || n > *max {
                     Err(format!("integer {n} out of bounds ({min}..={max})"))
+                } else {
+                    Ok(())
+                }
+            }
+            (Self::Int { min, max }, v) if v.as_i64().is_some() => {
+                let n = v.as_i64().unwrap();
+                if n < *min || n > *max {
+                    Err(format!("signed integer {n} out of bounds ({min}..={max})"))
                 } else {
                     Ok(())
                 }
@@ -284,6 +357,7 @@ pub struct PluginParamSpec {
 pub enum PluginValue {
     Bool(bool),
     Uint(u64),
+    Int(i64),
     Str(String),
     StrList(Vec<String>),
 }
@@ -292,6 +366,15 @@ impl PluginValue {
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             Self::Uint(v) => Some(*v),
+            Self::Int(v) if *v >= 0 => Some(*v as u64),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::Int(v) => Some(*v),
+            Self::Uint(v) => i64::try_from(*v).ok(),
             _ => None,
         }
     }
@@ -320,6 +403,7 @@ impl PluginValue {
     pub fn format_pythonic(&self) -> String {
         match self {
             Self::Uint(n) => n.to_string(),
+            Self::Int(n) => n.to_string(),
             Self::Bool(b) => if *b { "true" } else { "false" }.to_string(),
             Self::Str(s) => format_quoted_pythonic_str(s),
             Self::StrList(items) => {
@@ -473,7 +557,9 @@ impl PluginSpec {
         let mut reqs = Vec::new();
         for p in &self.params {
             let prop_body = match &p.ty {
-                ParamType::Uint { .. } => "type:<escape>INTEGER<escape>".to_string(),
+                ParamType::Uint { .. } | ParamType::Int { .. } => {
+                    "type:<escape>INTEGER<escape>".to_string()
+                }
                 ParamType::Bool => "type:<escape>BOOLEAN<escape>".to_string(),
                 ParamType::Enum { values } => {
                     let ev: Vec<String> = values
@@ -536,6 +622,9 @@ impl PluginSpec {
                     k, self.name
                 ));
             }
+        }
+        if matches!(self.exec, PluginExecSpec::CoreInProcess) {
+            let _ = SysAdminTool::from_plugin_call(call, None)?;
         }
         Ok(())
     }
@@ -653,6 +742,50 @@ fn canonical_arg_keys_for<'a>(
         "i2c_read_reg" => &["bus", "addr", "reg", "len"],
         "i2c_write_reg" => &["bus", "addr", "reg", "value"],
         "run_script" => &["script", "args"],
+        "ble_configure_adapter" => &[
+            "powered",
+            "name",
+            "connectable",
+            "bondable",
+            "sc_mode",
+            "io_cap",
+            "privacy",
+            "passkey",
+        ],
+        "ble_scan" => &["duration_ms", "filter", "decode_iot"],
+        "ble_configure_advertising" => &[
+            "enabled",
+            "instance",
+            "preset",
+            "raw_adv_hex",
+            "raw_scan_rsp_hex",
+            "beacon_target",
+            "interval_ms",
+            "tx_power_dbm",
+            "connectable",
+            "raw_unchecked",
+        ],
+        "ble_pair_device" => &["bdaddr", "addr_type", "security", "passkey"],
+        "ble_unpair_device" => &["bdaddr"],
+        "ble_gatt_inspect" => &["bdaddr", "addr_type", "security"],
+        "ble_gatt_read" => &["bdaddr", "target", "addr_type", "security"],
+        "ble_gatt_write" => &[
+            "bdaddr",
+            "target",
+            "value_hex",
+            "with_response",
+            "addr_type",
+            "security",
+        ],
+        "ble_configure_gatt_server" => &[
+            "enabled",
+            "profile",
+            "service_uuid",
+            "char_uuid",
+            "value_hex",
+            "permissions",
+            "security",
+        ],
         _ => &[],
     };
     let mut out = Vec::with_capacity(args.len());
@@ -1001,6 +1134,243 @@ impl SysAdminTool {
                     args,
                 }
             }
+            Self::BleStatus => PluginCall {
+                name: "ble_status".into(),
+                args,
+            },
+            Self::BleConfigureAdapter {
+                powered,
+                name,
+                connectable,
+                bondable,
+                sc_mode,
+                io_cap,
+                privacy,
+                passkey,
+            } => {
+                if let Some(v) = powered {
+                    args.insert("powered".into(), PluginValue::Bool(*v));
+                }
+                if let Some(v) = name {
+                    args.insert("name".into(), PluginValue::Str(v.clone()));
+                }
+                if let Some(v) = connectable {
+                    args.insert("connectable".into(), PluginValue::Bool(*v));
+                }
+                if let Some(v) = bondable {
+                    args.insert("bondable".into(), PluginValue::Bool(*v));
+                }
+                if let Some(v) = sc_mode {
+                    args.insert("sc_mode".into(), PluginValue::Str(ble_sc_mode_str(*v).into()));
+                }
+                if let Some(v) = io_cap {
+                    args.insert("io_cap".into(), PluginValue::Str(ble_io_cap_str(*v).into()));
+                }
+                if let Some(v) = privacy {
+                    args.insert("privacy".into(), PluginValue::Bool(*v));
+                }
+                if let Some(v) = passkey {
+                    args.insert("passkey".into(), PluginValue::Uint(*v as u64));
+                }
+                PluginCall {
+                    name: "ble_configure_adapter".into(),
+                    args,
+                }
+            }
+            Self::BleScan {
+                duration_ms,
+                filter,
+                decode_iot,
+            } => {
+                if let Some(v) = duration_ms {
+                    args.insert("duration_ms".into(), PluginValue::Uint(*v as u64));
+                }
+                if let Some(v) = filter {
+                    args.insert("filter".into(), PluginValue::Str(v.clone()));
+                }
+                if let Some(v) = decode_iot {
+                    args.insert("decode_iot".into(), PluginValue::Bool(*v));
+                }
+                PluginCall {
+                    name: "ble_scan".into(),
+                    args,
+                }
+            }
+            Self::BleConfigureAdvertising {
+                enabled,
+                instance,
+                preset,
+                raw_adv_hex,
+                raw_scan_rsp_hex,
+                beacon_target,
+                interval_ms,
+                tx_power_dbm,
+                connectable,
+                raw_unchecked,
+            } => {
+                args.insert("enabled".into(), PluginValue::Bool(*enabled));
+                if let Some(v) = instance {
+                    args.insert("instance".into(), PluginValue::Uint(*v as u64));
+                }
+                if let Some(v) = preset {
+                    args.insert("preset".into(), PluginValue::Str(ble_adv_preset_str(*v).into()));
+                }
+                if let Some(v) = raw_adv_hex {
+                    args.insert("raw_adv_hex".into(), PluginValue::Str(v.clone()));
+                }
+                if let Some(v) = raw_scan_rsp_hex {
+                    args.insert("raw_scan_rsp_hex".into(), PluginValue::Str(v.clone()));
+                }
+                if let Some(v) = beacon_target {
+                    args.insert("beacon_target".into(), PluginValue::Str(v.clone()));
+                }
+                if let Some(v) = interval_ms {
+                    args.insert("interval_ms".into(), PluginValue::Uint(*v as u64));
+                }
+                if let Some(v) = tx_power_dbm {
+                    let pv = if *v >= 0 {
+                        PluginValue::Uint(*v as u64)
+                    } else {
+                        PluginValue::Int(*v as i64)
+                    };
+                    args.insert("tx_power_dbm".into(), pv);
+                }
+                if let Some(v) = connectable {
+                    args.insert("connectable".into(), PluginValue::Bool(*v));
+                }
+                if let Some(v) = raw_unchecked {
+                    args.insert("raw_unchecked".into(), PluginValue::Bool(*v));
+                }
+                PluginCall {
+                    name: "ble_configure_advertising".into(),
+                    args,
+                }
+            }
+            Self::BlePairDevice {
+                bdaddr,
+                addr_type,
+                security,
+                passkey,
+            } => {
+                args.insert("bdaddr".into(), PluginValue::Str(bdaddr.clone()));
+                if let Some(v) = addr_type {
+                    args.insert("addr_type".into(), PluginValue::Str(ble_addr_type_str(*v).into()));
+                }
+                if let Some(v) = security {
+                    args.insert("security".into(), PluginValue::Str(ble_security_str(*v).into()));
+                }
+                if let Some(v) = passkey {
+                    args.insert("passkey".into(), PluginValue::Uint(*v as u64));
+                }
+                PluginCall {
+                    name: "ble_pair_device".into(),
+                    args,
+                }
+            }
+            Self::BleUnpairDevice { bdaddr } => {
+                args.insert("bdaddr".into(), PluginValue::Str(bdaddr.clone()));
+                PluginCall {
+                    name: "ble_unpair_device".into(),
+                    args,
+                }
+            }
+            Self::BleGattInspect {
+                bdaddr,
+                addr_type,
+                security,
+            } => {
+                args.insert("bdaddr".into(), PluginValue::Str(bdaddr.clone()));
+                if let Some(v) = addr_type {
+                    args.insert("addr_type".into(), PluginValue::Str(ble_addr_type_str(*v).into()));
+                }
+                if let Some(v) = security {
+                    args.insert("security".into(), PluginValue::Str(ble_security_str(*v).into()));
+                }
+                PluginCall {
+                    name: "ble_gatt_inspect".into(),
+                    args,
+                }
+            }
+            Self::BleGattRead {
+                bdaddr,
+                target,
+                addr_type,
+                security,
+            } => {
+                args.insert("bdaddr".into(), PluginValue::Str(bdaddr.clone()));
+                args.insert("target".into(), PluginValue::Str(target.clone()));
+                if let Some(v) = addr_type {
+                    args.insert("addr_type".into(), PluginValue::Str(ble_addr_type_str(*v).into()));
+                }
+                if let Some(v) = security {
+                    args.insert("security".into(), PluginValue::Str(ble_security_str(*v).into()));
+                }
+                PluginCall {
+                    name: "ble_gatt_read".into(),
+                    args,
+                }
+            }
+            Self::BleGattWrite {
+                bdaddr,
+                target,
+                value_hex,
+                with_response,
+                addr_type,
+                security,
+            } => {
+                args.insert("bdaddr".into(), PluginValue::Str(bdaddr.clone()));
+                args.insert("target".into(), PluginValue::Str(target.clone()));
+                args.insert("value_hex".into(), PluginValue::Str(value_hex.clone()));
+                if let Some(v) = with_response {
+                    args.insert("with_response".into(), PluginValue::Bool(*v));
+                }
+                if let Some(v) = addr_type {
+                    args.insert("addr_type".into(), PluginValue::Str(ble_addr_type_str(*v).into()));
+                }
+                if let Some(v) = security {
+                    args.insert("security".into(), PluginValue::Str(ble_security_str(*v).into()));
+                }
+                PluginCall {
+                    name: "ble_gatt_write".into(),
+                    args,
+                }
+            }
+            Self::BleConfigureGattServer {
+                enabled,
+                profile,
+                service_uuid,
+                char_uuid,
+                value_hex,
+                permissions,
+                security,
+            } => {
+                args.insert("enabled".into(), PluginValue::Bool(*enabled));
+                if let Some(v) = profile {
+                    args.insert("profile".into(), PluginValue::Str(v.clone()));
+                }
+                if let Some(v) = service_uuid {
+                    args.insert("service_uuid".into(), PluginValue::Str(v.clone()));
+                }
+                if let Some(v) = char_uuid {
+                    args.insert("char_uuid".into(), PluginValue::Str(v.clone()));
+                }
+                if let Some(v) = value_hex {
+                    args.insert("value_hex".into(), PluginValue::Str(v.clone()));
+                }
+                if let Some(v) = permissions {
+                    args.insert(
+                        "permissions".into(),
+                        PluginValue::Str(ble_gatt_perm_str(*v).into()),
+                    );
+                }
+                if let Some(v) = security {
+                    args.insert("security".into(), PluginValue::Str(ble_security_str(*v).into()));
+                }
+                PluginCall {
+                    name: "ble_configure_gatt_server".into(),
+                    args,
+                }
+            }
             Self::InvokePlugin { plugin, args, .. } => PluginCall {
                 name: plugin.clone(),
                 args: args.clone(),
@@ -1013,7 +1383,7 @@ impl SysAdminTool {
         self.to_plugin_call().format_pythonic()
     }
 
-    /// Convert a [`PluginCall`] into a validated [`SysAdminTool`], mapping the 34 core tool names
+    /// Convert a [`PluginCall`] into a validated [`SysAdminTool`], mapping the 44 core tool names
     /// to their native variants and any external plugin name (when `external_safety` is `Some`) to
     /// `SysAdminTool::InvokePlugin`.
     pub fn from_plugin_call(
@@ -1048,6 +1418,15 @@ impl SysAdminTool {
                 Some(v) => v
                     .as_u64()
                     .map(Some)
+                    .ok_or_else(|| format!("parameter '{key}' for '{}' must be an unsigned integer", call.name)),
+            }
+        };
+        let opt_i64 = |key: &str| -> Result<Option<i64>, String> {
+            match call.args.get(key) {
+                None => Ok(None),
+                Some(v) => v
+                    .as_i64()
+                    .map(Some)
                     .ok_or_else(|| format!("parameter '{key}' for '{}' must be an integer", call.name)),
             }
         };
@@ -1056,6 +1435,15 @@ impl SysAdminTool {
                 .get(key)
                 .and_then(PluginValue::as_bool)
                 .ok_or_else(|| format!("missing or non-boolean parameter '{key}' for '{}'", call.name))
+        };
+        let opt_bool = |key: &str| -> Result<Option<bool>, String> {
+            match call.args.get(key) {
+                None => Ok(None),
+                Some(v) => v
+                    .as_bool()
+                    .map(Some)
+                    .ok_or_else(|| format!("parameter '{key}' for '{}' must be a boolean", call.name)),
+            }
         };
         let opt_list = |key: &str| -> Result<Vec<String>, String> {
             match call.args.get(key) {
@@ -1333,6 +1721,227 @@ impl SysAdminTool {
                     args: opt_list("args")?,
                 }
             }
+            "ble_status" => {
+                check_only_keys(&[])?;
+                Self::BleStatus
+            }
+            "ble_configure_adapter" => {
+                check_only_keys(&[
+                    "powered",
+                    "name",
+                    "connectable",
+                    "bondable",
+                    "sc_mode",
+                    "io_cap",
+                    "privacy",
+                    "passkey",
+                ])?;
+                let sc_mode = match opt_str("sc_mode")? {
+                    Some(s) => Some(parse_ble_sc_mode(&s)?),
+                    None => None,
+                };
+                let io_cap = match opt_str("io_cap")? {
+                    Some(s) => Some(parse_ble_io_cap(&s)?),
+                    None => None,
+                };
+                let passkey = match opt_u64("passkey")? {
+                    Some(pk) => {
+                        Some(u32::try_from(pk).map_err(|_| format!("passkey {pk} overflows u32"))?)
+                    }
+                    None => None,
+                };
+                Self::BleConfigureAdapter {
+                    powered: opt_bool("powered")?,
+                    name: opt_str("name")?,
+                    connectable: opt_bool("connectable")?,
+                    bondable: opt_bool("bondable")?,
+                    sc_mode,
+                    io_cap,
+                    privacy: opt_bool("privacy")?,
+                    passkey,
+                }
+            }
+            "ble_scan" => {
+                check_only_keys(&["duration_ms", "filter", "decode_iot"])?;
+                let duration_ms = match opt_u64("duration_ms")? {
+                    Some(ms) => Some(
+                        u32::try_from(ms)
+                            .map_err(|_| format!("duration_ms {ms} overflows u32"))?,
+                    ),
+                    None => None,
+                };
+                Self::BleScan {
+                    duration_ms,
+                    filter: opt_str("filter")?,
+                    decode_iot: opt_bool("decode_iot")?,
+                }
+            }
+            "ble_configure_advertising" => {
+                check_only_keys(&[
+                    "enabled",
+                    "instance",
+                    "preset",
+                    "raw_adv_hex",
+                    "raw_scan_rsp_hex",
+                    "beacon_target",
+                    "interval_ms",
+                    "tx_power_dbm",
+                    "connectable",
+                    "raw_unchecked",
+                ])?;
+                let instance = match opt_u64("instance")? {
+                    Some(i) => {
+                        Some(u8::try_from(i).map_err(|_| format!("instance {i} overflows u8"))?)
+                    }
+                    None => None,
+                };
+                let preset = match opt_str("preset")? {
+                    Some(s) => Some(parse_ble_adv_preset(&s)?),
+                    None => None,
+                };
+                let interval_ms = match opt_u64("interval_ms")? {
+                    Some(ms) => Some(
+                        u32::try_from(ms)
+                            .map_err(|_| format!("interval_ms {ms} overflows u32"))?,
+                    ),
+                    None => None,
+                };
+                let tx_power_dbm = match opt_i64("tx_power_dbm")? {
+                    Some(dbm) => Some(
+                        i32::try_from(dbm)
+                            .map_err(|_| format!("tx_power_dbm {dbm} overflows i32"))?,
+                    ),
+                    None => None,
+                };
+                Self::BleConfigureAdvertising {
+                    enabled: req_bool("enabled")?,
+                    instance,
+                    preset,
+                    raw_adv_hex: opt_str("raw_adv_hex")?,
+                    raw_scan_rsp_hex: opt_str("raw_scan_rsp_hex")?,
+                    beacon_target: opt_str("beacon_target")?,
+                    interval_ms,
+                    tx_power_dbm,
+                    connectable: opt_bool("connectable")?,
+                    raw_unchecked: opt_bool("raw_unchecked")?,
+                }
+            }
+            "ble_pair_device" => {
+                check_only_keys(&["bdaddr", "addr_type", "security", "passkey"])?;
+                let addr_type = match opt_str("addr_type")? {
+                    Some(s) => Some(parse_ble_addr_type(&s)?),
+                    None => None,
+                };
+                let security = match opt_str("security")? {
+                    Some(s) => Some(parse_ble_security(&s)?),
+                    None => None,
+                };
+                let passkey = match opt_u64("passkey")? {
+                    Some(pk) => {
+                        Some(u32::try_from(pk).map_err(|_| format!("passkey {pk} overflows u32"))?)
+                    }
+                    None => None,
+                };
+                Self::BlePairDevice {
+                    bdaddr: req_str("bdaddr")?,
+                    addr_type,
+                    security,
+                    passkey,
+                }
+            }
+            "ble_unpair_device" => {
+                check_only_keys(&["bdaddr"])?;
+                Self::BleUnpairDevice {
+                    bdaddr: req_str("bdaddr")?,
+                }
+            }
+            "ble_gatt_inspect" => {
+                check_only_keys(&["bdaddr", "addr_type", "security"])?;
+                let addr_type = match opt_str("addr_type")? {
+                    Some(s) => Some(parse_ble_addr_type(&s)?),
+                    None => None,
+                };
+                let security = match opt_str("security")? {
+                    Some(s) => Some(parse_ble_security(&s)?),
+                    None => None,
+                };
+                Self::BleGattInspect {
+                    bdaddr: req_str("bdaddr")?,
+                    addr_type,
+                    security,
+                }
+            }
+            "ble_gatt_read" => {
+                check_only_keys(&["bdaddr", "target", "addr_type", "security"])?;
+                let addr_type = match opt_str("addr_type")? {
+                    Some(s) => Some(parse_ble_addr_type(&s)?),
+                    None => None,
+                };
+                let security = match opt_str("security")? {
+                    Some(s) => Some(parse_ble_security(&s)?),
+                    None => None,
+                };
+                Self::BleGattRead {
+                    bdaddr: req_str("bdaddr")?,
+                    target: req_str("target")?,
+                    addr_type,
+                    security,
+                }
+            }
+            "ble_gatt_write" => {
+                check_only_keys(&[
+                    "bdaddr",
+                    "target",
+                    "value_hex",
+                    "with_response",
+                    "addr_type",
+                    "security",
+                ])?;
+                let addr_type = match opt_str("addr_type")? {
+                    Some(s) => Some(parse_ble_addr_type(&s)?),
+                    None => None,
+                };
+                let security = match opt_str("security")? {
+                    Some(s) => Some(parse_ble_security(&s)?),
+                    None => None,
+                };
+                Self::BleGattWrite {
+                    bdaddr: req_str("bdaddr")?,
+                    target: req_str("target")?,
+                    value_hex: req_str("value_hex")?,
+                    with_response: opt_bool("with_response")?,
+                    addr_type,
+                    security,
+                }
+            }
+            "ble_configure_gatt_server" => {
+                check_only_keys(&[
+                    "enabled",
+                    "profile",
+                    "service_uuid",
+                    "char_uuid",
+                    "value_hex",
+                    "permissions",
+                    "security",
+                ])?;
+                let permissions = match opt_str("permissions")? {
+                    Some(s) => Some(parse_ble_gatt_perm(&s)?),
+                    None => None,
+                };
+                let security = match opt_str("security")? {
+                    Some(s) => Some(parse_ble_security(&s)?),
+                    None => None,
+                };
+                Self::BleConfigureGattServer {
+                    enabled: req_bool("enabled")?,
+                    profile: opt_str("profile")?,
+                    service_uuid: opt_str("service_uuid")?,
+                    char_uuid: opt_str("char_uuid")?,
+                    value_hex: opt_str("value_hex")?,
+                    permissions,
+                    security,
+                }
+            }
             other => {
                 let Some(safety) = external_safety else {
                     return Err(format!("unknown tool or unregistered plugin '{other}'"));
@@ -1519,6 +2128,23 @@ fn parse_pythonic_value(src: &str, mut pos: usize) -> Result<(PluginValue, usize
                 .map_err(|_| format!("integer '{num_s}' overflows u64"))?;
             Ok((PluginValue::Uint(val), pos))
         }
+        b'-' if pos + 1 < bytes.len() && bytes[pos + 1].is_ascii_digit() => {
+            let start = pos;
+            pos += 1;
+            let digits_start = pos;
+            while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                pos += 1;
+            }
+            let digits = &src[digits_start..pos];
+            let num_s = &src[start..pos];
+            if digits.starts_with('0') {
+                return Err(format!("leading zero or '-0' disallowed in integer '{num_s}'"));
+            }
+            let val = num_s
+                .parse::<i64>()
+                .map_err(|_| format!("signed integer '{num_s}' overflows i64"))?;
+            Ok((PluginValue::Int(val), pos))
+        }
         _ => {
             let start = pos;
             while pos < bytes.len()
@@ -1660,8 +2286,120 @@ pub(crate) fn validate_invoke_plugin_variant(
             PluginValue::StrList(items) => {
                 let _ = validate_binary_and_args("plugin_arg_check", items)?;
             }
-            PluginValue::Uint(_) | PluginValue::Bool(_) => {}
+            PluginValue::Uint(_) | PluginValue::Int(_) | PluginValue::Bool(_) => {}
         }
     }
     Ok(())
+}
+
+fn ble_sc_mode_str(v: BleScMode) -> &'static str {
+    match v {
+        BleScMode::Off => "off",
+        BleScMode::On => "on",
+        BleScMode::Only => "only",
+    }
+}
+
+fn parse_ble_sc_mode(s: &str) -> Result<BleScMode, String> {
+    match s {
+        "off" => Ok(BleScMode::Off),
+        "on" => Ok(BleScMode::On),
+        "only" => Ok(BleScMode::Only),
+        _ => Err(format!("invalid BLE sc_mode '{s}'")),
+    }
+}
+
+fn ble_io_cap_str(v: BleIoCapability) -> &'static str {
+    match v {
+        BleIoCapability::NoInputNoOutput => "no_input_no_output",
+        BleIoCapability::DisplayOnly => "display_only",
+        BleIoCapability::DisplayYesNo => "display_yes_no",
+        BleIoCapability::KeyboardOnly => "keyboard_only",
+        BleIoCapability::KeyboardDisplay => "keyboard_display",
+    }
+}
+
+fn parse_ble_io_cap(s: &str) -> Result<BleIoCapability, String> {
+    match s {
+        "no_input_no_output" => Ok(BleIoCapability::NoInputNoOutput),
+        "display_only" => Ok(BleIoCapability::DisplayOnly),
+        "display_yes_no" => Ok(BleIoCapability::DisplayYesNo),
+        "keyboard_only" => Ok(BleIoCapability::KeyboardOnly),
+        "keyboard_display" => Ok(BleIoCapability::KeyboardDisplay),
+        _ => Err(format!("invalid BLE io_cap '{s}'")),
+    }
+}
+
+fn ble_adv_preset_str(v: BleAdvPreset) -> &'static str {
+    match v {
+        BleAdvPreset::Custom => "custom",
+        BleAdvPreset::BthomeTelemetry => "bthome_telemetry",
+        BleAdvPreset::Ibeacon => "ibeacon",
+        BleAdvPreset::EddystoneUrl => "eddystone_url",
+        BleAdvPreset::GattPeripheral => "gatt_peripheral",
+    }
+}
+
+fn parse_ble_adv_preset(s: &str) -> Result<BleAdvPreset, String> {
+    match s {
+        "custom" => Ok(BleAdvPreset::Custom),
+        "bthome_telemetry" => Ok(BleAdvPreset::BthomeTelemetry),
+        "ibeacon" => Ok(BleAdvPreset::Ibeacon),
+        "eddystone_url" => Ok(BleAdvPreset::EddystoneUrl),
+        "gatt_peripheral" => Ok(BleAdvPreset::GattPeripheral),
+        _ => Err(format!("invalid BLE preset '{s}'")),
+    }
+}
+
+fn ble_addr_type_str(v: BleAddrType) -> &'static str {
+    match v {
+        BleAddrType::Public => "public",
+        BleAddrType::Random => "random",
+    }
+}
+
+fn parse_ble_addr_type(s: &str) -> Result<BleAddrType, String> {
+    match s {
+        "public" => Ok(BleAddrType::Public),
+        "random" => Ok(BleAddrType::Random),
+        _ => Err(format!("invalid BLE addr_type '{s}'")),
+    }
+}
+
+fn ble_security_str(v: BleSecurityLevel) -> &'static str {
+    match v {
+        BleSecurityLevel::Low => "low",
+        BleSecurityLevel::Medium => "medium",
+        BleSecurityLevel::High => "high",
+        BleSecurityLevel::Fips => "fips",
+    }
+}
+
+fn parse_ble_security(s: &str) -> Result<BleSecurityLevel, String> {
+    match s {
+        "low" => Ok(BleSecurityLevel::Low),
+        "medium" => Ok(BleSecurityLevel::Medium),
+        "high" => Ok(BleSecurityLevel::High),
+        "fips" => Ok(BleSecurityLevel::Fips),
+        _ => Err(format!("invalid BLE security level '{s}'")),
+    }
+}
+
+fn ble_gatt_perm_str(v: BleGattPermission) -> &'static str {
+    match v {
+        BleGattPermission::Read => "read",
+        BleGattPermission::ReadWrite => "read_write",
+        BleGattPermission::ReadNotify => "read_notify",
+        BleGattPermission::ReadWriteNotify => "read_write_notify",
+    }
+}
+
+fn parse_ble_gatt_perm(s: &str) -> Result<BleGattPermission, String> {
+    match s {
+        "read" => Ok(BleGattPermission::Read),
+        "read_write" => Ok(BleGattPermission::ReadWrite),
+        "read_notify" => Ok(BleGattPermission::ReadNotify),
+        "read_write_notify" => Ok(BleGattPermission::ReadWriteNotify),
+        _ => Err(format!("invalid BLE GATT permissions '{s}'")),
+    }
 }

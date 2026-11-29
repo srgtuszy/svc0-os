@@ -1,6 +1,6 @@
 //! Pure-Rust `quantized_gemma4` GGUF inference engine for `Gemma 4 E2B`.
 //!
-//! Implements `.agents/docs/gemma4-gguf-spec.md`:
+//! Implements `docs/gemma4-gguf-spec.md`:
 //! - Lazy `mmap(2)` single-row `Q4_0`/`Q8_0` dequantization for `per_layer_token_embd.weight`
 //!   and `token_embd.weight` so the 1.32 GB PLE table stays 100% page-cache backed.
 //! - GGUF `RmsNorm` convention (`rms_norm(x, eps) * weight`, NO `+ 1.0` offset).
@@ -1437,7 +1437,12 @@ mod tests {
         if std::env::var("SVC0_RUN_GEMMA4_TEST").as_deref() != Ok("1") {
             return;
         }
-        let path = PathBuf::from("/home/srgtuszy/projects/svc0-os/artifacts/models/gemma4/model.gguf");
+        let path = std::env::var_os("SVC0_MODEL_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../artifacts/models/gemma4/model.gguf")
+            });
         if !path.exists() {
             return;
         }

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use abi_contract::{
+    BleAddrType, BleAdvPreset, BleGattPermission, BleIoCapability, BleScMode, BleSecurityLevel,
     ConversationTurn, CpuGovernor, KernelEvent, ParamType, PluginCall, PluginFilter, PluginHost,
     PluginSource, PluginValue, PsiResource, RebootMode, ServiceAction, SignalKind, SysAdminTool,
     ToolSafetyClass, TurnRole, FORBIDDEN_SHELL_BINARIES,
@@ -45,7 +46,7 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn sample_all_34_core_tools() -> Vec<SysAdminTool> {
+fn sample_all_44_core_tools() -> Vec<SysAdminTool> {
     vec![
         SysAdminTool::ListProcesses { limit: Some(10) },
         SysAdminTool::GetMemoryStats,
@@ -140,6 +141,71 @@ fn sample_all_34_core_tools() -> Vec<SysAdminTool> {
             reg: 0xF4,
             value: 0x27,
         },
+        SysAdminTool::BleStatus,
+        SysAdminTool::BleConfigureAdapter {
+            powered: Some(true),
+            name: Some("svc0-edge".into()),
+            connectable: Some(true),
+            bondable: Some(true),
+            sc_mode: Some(BleScMode::Only),
+            io_cap: Some(BleIoCapability::DisplayYesNo),
+            privacy: Some(true),
+            passkey: Some(123_456),
+        },
+        SysAdminTool::BleScan {
+            duration_ms: Some(1_500),
+            filter: Some("BTHome".into()),
+            decode_iot: Some(true),
+        },
+        SysAdminTool::BleConfigureAdvertising {
+            enabled: true,
+            instance: Some(1),
+            preset: Some(BleAdvPreset::BthomeTelemetry),
+            raw_adv_hex: None,
+            raw_scan_rsp_hex: None,
+            beacon_target: None,
+            interval_ms: Some(250),
+            tx_power_dbm: Some(-10),
+            connectable: Some(true),
+            raw_unchecked: Some(false),
+        },
+        SysAdminTool::BlePairDevice {
+            bdaddr: "AA:BB:CC:11:22:33".into(),
+            addr_type: Some(BleAddrType::Random),
+            security: Some(BleSecurityLevel::Fips),
+            passkey: Some(654_321),
+        },
+        SysAdminTool::BleUnpairDevice {
+            bdaddr: "AA:BB:CC:11:22:33".into(),
+        },
+        SysAdminTool::BleGattInspect {
+            bdaddr: "11:22:33:44:55:66".into(),
+            addr_type: Some(BleAddrType::Public),
+            security: Some(BleSecurityLevel::High),
+        },
+        SysAdminTool::BleGattRead {
+            bdaddr: "11:22:33:44:55:66".into(),
+            target: "battery_level".into(),
+            addr_type: None,
+            security: None,
+        },
+        SysAdminTool::BleGattWrite {
+            bdaddr: "11:22:33:44:55:66".into(),
+            target: "handle:0x0012".into(),
+            value_hex: "01ff".into(),
+            with_response: Some(true),
+            addr_type: Some(BleAddrType::Public),
+            security: Some(BleSecurityLevel::Medium),
+        },
+        SysAdminTool::BleConfigureGattServer {
+            enabled: true,
+            profile: Some("env_telemetry".into()),
+            service_uuid: None,
+            char_uuid: Some("2a6e".into()),
+            value_hex: Some("6409".into()),
+            permissions: Some(BleGattPermission::ReadNotify),
+            security: Some(BleSecurityLevel::Medium),
+        },
         SysAdminTool::ListScripts,
         SysAdminTool::RunScript {
             script: "fan-guard".into(),
@@ -149,9 +215,9 @@ fn sample_all_34_core_tools() -> Vec<SysAdminTool> {
 }
 
 #[test]
-fn all_34_core_plugins_roundtrip_and_metadata_valid() {
+fn all_44_core_plugins_roundtrip_and_metadata_valid() {
     let specs = core_plugin_specs();
-    assert_eq!(specs.len(), 34, "expected exactly 34 core plugins");
+    assert_eq!(specs.len(), 44, "expected exactly 44 core plugins");
 
     let mut names = HashSet::new();
     let mut aliases = HashSet::new();
@@ -184,8 +250,8 @@ fn all_34_core_plugins_roundtrip_and_metadata_valid() {
     }
 
     let reg = PluginRegistry::with_core_plugins();
-    let tools = sample_all_34_core_tools();
-    assert_eq!(tools.len(), 34);
+    let tools = sample_all_44_core_tools();
+    assert_eq!(tools.len(), 44);
 
     let mut covered = HashSet::new();
     for tool in tools {
@@ -203,7 +269,7 @@ fn all_34_core_plugins_roundtrip_and_metadata_valid() {
 
         assert_eq!(spec.safety, tool.safety_class());
     }
-    assert_eq!(covered.len(), 34);
+    assert_eq!(covered.len(), 44);
 
     // Also verify optional-omitted variants & dynamic-safety variants roundtrip cleanly
     let extra_roundtrips = vec![
@@ -586,7 +652,7 @@ fn registry_verifies_manifests_and_persists_state() {
     };
 
     let reg = PluginRegistry::new(cfg.clone());
-    assert_eq!(reg.list_plugins(PluginFilter::Core).len(), 34);
+    assert_eq!(reg.list_plugins(PluginFilter::Core).len(), 44);
     let pkg_plugins = reg.list_plugins(PluginFilter::Package);
     assert_eq!(pkg_plugins.len(), 1);
     assert_eq!(pkg_plugins[0].name, "chrony_sync");
@@ -684,6 +750,16 @@ fn top_k_retriever_recall_across_45_single_and_multi_turn_queries() {
         ("write 0x27 to i2c register 0xF4", "i2c_write_reg"),
         ("list available .svc0 automation scripts", "list_scripts"),
         ("run fan-guard script", "run_script"),
+        ("inspect ble hci0 controller status and bonds", "ble_status"),
+        ("enable BLE privacy RPA and Secure Connections only", "ble_configure_adapter"),
+        ("scan nearby BTHome and RuuviTag BLE beacons", "ble_scan"),
+        ("start BLE advertising with bthome_telemetry preset", "ble_configure_advertising"),
+        ("pair and bond with BLE device AA:BB:CC:11:22:33", "ble_pair_device"),
+        ("unpair and forget BLE bond AA:BB:CC:11:22:33", "ble_unpair_device"),
+        ("inspect GATT services and characteristics on 11:22:33:44:55:66", "ble_gatt_inspect"),
+        ("read battery_level GATT characteristic from 11:22:33:44:55:66", "ble_gatt_read"),
+        ("write hex bytes 01ff to GATT handle 0x0012", "ble_gatt_write"),
+        ("enable local BLE GATT peripheral server with nordic_uart profile", "ble_configure_gatt_server"),
         ("check NTP clock offset with chrony", "chrony_tracking"),
         ("force NTP clock makestep sync", "chrony_makestep"),
     ];

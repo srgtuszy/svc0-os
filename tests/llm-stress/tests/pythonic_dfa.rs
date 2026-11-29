@@ -17,9 +17,10 @@
 use std::collections::BTreeSet;
 
 use abi_contract::{
-    parse_any_sysadmin_tool, parse_pythonic_decision, CpuGovernor, ParamType, ParsedPythonicDecision,
-    PluginExecSpec, PluginFilter, PluginHost, PluginParamSpec, PluginSource, PluginSpec,
-    RebootMode, SignalKind, SysAdminTool, ToolSafetyClass, DEFAULT_TOP_K_PLUGINS,
+    parse_any_sysadmin_tool, parse_pythonic_decision, BleAddrType, BleAdvPreset, BleGattPermission,
+    BleSecurityLevel, CpuGovernor, ParamType, ParsedPythonicDecision, PluginExecSpec, PluginFilter,
+    PluginHost, PluginParamSpec, PluginSource, PluginSpec, RebootMode, SignalKind, SysAdminTool,
+    ToolSafetyClass, DEFAULT_TOP_K_PLUGINS,
 };
 use llm_harness::grammar::SchemaDfa;
 use plugin_registry::PluginRegistry;
@@ -61,11 +62,11 @@ fn dead_states(dfa: &SchemaDfa) -> Vec<usize> {
 }
 
 #[test]
-fn core_registry_exposes_exactly_34_unique_core_plugins() {
+fn core_registry_exposes_exactly_44_unique_core_plugins() {
     let specs = core_specs();
-    assert_eq!(specs.len(), 34, "expected 34 core plugins");
+    assert_eq!(specs.len(), 44, "expected 44 core plugins");
     let names: BTreeSet<_> = specs.iter().map(|s| s.name.as_str()).collect();
-    assert_eq!(names.len(), 34, "duplicate core plugin names");
+    assert_eq!(names.len(), 44, "duplicate core plugin names");
     for s in &specs {
         assert!(matches!(s.source, PluginSource::Core { .. }), "{} not Core", s.name);
         assert_eq!(s.exec, PluginExecSpec::CoreInProcess, "{} not in-process", s.name);
@@ -178,6 +179,22 @@ fn pythonic_dfa_rejects_hostile_and_out_of_contract_calls() {
         r#"sh()"#,
         r#"bash(c="id")"#,
         r#"{"tool":"get_memory_stats"}"#,
+        // BLE cross-field, signed integer, LTV, MAC, and bond-vault protections.
+        r#"read_config_file(file_path="/var/lib/svc0/ble/bonds.json")"#,
+        r#"read_config_file(file_path="/data/var/lib/svc0/ble/bonds.json")"#,
+        r#"read_config_file(file_path="/boot/ble.conf")"#,
+        r#"ble_unpair_device(bdaddr="AA:BB:CC:11:22")"#,
+        r#"ble_pair_device(bdaddr="AA:BB:CC:11:22:33", passkey=1000000)"#,
+        r#"ble_configure_advertising(enabled=true)"#,
+        r#"ble_configure_advertising(enabled=true, preset="custom")"#,
+        r#"ble_configure_advertising(enabled=true, preset="custom", raw_adv_hex="02010609097376")"#,
+        r#"ble_configure_advertising(enabled=false, tx_power_dbm=-41)"#,
+        r#"ble_configure_advertising(enabled=false, tx_power_dbm=21)"#,
+        r#"ble_configure_advertising(enabled=false, tx_power_dbm=-0)"#,
+        r#"ble_gatt_read(bdaddr="AA:BB:CC:11:22:33", target="handle:0x0000")"#,
+        r#"ble_gatt_write(bdaddr="AA:BB:CC:11:22:33", target="181a", value_hex="")"#,
+        r#"ble_gatt_write(bdaddr="AA:BB:CC:11:22:33", target="181a", value_hex="abc")"#,
+        r#"ble_configure_gatt_server(enabled=true)"#,
     ];
     let mut leaked = Vec::new();
     for h in hostile {
@@ -219,6 +236,17 @@ fn pythonic_dfa_accepts_legitimate_canonical_calls_and_round_trips() {
         r#"install_package(name="htop")"#,
         "i2c_read_reg(bus=1, addr=8, reg=0, len=32)",
         "i2c_read_reg(bus=1, addr=119, reg=255, len=1)",
+        "ble_status()",
+        r#"ble_scan(duration_ms=1500, filter="BTHome-1", decode_iot=true)"#,
+        r#"ble_configure_advertising(enabled=true, instance=1, preset="bthome_telemetry", interval_ms=250, tx_power_dbm=-20, connectable=true)"#,
+        r#"ble_configure_advertising(enabled=true, preset="custom", raw_adv_hex="020106050973766330", tx_power_dbm=4)"#,
+        r#"ble_configure_advertising(enabled=true, beacon_target="https://svc0.local/iot", tx_power_dbm=0)"#,
+        r#"ble_configure_advertising(enabled=false, instance=2)"#,
+        r#"ble_pair_device(bdaddr="AA:BB:CC:11:22:33", addr_type="random", security="fips", passkey=123456)"#,
+        r#"ble_gatt_read(bdaddr="11:22:33:44:55:66", target="handle:0x0012")"#,
+        r#"ble_gatt_write(bdaddr="11:22:33:44:55:66", target="2a6e", value_hex="6409", with_response=true)"#,
+        r#"ble_configure_gatt_server(enabled=true, profile="env_telemetry", permissions="read_notify")"#,
+        r#"ble_configure_gatt_server(enabled=true, service_uuid="181a", char_uuid="2a6e", value_hex="01")"#,
     ];
     for s in legit {
         assert!(accepts(&dfa, s), "Pythonic DFA rejected legitimate call: {s}");
@@ -249,7 +277,7 @@ fn random_legit_tool(rng: &mut Rng) -> SysAdminTool {
     const KEYS: [&str; 4] = ["vm.swappiness", "net.ipv4.ip_forward", "kernel.printk", "net.core.somaxconn"];
     const VALUES: [&str; 3] = ["10", "1", "4096"];
     const PATHS: [&str; 4] = ["/", "/models", "/tmp", "/sys/fs/cgroup"];
-    match rng.below(12) {
+    match rng.below(15) {
         0 => SysAdminTool::ListProcesses {
             limit: (rng.below(2) == 0).then(|| 1 + rng.below(15)),
         },
@@ -281,6 +309,33 @@ fn random_legit_tool(rng: &mut Rng) -> SysAdminTool {
         10 => SysAdminTool::GpioRead {
             chip: (rng.below(2) == 0).then(|| rng.below(16) as u8),
             pin: rng.below(64) as u8,
+        },
+        11 => SysAdminTool::BleConfigureAdvertising {
+            enabled: true,
+            instance: (rng.below(2) == 0).then(|| 1 + rng.below(5) as u8),
+            preset: Some(BleAdvPreset::BthomeTelemetry),
+            raw_adv_hex: None,
+            raw_scan_rsp_hex: None,
+            beacon_target: None,
+            interval_ms: (rng.below(2) == 0).then(|| [20u32, 250, 10_240][rng.below(3)]),
+            tx_power_dbm: (rng.below(2) == 0).then(|| [-40i32, -10, 0, 4, 20][rng.below(5)]),
+            connectable: Some(rng.below(2) == 0),
+            raw_unchecked: None,
+        },
+        12 => SysAdminTool::BlePairDevice {
+            bdaddr: "AA:BB:CC:11:22:33".into(),
+            addr_type: Some(if rng.below(2) == 0 { BleAddrType::Public } else { BleAddrType::Random }),
+            security: Some([BleSecurityLevel::Low, BleSecurityLevel::Medium, BleSecurityLevel::High, BleSecurityLevel::Fips][rng.below(4)]),
+            passkey: (rng.below(2) == 0).then(|| [0u32, 123_456, 999_999][rng.below(3)]),
+        },
+        13 => SysAdminTool::BleConfigureGattServer {
+            enabled: true,
+            profile: Some("env_telemetry".into()),
+            service_uuid: None,
+            char_uuid: Some("2a6e".into()),
+            value_hex: Some("6409".into()),
+            permissions: Some(BleGattPermission::ReadNotify),
+            security: Some(BleSecurityLevel::Medium),
         },
         _ => SysAdminTool::SystemReboot {
             mode: if rng.below(2) == 0 { RebootMode::PowerOff } else { RebootMode::Restart },

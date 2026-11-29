@@ -902,6 +902,28 @@ fn format_compact_tool_block(candidates: &[PluginSpec]) -> String {
     out
 }
 
+fn router_query_mentions_events(user_prompt: &str) -> bool {
+    user_prompt
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| {
+            matches!(
+                w.to_ascii_lowercase().as_str(),
+                "event"
+                    | "events"
+                    | "alert"
+                    | "alerts"
+                    | "rollback"
+                    | "reverted"
+                    | "crash"
+                    | "crashed"
+                    | "spike"
+                    | "oom"
+                    | "happened"
+                    | "wrong"
+            )
+        })
+}
+
 fn run_inference(
     state: &mut WorkerState,
     user_prompt: &str,
@@ -916,11 +938,17 @@ fn run_inference(
         recent_events,
         candidate_plugins,
     );
-    let dynamic_turn = format_dynamic_turn(user_prompt, recent_events);
 
     let suffix = if state.is_function_router {
-        format_router_suffix(&state.tokenizer, &candidates, &dynamic_turn)
+        let router_events = if router_query_mentions_events(user_prompt) {
+            recent_events
+        } else {
+            &[]
+        };
+        let router_turn = format_dynamic_turn(user_prompt, router_events);
+        format_router_suffix(&state.tokenizer, &candidates, &router_turn)
     } else {
+        let dynamic_turn = format_dynamic_turn(user_prompt, recent_events);
         let mut body = format_compact_tool_block(&candidates);
         body.push_str(&dynamic_turn);
         state.tokenizer.format_chat_turn(&body)
@@ -2679,6 +2707,40 @@ mod tests {
         );
 
         // Verify Case A `infer_agent_step` (step 0 -> Tool, step 1 -> Reply) and `stream_english_reply`.
+        let noisy_events = vec![
+            KernelEvent::RollbackTriggered {
+                tool_name: "upsert_service".into(),
+                reason: "service 'web' process exited prematurely".into(),
+                restored_summary: "rolled back service 'web'".into(),
+            },
+            KernelEvent::PsiSpike {
+                resource: abi_contract::PsiResource::Io,
+                some_avg10: 1.87,
+                full_avg10: 1.87,
+            },
+        ];
+        let pkg_hist = vec![ConversationTurn {
+            role: TurnRole::User,
+            content: "what packages are installed?".into(),
+        }];
+        let pkg_cands = abi_contract::PluginHost::retrieve_top_k(
+            &PluginRegistry::with_core_plugins(),
+            "what packages are installed?",
+            &pkg_hist,
+            &noisy_events,
+            DEFAULT_TOP_K_PLUGINS,
+        );
+        assert_eq!(pkg_cands[0].name, "list_installed_packages");
+        let pkg_step0 = harness
+            .infer_agent_step_with_plugins(&pkg_hist, &noisy_events, 0, &pkg_cands)
+            .expect("what packages are installed? step 0");
+        assert_eq!(
+            pkg_step0.decision,
+            AgentDecision::Tool {
+                tool: SysAdminTool::ListInstalledPackages
+            }
+        );
+
         let mut history = vec![ConversationTurn {
             role: TurnRole::User,
             content: "how much memory is free?".into(),

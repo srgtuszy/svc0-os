@@ -482,7 +482,7 @@ fn tokenize_with_stems(input: &str) -> Vec<String> {
 }
 
 fn light_stem(word: &str) -> Option<String> {
-    if word.len() <= 3 {
+    if word.len() <= 3 || word == "installed" {
         return None;
     }
     let explicit = match word {
@@ -501,7 +501,7 @@ fn light_stem(word: &str) -> Option<String> {
         "writing" => Some("write"),
         "configuring" => Some("config"),
         "configured" => Some("config"),
-        "installed" => Some("install"),
+        "installing" => Some("install"),
         "restarting" => Some("restart"),
         "restarted" => Some("restart"),
         "connecting" => Some("connect"),

@@ -31,7 +31,7 @@ pub fn specs() -> Vec<PluginSpec> {
         core_spec(
             "packages",
             "list_installed_packages",
-            "List Alpine musl packages currently installed on /data",
+            "List installed Alpine packages",
             &[
                 "apk", "pkg", "package", "packages", "installed", "list", "pkgdb", "software",
             ],
@@ -43,7 +43,7 @@ pub fn specs() -> Vec<PluginSpec> {
         core_spec(
             "packages",
             "install_package",
-            "Verify RSA+SHA256 signatures and transactionally install an Alpine package",
+            "Install an Alpine package by name",
             &[
                 "apk", "pkg", "package", "install", "add", "download", "setup", "software",
                 "binary", "tool",

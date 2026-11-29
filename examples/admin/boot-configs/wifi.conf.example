@@ -1,0 +1,4 @@
+# Rename this file to `wifi.conf` on the FAT32 BOOTFS partition for headless first-boot Wi-Fi.
+# PID 1 imports these credentials into /etc/wpa_supplicant/wpa_supplicant.conf (mode 0600).
+ssid="YourNetworkName"
+psk="YourWifiPassword"

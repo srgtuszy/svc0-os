@@ -1,0 +1,16 @@
+# Reactive RP1 GPIO rising-edge handler with cooldown
+@trigger on gpio 22 rising
+@cooldown 10s
+@param status_led = "17" "GPIO output pin for status LED"
+@on-error rollback
+@reply off
+
+@let led_state = "high"
+
+@when gpio-high 17
+  !gpio set 17 low
+@else
+  !gpio set 17 ${led_state}
+@end
+
+!hw

@@ -1,0 +1,17 @@
+# Periodic Raspberry Pi 5 thermal guard with GPIO fan relay and live LLM summary
+@trigger every 30s
+@cooldown 60s
+@param relay_pin = "17" "RP1 40-pin header GPIO line for fan relay"
+@on-error rollback
+
+@when thermal-above 72C
+  # Plain-English steps compile once to fan-guard-thermal.svc0.lock.json (<1 ms replay)
+  set gpio pin ${relay_pin} high
+  set cpu governor to powersave
+
+  # Live LLM summary still runs even when a lockfile is present
+  @ask summarize current thermal sensors and memory pressure in one sentence
+@else
+  !gpio set ${relay_pin} low
+  !gov schedutil
+@end

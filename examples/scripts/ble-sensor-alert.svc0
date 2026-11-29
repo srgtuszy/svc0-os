@@ -1,0 +1,13 @@
+# Reactive BLE 5.0 environmental sensor alert with GPIO alarm output
+@trigger on ble-sensor * temp >= 28C
+@cooldown 30s
+@param alarm_pin = "27" "RP1 GPIO output pin for over-temperature indicator"
+@on-error rollback
+
+@when ble-powered
+  !gpio set ${alarm_pin} high
+  !ble status
+  @ask report the BLE temperature alert and current SoC temperature in one sentence
+@else
+  !ble config --power on --sc only --privacy on
+@end

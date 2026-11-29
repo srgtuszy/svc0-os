@@ -1,0 +1,34 @@
+# Headless Raspberry Pi 5 first-boot provisioning script (/boot/firstboot.svc0)
+@on-error rollback
+@confirm auto
+@reply off
+
+@param web_port = "8080" "HTTP port for local status page"
+
+# Inspect hardware and network baseline
+!hw
+!net
+!gpio info
+!i2c scan 1
+
+# Install Alpine darkhttpd only when absent
+@when !pkg-installed darkhttpd
+  !pkg install darkhttpd
+@end
+
+# Write initial static status page atomically
+!write /var/www/index.html <<EOF
+<!doctype html>
+<html>
+  <head><title>svc0-os Raspberry Pi 5</title></head>
+  <body>
+    <h1>svc0-os Edge Node Ready</h1>
+    <p>Provisioned via /boot/firstboot.svc0 with zero /bin/sh.</p>
+  </body>
+</html>
+EOF
+
+# Register and start supervised web service with port health probe
+@when !svc-running web
+  !svc add web darkhttpd --port ${web_port} -- /var/www --port ${web_port}
+@end

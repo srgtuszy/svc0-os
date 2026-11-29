@@ -1,0 +1,12 @@
+# Periodic Raspberry Pi 5 I2C bus scan and BME280 chip-ID register check
+@trigger every 60s
+@cooldown 60s
+@param bus = "1" "Linux I2C bus number (/dev/i2c-<bus>)"
+@param addr = "0x76" "7-bit I2C sensor address"
+@param id_reg = "0xD0" "Sensor chip-ID register"
+@on-error continue
+@reply off
+
+!i2c scan ${bus}
+!i2c read ${bus} ${addr} ${id_reg} 1
+!hw

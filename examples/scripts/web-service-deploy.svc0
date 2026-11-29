@@ -1,0 +1,24 @@
+# Atomic web service deployment with LIFO rollback on any failed probe
+@param port = "8080" "TCP port for supervised darkhttpd service"
+@param banner = "svc0-os zero-shell static server" "Page heading text"
+@on-error rollback
+@confirm interactive
+
+@when !pkg-installed darkhttpd
+  install package darkhttpd
+@end
+
+!write /var/www/index.html <<EOF
+<!doctype html>
+<html>
+  <head><title>${banner}</title></head>
+  <body><h1>${banner}</h1></body>
+</html>
+EOF
+
+!svc add web darkhttpd --port ${port} -- /var/www --port ${port}
+@sleep 1s
+
+@when svc-running web
+  !logs web 10
+@end

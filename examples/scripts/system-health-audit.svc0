@@ -1,0 +1,14 @@
+# Read-only system health audit for memory, disk, PSI, services, and kernel logs
+@param top_procs = "10" "Number of top RSS processes to display"
+@param kmsg_lines = "15" "Number of kernel log lines to read"
+@on-error continue
+@reply off
+
+!ping
+!mem
+!df
+!psi
+!ps ${top_procs}
+!net
+!svc list
+!kmsg ${kmsg_lines}

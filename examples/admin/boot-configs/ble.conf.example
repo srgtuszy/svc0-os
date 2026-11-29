@@ -1,0 +1,12 @@
+# Rename this file to `ble.conf` on the FAT32 BOOTFS partition for headless BLE 5.0 provisioning.
+# PID 1 applies this file once per SHA-256 digest and blocks LLM reads of /boot/ble.conf.
+powered=true
+name="svc0-rpi5"
+sc_mode="only"
+io_cap="display_only"
+privacy=true
+# Optional 6-digit static SMP passkey (000000..999999), beacon preset, and local GATT profile:
+# passkey="123456"
+# beacon="bthome_telemetry"
+# gatt_profile="env_telemetry"
+# gatt_security="high"

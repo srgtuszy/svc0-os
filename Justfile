@@ -89,6 +89,13 @@ bench-rpi target *flags="":
 bench-compare base cand:
     python3 ./scripts/bench.py --compare {{base}} {{cand}}
 
+# Cold-start reproducible dataset build + 4-epoch SFT + SchemaDfa-masked Dr. GRPO + GGUF/ext4 export
+train-svc0:
+    CARGO_TARGET_DIR=./target-prompt-eval ./scripts/podman-run.sh cargo build --release --manifest-path tests/prompt-eval/Cargo.toml
+    uv run --project tools/model-train python tools/model-train/build_dataset.py --verify-lock
+    uv run --project tools/model-train python tools/model-train/train_pipeline.py
+    ./scripts/podman-run.sh ./scripts/mk-model-disk.sh svc0
+
 # Run parallel 9-slice prompt-to-syscall trajectory evaluation (svc0 | tiny | gemma3-1b | gemma4 | mock)
 eval-prompts profile="svc0": (models profile)
     CARGO_TARGET_DIR=./target-prompt-eval ./scripts/podman-run.sh cargo build --release --manifest-path tests/prompt-eval/Cargo.toml

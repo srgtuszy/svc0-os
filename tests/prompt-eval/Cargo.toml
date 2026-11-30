@@ -23,7 +23,7 @@ script-engine = { path = "../../crates/script-engine" }
 llm-harness = { path = "../../crates/llm-harness" }
 console-io = { path = "../../crates/console-io" }
 kernel-reflex = { path = "../../crates/kernel-reflex" }
-serde = { version = "1.0", default-features = false, features = ["derive", "alloc", "std"] }
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc", "std", "rc"] }
 serde_json = "1.0"
 critical-section = { version = "1.2", features = ["std"] }
 

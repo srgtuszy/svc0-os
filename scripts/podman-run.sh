@@ -11,7 +11,7 @@ REPO_ROOT="$(git -C "$(dirname "${BASH_SOURCE[0]}")/.." rev-parse --show-topleve
 COMMON_GIT_DIR="$(git -C "$REPO_ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
 WORK_DIR="$(pwd)"
 
-mkdir -p "$HOME/.cargo/registry" "$HOME/.cargo/git" "$REPO_ROOT/artifacts"
+mkdir -p "$HOME/.cargo/registry" "$HOME/.cargo/git" "$HOME/.cache" "$HOME/.local" "$REPO_ROOT/artifacts"
 
 EXTRA_MOUNTS=()
 if [[ -n "$COMMON_GIT_DIR" ]]; then
@@ -24,8 +24,17 @@ if [[ -n "$COMMON_GIT_DIR" ]]; then
 fi
 
 KVM_ARGS=()
+HAS_DEV_GROUPS=0
 if [[ -e /dev/kvm ]]; then
-    KVM_ARGS+=(--device /dev/kvm --group-add keep-groups)
+    KVM_ARGS+=(--device /dev/kvm)
+    HAS_DEV_GROUPS=1
+fi
+if [[ -e /dev/kfd && -e /dev/dri ]]; then
+    KVM_ARGS+=(--device /dev/kfd --device /dev/dri)
+    HAS_DEV_GROUPS=1
+fi
+if [[ "$HAS_DEV_GROUPS" == "1" ]]; then
+    KVM_ARGS+=(--group-add keep-groups)
 fi
 
 IS_INTERACTIVE=0
@@ -83,8 +92,10 @@ exec podman run --rm \
     "${TTY_ARGS[@]}" \
     "${PORT_ARGS[@]}" \
     -e HOME="$HOME" \
-    -e PATH="$HOME/.cargo/bin:$RUST_LLD_DIR:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    -e PATH="$HOME/.local/bin:$HOME/.cargo/bin:$RUST_LLD_DIR:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     -e CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$WORK_DIR/target}" \
+    -v "$HOME/.local:$HOME/.local" \
+    -v "$HOME/.cache:$HOME/.cache" \
     -v "$HOME/.rustup:$HOME/.rustup:ro" \
     -v "$HOME/.cargo/bin:$HOME/.cargo/bin:ro" \
     -v "$HOME/.cargo/registry:$HOME/.cargo/registry" \

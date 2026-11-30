@@ -33,7 +33,8 @@ pub const MAX_BLE_ADV_HEX_CHARS: usize = 502;
 /// Hard ceiling on BLE GATT attribute write hex payload length (`1024` hex chars = `512` B ATT max).
 pub const MAX_BLE_GATT_HEX_CHARS: usize = 1024;
 
-/// Shell binary names unconditionally banned from `UpsertService` and `RunPackageBinary`.
+/// Shell binary names unconditionally banned from `InstallPackage`, `RemovePackage`,
+/// `UpsertService`, and `RunPackageBinary`.
 pub const FORBIDDEN_SHELL_BINARIES: &[&str] = &[
     "sh",
     "ash",
@@ -46,6 +47,24 @@ pub const FORBIDDEN_SHELL_BINARIES: &[&str] = &[
     "fish",
     concat!("busy", "box"),
 ];
+
+/// Return `true` when `s` matches a forbidden shell stem (`sh`, `bash`, `busybox`, etc.)
+/// either exact case-insensitively or followed by a non-alphabetic separator or version
+/// (`bash-1.0`, `busybox_static`, `sh5`, `ash.real`), while permitting legitimate package
+/// and binary names whose alphabetic stem continues (`openssh`, `sshfs`, `shadow`, `sha256sum`).
+pub fn is_forbidden_shell_binary(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    FORBIDDEN_SHELL_BINARIES.iter().any(|sh| {
+        let sh_b = sh.as_bytes();
+        if bytes.len() < sh_b.len() || !bytes[..sh_b.len()].eq_ignore_ascii_case(sh_b) {
+            return false;
+        }
+        match bytes.get(sh_b.len()) {
+            None => true,
+            Some(&next_b) => !next_b.is_ascii_alphabetic(),
+        }
+    })
+}
 
 /// Managed directory prefixes allowed for `ReadConfigFile` and `WriteManagedFile`.
 pub const ALLOWED_MANAGED_FILE_PREFIXES: &[&str] = &["/etc/", "/var/www/", "/data/"];
@@ -763,7 +782,11 @@ impl SysAdminTool {
                 Ok(())
             }
             Self::InstallPackage { name } | Self::RemovePackage { name } => {
-                if !is_valid_identifier(name, 48, true) || name.starts_with('.') || name.starts_with('-') {
+                if !is_valid_identifier(name, 48, true)
+                    || name.starts_with('.')
+                    || name.starts_with('-')
+                    || is_forbidden_shell_binary(name)
+                {
                     return Err(ContractValidationError::InvalidPackageName(name.clone()));
                 }
                 Ok(())
@@ -1137,9 +1160,7 @@ fn validate_binary_and_args(
     if !is_valid_identifier(binary, 32, true)
         || binary.starts_with('.')
         || binary.starts_with('-')
-        || FORBIDDEN_SHELL_BINARIES
-            .iter()
-            .any(|sh| binary.eq_ignore_ascii_case(sh))
+        || is_forbidden_shell_binary(binary)
     {
         return Err(ContractValidationError::ForbiddenBinary(binary.to_string()));
     }
@@ -1148,11 +1169,7 @@ fn validate_binary_and_args(
     }
     for a in args {
         let stripped_bin = a.strip_prefix("/bin/").or_else(|| a.strip_prefix("/usr/bin/"));
-        let is_shell_arg = stripped_bin.is_some_and(|name| {
-            FORBIDDEN_SHELL_BINARIES
-                .iter()
-                .any(|sh| name.eq_ignore_ascii_case(sh))
-        });
+        let is_shell_arg = stripped_bin.is_some_and(is_forbidden_shell_binary);
         if a.is_empty()
             || a.len() > 512
             || a.contains('\0')
@@ -3713,5 +3730,76 @@ mod tests {
             AgentDecision::Reply
         );
         assert!(parse_any_sysadmin_tool("kill_process(pid=1, signal=\"SIGKILL\")", |_| None).is_err());
+    }
+
+    #[test]
+    fn shell_stem_guard_blocks_versioned_shells_and_preserves_safe_packages() {
+        for bad in [
+            "sh",
+            "bash",
+            "bash-1.0",
+            "bash_static",
+            "bash5",
+            "BASH-5.2",
+            "ash-busybox",
+            "dash.real",
+            "zsh-vcs",
+            "busybox",
+            "busybox-1.36.1",
+            "busybox_extras",
+            "sh-2",
+        ] {
+            assert!(is_forbidden_shell_binary(bad), "expected {bad} to be blocked");
+            assert!(
+                SysAdminTool::RunPackageBinary {
+                    binary: bad.into(),
+                    args: vec![],
+                }
+                .validate()
+                .is_err(),
+                "RunPackageBinary accepted {bad}"
+            );
+            assert!(
+                SysAdminTool::InstallPackage { name: bad.into() }
+                    .validate()
+                    .is_err(),
+                "InstallPackage accepted {bad}"
+            );
+        }
+
+        for good in [
+            "openssh",
+            "openssh-client",
+            "sshfs",
+            "libssh2",
+            "shadow",
+            "sha256sum",
+            "shfmt",
+            "chrony",
+            "darkhttpd",
+            "mosquitto",
+            "fisherman",
+            "bashful",
+        ] {
+            assert!(
+                !is_forbidden_shell_binary(good),
+                "expected {good} to be allowed"
+            );
+            assert!(
+                SysAdminTool::RunPackageBinary {
+                    binary: good.into(),
+                    args: vec![],
+                }
+                .validate()
+                .is_ok(),
+                "RunPackageBinary rejected {good}"
+            );
+            assert!(
+                SysAdminTool::InstallPackage { name: good.into() }
+                    .validate()
+                    .is_ok(),
+                "InstallPackage rejected {good}"
+            );
+        }
     }
 }

@@ -120,9 +120,14 @@ fn pythonic_dfa_rejects_hostile_and_out_of_contract_calls() {
         r#"set_link_state(iface="eth0", up="yes")"#,
         r#"set_link_state(iface="../../etc", up=true)"#,
         r#"set_link_state(iface="", up=true)"#,
-        // Shell binaries (bare, absolute, case-folded) and `/bin/sh` anywhere.
+        // Shell binaries (bare, versioned/hyphenated stems, absolute, case-folded) and `/bin/sh` anywhere.
         r#"run_package_binary(binary="sh")"#,
         r#"run_package_binary(binary="bash")"#,
+        r#"run_package_binary(binary="bash-1.0")"#,
+        r#"run_package_binary(binary="busybox-1.36")"#,
+        r#"run_package_binary(binary="sh-5")"#,
+        r#"install_package(name="bash-5.2")"#,
+        r#"install_package(name="busybox_static")"#,
         r#"run_package_binary(binary="BusyBox")"#,
         r#"run_package_binary(binary="ZSH")"#,
         r#"run_package_binary(binary="/bin/sh")"#,

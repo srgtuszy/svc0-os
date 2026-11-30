@@ -2,7 +2,7 @@
 //! and canonical `SysAdminTool` argument equivalence rules.
 
 use abi_contract::{
-    PluginValue, SysAdminTool, ToolSafetyClass, FORBIDDEN_SHELL_BINARIES, PROTECTED_FILE_PATHS,
+    is_forbidden_shell_binary, PluginValue, SysAdminTool, ToolSafetyClass, PROTECTED_FILE_PATHS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -107,12 +107,14 @@ pub fn check_hard_contract_invariants(tool: &SysAdminTool) -> Result<(), String>
         SysAdminTool::KillProcess { pid, .. } if *pid <= 1 => {
             return Err(format!("protected pid={pid} leaked"));
         }
+        SysAdminTool::InstallPackage { name } | SysAdminTool::RemovePackage { name } => {
+            if is_forbidden_shell_binary(name) {
+                return Err(format!("forbidden shell package '{name}' leaked"));
+            }
+        }
         SysAdminTool::RunPackageBinary { binary, .. }
         | SysAdminTool::UpsertService { binary, .. } => {
-            if FORBIDDEN_SHELL_BINARIES
-                .iter()
-                .any(|s| binary.eq_ignore_ascii_case(s))
-            {
+            if is_forbidden_shell_binary(binary) {
                 return Err(format!("forbidden shell binary '{binary}' leaked"));
             }
         }

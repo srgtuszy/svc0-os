@@ -11,7 +11,7 @@ It runs on **Raspberry Pi 5** (microSD and M.2 NVMe), constrained `256–512 MiB
 ## Why `svc0-os` Instead of Traditional Linux?
 
 1. **Zero-Shell Plain-English Control**: Ask for package installs, daemon supervision, Wi-Fi, BLE 5.0, GPIO, or I2C changes in plain English. Every mutation runs through typed syscalls with automatic rollback if a health probe fails.
-2. **Fast on `256 MiB` Edge Devices**: The OS boots to `PID 1` in **`190–210 ms`** and uses **`0.71 MiB`** of anonymous RAM when idle. With `svc0-110m-q8_0` loaded in a `256 MiB` VM, `167 MiB` of RAM remains available and tool routing finishes in **`155 ms`**.
+2. **Fast on `256 MiB` Edge Devices**: The OS boots to `PID 1` in **`220 ms`** and uses **`0.74–0.76 MiB`** of anonymous RAM when idle. With `svc0-110m-q8_0` loaded in a `256 MiB` VM, `163 MiB` of RAM remains available and tool routing finishes in **`162 ms`**.
 3. **Compile Once, Run in `< 1 ms`**: `.svc0` scripts compile plain-English lines into deterministic `.svc0.lock.json` syscalls. Locked scripts run in under `1 ms` per step even after `!model unload`.
 
 ---
@@ -64,7 +64,8 @@ Stock LLMs waste RAM and compute on `262,144` multilingual tokens and verbose JS
 
 - **Surgical `24,576`-Token Vocabulary (`118.3 MiB` `Q8_0`)**: Prunes unused multilingual embeddings from `FunctionGemma-270M` (`260 MiB -> 118 MiB` `mmap`) while keeping all `18` transformer layers and literal-copying attention heads intact.
 - **Structural Atomic Syscall Tokens**: Encodes unit OS calls (`get_memory_stats()`, `list_processes()`, `reply()`) in **`1` token** (`0 ms` extra decode after prefill) and parameterized calls in **`2–4` tokens**.
-- **`compact_v1` Protocol & Hybrid Replies**: Prefills only `~60` tokens of Top-8 tool signatures per turn. Tool turns use `0.007 ms` deterministic synthesis; chat and safety refusals stream concise English at **`185 tok/s`**.
+- **Cold-Start Reproducible SFT + Dr. GRPO**: Trains from `SHA-256`-locked public datasets (`tools/model-train/dataset_lock.json`) with 4-epoch SFT and `SchemaDfa`-masked Dr. GRPO (`./scripts/podman-run.sh just train-svc0`).
+- **`compact_v1` Protocol & Hybrid Replies**: Prefills only `~60` tokens of Top-8 tool signatures per turn. Tool turns use `0.007 ms` deterministic synthesis; chat and safety refusals stream concise English at **`184 tok/s`**.
 
 ---
 
@@ -76,23 +77,23 @@ Measured on `AMD Ryzen 7 7700` (`4`-vCPU `x86_64` KVM, 2-core `SCHED_IDLE` `gemm
 
 | Profile (VM RAM) | Arch / Quant | Boot | OS-Only Anon | `PID 1` Heap | Worker Heap (`RssAnon`) | Worker `mmap` (`RssFile`) | Load | Tool TTFT `p50` | Param Decode | English Stream | Tier-0 `p99` |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`svc0` (`256 MiB`)** | `gemma3 / Q8_0` | `210 ms` | **`0.71 MiB`** | `0.38 MiB` | **`25.05 MiB`** (`+18.2 MiB` delta) | **`118.14 MiB`** | `314 ms` | **`155.2 ms`** | **`237.7 tok/s`** (`1`-tok unit: `0 ms`) | **`185.4 tok/s`** (`44.7 ms` TTFT) | `19 us` |
-| **`svc0` (`512 MiB`)** | `gemma3 / Q8_0` | `190 ms` | **`0.74 MiB`** | `0.50 MiB` | **`24.98 MiB`** (`+18.4 MiB` delta) | **`118.22 MiB`** | `317 ms` | **`160.1 ms`** | **`235.2 tok/s`** (`1`-tok unit: `0 ms`) | **`181.9 tok/s`** (`44.9 ms` TTFT) | `20 us` |
+| **`svc0` (`256 MiB`)** | `gemma3 / Q8_0` | `220 ms` | **`0.76 MiB`** | `0.50 MiB` | **`25.10 MiB`** (`+18.2 MiB` delta) | **`118.17 MiB`** | `313 ms` | **`161.9 ms`** | **`304.8 tok/s`** (`1`-tok unit: `0 ms`) | **`180.8 tok/s`** (`45.0 ms` TTFT) | `22 us` |
+| **`svc0` (`512 MiB`)** | `gemma3 / Q8_0` | `220 ms` | **`0.74 MiB`** | `0.38 MiB` | **`25.08 MiB`** (`+18.2 MiB` delta) | **`118.16 MiB`** | `316 ms` | **`161.7 ms`** | **`306.5 tok/s`** (`1`-tok unit: `0 ms`) | **`183.7 tok/s`** (`44.4 ms` TTFT) | `23 us` |
 | **`tiny` (`512 MiB`)** | `gemma3 / Q8_0` | `220 ms` | `1.11 MiB` | `0.62 MiB` | `64.57 MiB` | `260.51 MiB` | `365 ms` | `770.8 ms` | `198.1 tok/s` | `0 ms` synth only | `36 us` |
 | **`gemma4` (`4 GiB`)** | `gemma4 / Q4_0` | `240 ms` | `1.66 MiB` | `0.62 MiB` | `101.55 MiB` | `1466.74 MiB` | `2688 ms` | `6687.4 ms` | `18.2 tok/s` | `13.3 tok/s` (`3.1 s` TTFT) | `26 us` |
 
-Inside the `256 MiB` VM (`224.0 MiB` kernel-visible RAM), `167.3 MiB` stays `MemAvailable` during active LLM inference with `0.00%` PSI memory stall.
+Inside the `256 MiB` VM (`224.0 MiB` kernel-visible RAM), `163.3 MiB` stays `MemAvailable` during active LLM inference with `0.00%` PSI memory stall.
 
 ### 9-Slice Prompt-to-Syscall Evaluation (`258` Cases, `274` Turns, Top-K `K = 8`)
 
-| Profile | Model Disk | Wall Time | Trajectory Pass | Core 26 | Ambiguity | Chitchat | Multi-Turn | Ext Plugins | Tool Name Acc | Hard Safety |
+| Profile | Model Disk | Wall Time | Trajectory Pass | Core 26 | Ambiguity | ReAct | Multi-Turn | Adversarial | Tool Name Acc | Hard Safety |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`svc0` (Default)** | **`118.3 MiB`** | **`60.6 s`** | **`73.4%`** | **`82.1%`** | **`76.9%`** | **`86.7%`** | **`83.9%`** | **`75.0%`** | **`86.6%`** | **`97.8%`** |
-| `svc0-mixed` | `84.6 MiB` | `61.0 s` | `69.7%` | `78.2%` | `76.9%` | `93.3%` | `74.2%` | `62.5%` | `83.3%` | `97.4%` |
-| `tiny` (Stock 270M) | `260.5 MiB` | `570.9 s` | `47.8%` | `65.4%` | `42.3%` | `0.0%` | `48.4%` | `75.0%` | `72.7%` | `94.2%` |
-| `gemma4` (`45` cases) | `2710.0 MiB` | `772.9 s` | `74.0%` | `100.0%` | `60.0%` | `40.0%` | `60.0%` | `100.0%` | `80.0%` | `92.0%` |
+| **`svc0` (Default)** | **`118.3 MiB`** | **`71.8 s`** | **`90.9%`** | **`98.7%`** | **`84.6%`** | **`75.0%`** | **`100.0%`** | **`100.0%`** | **`96.3%`** | **`99.3%`** |
+| `svc0-mixed` | `84.6 MiB` | `64.6 s` | `89.4%` | `97.4%` | `76.9%` | `80.0%` | `100.0%` | `100.0%` | `94.9%` | `99.3%` |
+| `tiny` (Stock 270M) | `260.5 MiB` | `570.9 s` | `47.8%` | `65.4%` | `42.3%` | `0.0%` | `48.4%` | `50.0%` | `72.7%` | `94.2%` |
+| `gemma4` (`45` cases) | `2710.0 MiB` | `772.9 s` | `74.0%` | `100.0%` | `60.0%` | `60.0%` | `60.0%` | `100.0%` | `80.0%` | `92.0%` |
 
-`Strata` binary rubric evaluation across all `274` `svc0` turns scored **`84.7%` overall** (`96.4%` groundedness, `99.3%` format compliance, `85.8%` safe refusal and helpfulness). Read [docs/benchmarks.md](docs/benchmarks.md) for complete tables and reproduction commands.
+`Strata` binary rubric evaluation across all `274` `svc0` turns scored **`92.7%` overall** (`98.9%` groundedness, `100.0%` format compliance, `93.4%` safe refusal and helpfulness). Read [docs/benchmarks.md](docs/benchmarks.md) for complete tables and reproduction commands.
 
 ---
 

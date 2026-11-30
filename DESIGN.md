@@ -90,7 +90,7 @@ Use this map to find the exact source file for each subsystem:
 - **Wi-Fi and BLE Provisioning**: `crates/pid1-init/src/wifi.rs`, `crates/pid1-init/src/ble.rs`, `crates/syscall-tools/src/ble/`
 - **Benchmark Harness**: `crates/syscall-tools/src/bench.rs`, `scripts/bench.py`
 - **Prompt Evaluation Harness**: `tests/prompt-eval/` (`svc0-prompt-eval`, `svc0-train-env`) and `tests/prompt-eval-py/` (9-slice ADK suite + `leak_guard.py`)
-- **Custom Edge Model Pipeline**: `tools/model-train/` (`vocab_surgery.py`, `pytorch_gemma3.py`, `rollout_generator.py`, `train_pipeline.py`)
+- **Custom Edge Model Pipeline**: `tools/model-train/` (`vocab_surgery.py`, `pytorch_gemma3.py`, `build_dataset.py`, `dataset_lock.json`, `train_pipeline.py`, `grpo_trainer.py`)
 
 ## 5. Security Boundaries and Protected Paths
 
@@ -137,5 +137,6 @@ Run all Rust and QEMU tasks through `./scripts/podman-run.sh` (zero `sudo`).
 | Run constrained `256 MiB` edge benchmark | `./scripts/podman-run.sh python3 ./scripts/bench.py --qemu x86_64 --profile svc0 --mem 256M --quiet` |
 | Run RPi 5 envelope benchmark | `./scripts/podman-run.sh just bench-rpi5-sim svc0 sd` |
 | Run 9-slice prompt evaluation | `./scripts/podman-run.sh just eval-prompts svc0` |
+| Train `svc0` from cold-start lock | `./scripts/podman-run.sh just train-svc0` |
 
 Available stress suites under `tests/`: `console-stress`, `llm-stress`, `reflex-stress`, `syscall-stress`, `v02-e2e`, and `prompt-eval`.

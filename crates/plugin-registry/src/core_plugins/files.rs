@@ -47,7 +47,8 @@ pub fn specs() -> Vec<PluginSpec> {
                 param(
                     "content",
                     ParamType::Str {
-                        constraint: StringConstraint::SafeToken {
+                        constraint: StringConstraint::PrintableAscii {
+                            min_len: 0,
                             max_len: MAX_MANAGED_FILE_BYTES as u16,
                         },
                     },

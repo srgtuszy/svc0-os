@@ -13,7 +13,7 @@ use crate::{
     validate_script_invocation, AgentDecision, BleAddrType, BleAdvPreset, BleGattPermission,
     BleIoCapability, BleScMode, BleSecurityLevel, ContractValidationError, ConversationTurn,
     CpuGovernor, KernelEvent, RebootMode, ServiceAction, SignalKind, SysAdminTool, ToolSafetyClass,
-    FORBIDDEN_SHELL_BINARIES, MAX_BINARY_ARGS, MAX_BLE_ADV_HEX_CHARS,
+    MAX_BINARY_ARGS, MAX_BLE_ADV_HEX_CHARS,
 };
 
 /// Default Top-K plugin candidates retrieved per conversational turn.
@@ -125,11 +125,7 @@ impl StringConstraint {
                 if !chars_ok {
                     return Err(format!("identifier '{s}' contains disallowed characters"));
                 }
-                if *exclude_shells
-                    && FORBIDDEN_SHELL_BINARIES
-                        .iter()
-                        .any(|sh| s.eq_ignore_ascii_case(sh))
-                {
+                if *exclude_shells && crate::is_forbidden_shell_binary(s) {
                     return Err(format!("forbidden shell identifier '{s}'"));
                 }
                 Ok(())
@@ -196,11 +192,7 @@ impl StringConstraint {
                 let stripped_bin = s
                     .strip_prefix("/bin/")
                     .or_else(|| s.strip_prefix("/usr/bin/"));
-                if stripped_bin.is_some_and(|name| {
-                    FORBIDDEN_SHELL_BINARIES
-                        .iter()
-                        .any(|sh| name.eq_ignore_ascii_case(sh))
-                }) {
+                if stripped_bin.is_some_and(crate::is_forbidden_shell_binary) {
                     return Err(format!("forbidden shell path '{s}'"));
                 }
                 Ok(())
@@ -2281,9 +2273,7 @@ pub(crate) fn validate_invoke_plugin_variant(
         || !plugin
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-        || FORBIDDEN_SHELL_BINARIES
-            .iter()
-            .any(|sh| plugin.eq_ignore_ascii_case(sh))
+        || crate::is_forbidden_shell_binary(plugin)
     {
         return Err(ContractValidationError::InvalidPluginCall(format!(
             "invalid or forbidden plugin identifier '{plugin}'"

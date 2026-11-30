@@ -244,7 +244,7 @@ impl NfaBuilder {
             "path" => self.add_mount_path(q_open),
             "query" => self.add_identifier(q_open, 48, true, false, false),
             "name" if tag == "ble_configure_adapter" => self.add_printable_ascii(q_open, 1, 32),
-            "name" => self.add_identifier(q_open, 48, true, false, true),
+            "name" => self.add_identifier(q_open, 48, true, true, true),
             "service" => self.add_identifier(q_open, 32, false, false, false),
             "binary" => self.add_identifier(q_open, 32, true, true, true),
             "file_path" => self.add_managed_file_path(q_open),
@@ -1068,15 +1068,19 @@ impl NfaBuilder {
                         if !trie_terminal[next_tnode] {
                             self.add_eps(dst_state, end);
                         }
-                    } else {
+                    } else if !trie_terminal[tnode] || ch.is_ascii_alphabetic() {
                         self.add_byte(src_state, ch, safe_chain[len + 1]);
                     }
                 }
             }
         }
-        for ((len, _), src_state) in tracked {
+        for ((len, tnode), src_state) in tracked {
             if len == max_trie_depth && len < max_len {
-                self.add_bytes(src_state, &rest_chars, safe_chain[len + 1]);
+                for &ch in &rest_chars {
+                    if !trie_terminal[tnode] || ch.is_ascii_alphabetic() {
+                        self.add_byte(src_state, ch, safe_chain[len + 1]);
+                    }
+                }
             }
         }
 

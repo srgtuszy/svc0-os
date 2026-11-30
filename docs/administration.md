@@ -93,6 +93,30 @@ Managed file reads and writes reject protected paths (`/etc/shadow`, SSH host ke
 | `!i2c read <bus> <addr> <reg> [len]` | `ReadOnly` | Read bytes from an I2C device register |
 | `!i2c write <bus> <addr> <reg> <val>` | `Reversible` | Write a byte to an I2C device register |
 
+### Batch Resource Iteration (`!each` and `for_each`)
+
+Filter or mutate items across OS collections without `/bin/sh` pipes:
+
+```text
+!each <source> <field> <op> <val> <list | plugin> [key=value ...]
+```
+
+- **Built-in sources**: `processes`, `services`, `packages`, `net_interfaces`, `ble_bonds`, and `scripts`.
+- **String operators**: `eq`, `neq`, `prefix`, `suffix`, and `contains`.
+- **Numeric operators**: `eq`, `neq`, `gt`, `gte`, `lt`, and `lte` (for `pid`, `rss_kib`, `port`, `mtu`, or `installed_bytes`).
+- **Boolean operator**: `eq` (`true` or `false` on `up` or `enabled`).
+- **Actions**: Pass `list` for a `ReadOnly` filter, or pass any bound plugin (`kill_process`, `control_service`, `read_service_logs`, `remove_package`, `set_link_state`, `ble_unpair_device`, `ble_gatt_inspect`, `run_script`).
+
+Examples:
+
+```text
+svc0# !each processes name suffix -worker list
+svc0# !each processes name suffix -worker kill_process signal=SIGTERM
+svc0# !each services state eq crashed control_service action=restart
+```
+
+In plain English, `gemma-worker` emits `for_each(source=..., field=..., op=..., val=..., do=...)` directly under `SchemaDfa` constraints.
+
 ### Plugins, Scripts, Model Lifecycle, and Diagnostics
 
 | Command | Action |
@@ -113,8 +137,9 @@ Managed file reads and writes reject protected paths (`/etc/shadow`, SSH host ke
 ## 4. Safety Approvals and Automatic Rollback
 
 - **`ReadOnly` calls** finish immediately.
-- **`Reversible` calls** snapshot state before applying changes. If the health probe fails (for example, a daemon crashes, fails to bind its port, or drops carrier), `PID 1` restores the snapshot automatically.
+- **`Reversible` calls** snapshot state before applying changes. If the health probe fails (for example, a daemon crashes, fails to bind its port, or drops carrier), `PID 1` restores the snapshot automatically. `Reversible` `for_each` batches restore `StateSnapshot::Batch` in LIFO order.
 - **`Destructive` calls** prompt `[y/N]` in interactive sessions. Type `!auto on` to approve destructive calls automatically for the current session. Type `!auto off` to restore interactive prompts.
+- **Batch safety guards**: Mutating `for_each` calls skip `pid <= 1`, `/init`, `gemma-worker`, and `lo` (`up=false`). If zero actionable items match, `PID 1` returns immediately without prompting `[y/N]`. If `1..N` items match, `PID 1` shows one consolidated `[y/N]` prompt and resumes the ReAct loop after `y`.
 
 ## 5. Managing and Authoring Plugins
 
@@ -133,6 +158,8 @@ Supported directives:
 - `@safety <read_only|reversible|destructive>`: Safety tier enforced by `kernel-reflex`.
 - `@timeout_ms <500..15000>`: Execution timeout in milliseconds.
 - `@param <name>[?]: <type> "<description>"`: Typed parameter constraint for the Pythonic byte-DFA.
+- `@iterable_source <source_id> id=<field> fields=<f:str|int|bool,...>`: Declares a `read_only` `stdio` plugin as a `for_each` source.
+- `@iterable_bind <source_id> -> <param>`: Binds each matched item ID into `<param>` during `for_each`.
 - `@snapshot_file <path>`: Managed file path to snapshot before a `reversible` call (up to 8 per plugin).
 - `@probe_service <service>`: Supervised service to probe after a `reversible` call.
 - `@exec argv <binary> [args...]`: Run a verified ELF binary directly via `execve_verified`.

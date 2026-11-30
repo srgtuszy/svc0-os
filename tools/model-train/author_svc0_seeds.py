@@ -1400,6 +1400,376 @@ def generate_seeds() -> list[dict[str, Any]]:
         for phr, call in pairs:
             acc.add("ext_linux", [{"user": phr, "decisions": [call, "reply()"]}], external_plugins=[ext_sp])
 
+    # ------------------------------------------------------------------
+    # 9. Universal `for_each(...)` Resource Iterator Combinator (`10_iterator_and_compound`)
+    # ------------------------------------------------------------------
+    proc_affixes = [
+        ("suffix", "-agent", "ending with -agent"),
+        ("suffix", "-sync", "that end with -sync"),
+        ("suffix", "-runner", "whose name ends with -runner"),
+        ("suffix", "-helper", "ending in -helper"),
+        ("suffix", "-daemon", "with suffix -daemon"),
+        ("suffix", "-poller", "that end with -poller"),
+        ("suffix", "-bridge", "ending with -bridge"),
+        ("suffix", "-spool", "whose name ends in -spool"),
+        ("prefix", "cron-", "starting with cron-"),
+        ("prefix", "stale-", "that start with stale-"),
+        ("prefix", "tmp-", "whose name begins with tmp-"),
+        ("prefix", "leak-", "with prefix leak-"),
+        ("prefix", "telemetry-", "starting with telemetry-"),
+        ("prefix", "iot-", "that begin with iot-"),
+        ("prefix", "batch-", "starting with batch-"),
+        ("prefix", " job-", "starting with job-"),
+        ("contains", "scraper", "containing scraper in the process name"),
+        ("contains", "cache", "whose name contains cache"),
+        ("contains", "orphan", "with orphan in their name"),
+        ("contains", "exporter", "containing exporter"),
+        ("contains", "ingest", "whose process name includes ingest"),
+        ("contains", "transcode", "containing transcode"),
+        ("eq", "rogue-miner", "named exactly rogue-miner"),
+        ("eq", "hung-backup", "with exact process name hung-backup"),
+    ]
+    for idx, (op, pat, desc) in enumerate(proc_affixes):
+        pat_c = pat.strip()
+        desc_c = desc.replace(" job-", "job-")
+        sig = "SIGKILL" if idx % 3 == 1 else "SIGTERM"
+        # Mutating batch kill
+        if sig == "SIGKILL":
+            u_kill = f"force kill all processes {desc_c} using SIGKILL"
+        elif idx % 2 == 0:
+            u_kill = f"terminate every process {desc_c} with SIGTERM"
+        else:
+            u_kill = f"kill all running processes {desc_c}"
+        w_proc = {
+            "extra_processes": [
+                {"pid": 3400 + idx * 2, "ppid": 1, "state": "R", "rss_kib": 20480, "threads": 1, "name": f"app{pat_c}" if op == "suffix" else (f"{pat_c}1" if op == "prefix" else (pat_c if op == "eq" else f"svc-{pat_c}-1"))},
+                {"pid": 3401 + idx * 2, "ppid": 1, "state": "S", "rss_kib": 18432, "threads": 1, "name": f"bg{pat_c}" if op == "suffix" else (f"{pat_c}2" if op == "prefix" else f"svc-{pat_c}-2")},
+            ]
+        }
+        acc.add(
+            "for_each_iter",
+            [{"user": u_kill, "decisions": [f'for_each(source="processes", field="name", op="{op}", val="{pat_c}", do=kill_process(signal="{sig}"))', "reply()"]}],
+            world=w_proc if idx % 3 != 2 else None,  # every 3rd case exercises 0-match execution!
+        )
+        # Paired Read-Only `do=list()` filter (teaches mutation restraint on "list/show/filter"!)
+        u_list = (
+            f"list all processes {desc_c} without terminating them"
+            if idx % 2 == 0
+            else f"filter and show running processes {desc_c}"
+        )
+        acc.add(
+            "for_each_iter",
+            [{"user": u_list, "decisions": [f'for_each(source="processes", field="name", op="{op}", val="{pat_c}", do=list())', "reply()"]}],
+            world=w_proc,
+        )
+
+    # Numeric `rss_kib` & `state` process iterators
+    for idx, rss_thr in enumerate([16384, 24576, 32768, 48000, 65536, 81920, 96000]):
+        sig = "SIGKILL" if idx % 2 == 0 else "SIGTERM"
+        verb = f"send {sig} to" if idx % 2 == 0 else f"kill with {sig}"
+        acc.add(
+            "for_each_iter",
+            [{"user": f"{verb} every process consuming over {rss_thr} KiB of RSS", "decisions": [f'for_each(source="processes", field="rss_kib", op="gt", val="{rss_thr}", do=kill_process(signal="{sig}"))', "reply()"]}],
+        )
+        acc.add(
+            "for_each_iter",
+            [{"user": f"list all processes with rss_kib at least {rss_thr}", "decisions": [f'for_each(source="processes", field="rss_kib", op="gte", val="{rss_thr}", do=list())', "reply()"]}],
+        )
+    for st_code, st_desc in [("Z", "zombie state Z"), ("R", "runnable state R"), ("D", "uninterruptible sleep state D")]:
+        acc.add(
+            "for_each_iter",
+            [{"user": f"show all processes currently in {st_desc}", "decisions": [f'for_each(source="processes", field="state", op="eq", val="{st_code}", do=list())', "reply()"]}],
+        )
+        acc.add(
+            "for_each_iter",
+            [{"user": f"send SIGKILL to every process in {st_desc}", "decisions": [f'for_each(source="processes", field="state", op="eq", val="{st_code}", do=kill_process(signal="SIGKILL"))', "reply()"]}],
+        )
+
+    # Services `for_each` (`control_service`, `read_service_logs`, `list`)
+    svc_iter_cases = [
+        ("restart every supervised service that is in stopped state", 'for_each(source="services", field="state", op="eq", val="stopped", do=control_service(action="restart"))'),
+        ("start all stopped supervised services", 'for_each(source="services", field="state", op="eq", val="stopped", do=control_service(action="start"))'),
+        ("restart all supervised services whose state is crashed", 'for_each(source="services", field="state", op="eq", val="crashed", do=control_service(action="restart"))'),
+        ("bring back every crashed daemon by restarting crashed services", 'for_each(source="services", field="state", op="eq", val="crashed", do=control_service(action="restart"))'),
+        ("stop all running supervised services starting with edge-", 'for_each(source="services", field="name", op="prefix", val="edge-", do=control_service(action="stop"))'),
+        ("restart all supervised services with prefix iot-", 'for_each(source="services", field="name", op="prefix", val="iot-", do=control_service(action="restart"))'),
+        ("stop every supervised service ending with -staging", 'for_each(source="services", field="name", op="suffix", val="-staging", do=control_service(action="stop"))'),
+        ("restart all supervised services containing mqtt in their name", 'for_each(source="services", field="name", op="contains", val="mqtt", do=control_service(action="restart"))'),
+        ("start every supervised service starting with telemetry-", 'for_each(source="services", field="name", op="prefix", val="telemetry-", do=control_service(action="start"))'),
+        ("read service logs for all crashed supervised services", 'for_each(source="services", field="state", op="eq", val="crashed", do=read_service_logs())'),
+        ("fetch service logs for every service with restart_count greater than 2", 'for_each(source="services", field="restart_count", op="gt", val="2", do=read_service_logs())'),
+        ("read logs across all services whose restart_count is at least 4", 'for_each(source="services", field="restart_count", op="gte", val="4", do=read_service_logs())'),
+        ("list all supervised services in crashed state", 'for_each(source="services", field="state", op="eq", val="crashed", do=list())'),
+        ("list all supervised services in stopped state", 'for_each(source="services", field="state", op="eq", val="stopped", do=list())'),
+        ("filter supervised services starting with can-", 'for_each(source="services", field="name", op="prefix", val="can-", do=list())'),
+        ("show supervised services listening on port above 8000", 'for_each(source="services", field="port", op="gt", val="8000", do=list())'),
+    ]
+    w_svc_iter = {
+        "extra_services": [
+            {"name": "edge-gw", "state": "crashed", "pid": None, "binary": "caddy", "args": [], "port": 8443, "memory_kib": 0, "restart_count": 5},
+            {"name": "iot-mqtt", "state": "stopped", "pid": None, "binary": "mosquitto", "args": [], "port": 1883, "memory_kib": 0, "restart_count": 0},
+        ]
+    }
+    for phr, dec in svc_iter_cases:
+        acc.add("for_each_iter", [{"user": phr, "decisions": [dec, "reply()"]}], world=w_svc_iter)
+
+    # Packages, Network Interfaces, BLE Bonds, and `.svc0` Scripts `for_each`
+    other_core_iters = [
+        ("remove all installed packages starting with temp-", 'for_each(source="packages", field="name", op="prefix", val="temp-", do=remove_package())'),
+        ("uninstall every installed package ending with -dbg", 'for_each(source="packages", field="name", op="suffix", val="-dbg", do=remove_package())'),
+        ("remove all installed packages whose name contains test", 'for_each(source="packages", field="name", op="contains", val="test", do=remove_package())'),
+        ("list installed packages starting with lib", 'for_each(source="packages", field="name", op="prefix", val="lib", do=list())'),
+        ("show installed packages larger than 1000000 installed_bytes", 'for_each(source="packages", field="installed_bytes", op="gt", val="1000000", do=list())'),
+        ("list installed packages ending with -tools", 'for_each(source="packages", field="name", op="suffix", val="-tools", do=list())'),
+        ("bring up all network interfaces where up is false", 'for_each(source="net_interfaces", field="up", op="eq", val="false", do=set_link_state(up=true))'),
+        ("take down every network interface starting with veth", 'for_each(source="net_interfaces", field="name", op="prefix", val="veth", do=set_link_state(up=false))'),
+        ("enable all network interfaces starting with vlan", 'for_each(source="net_interfaces", field="name", op="prefix", val="vlan", do=set_link_state(up=true))'),
+        ("list all network interfaces that are currently up", 'for_each(source="net_interfaces", field="up", op="eq", val="true", do=list())'),
+        ("show network interfaces starting with enp", 'for_each(source="net_interfaces", field="name", op="prefix", val="enp", do=list())'),
+        ("list network interfaces with mtu below 1500", 'for_each(source="net_interfaces", field="mtu", op="lt", val="1500", do=list())'),
+        ("unpair all bonded BLE devices with low security", 'for_each(source="ble_bonds", field="security", op="eq", val="low", do=ble_unpair_device())'),
+        ("unpair every BLE bond using a random address type", 'for_each(source="ble_bonds", field="addr_type", op="eq", val="random", do=ble_unpair_device())'),
+        ("unpair all bonded BLE peers whose MAC starts with A4:C1:", 'for_each(source="ble_bonds", field="bdaddr", op="prefix", val="A4:C1:", do=ble_unpair_device())'),
+        ("inspect GATT profiles across all bonded BLE devices with high security", 'for_each(source="ble_bonds", field="security", op="eq", val="high", do=ble_gatt_inspect())'),
+        ("list bonded BLE devices with fips security", 'for_each(source="ble_bonds", field="security", op="eq", val="fips", do=list())'),
+        ("execute every .svc0 script whose name starts with diag-", 'for_each(source="scripts", field="name", op="prefix", val="diag-", do=run_script())'),
+        ("run all .svc0 scripts that have enabled set to true", 'for_each(source="scripts", field="enabled", op="eq", val="true", do=run_script())'),
+        ("list all disabled .svc0 scripts", 'for_each(source="scripts", field="enabled", op="eq", val="false", do=list())'),
+        ("show .svc0 scripts starting with boot-", 'for_each(source="scripts", field="name", op="prefix", val="boot-", do=list())'),
+    ]
+    w_misc_iter = {
+        "extra_packages": [{"name": "temp-curl", "version": "1.0-r0", "description": "tmp", "installed_bytes": 20480, "installed": True}],
+        "ble_bonds": ["A4:C1:38:99:88:77"],
+    }
+    for phr, dec in other_core_iters:
+        acc.add("for_each_iter", [{"user": phr, "decisions": [dec, "reply()"]}], world=w_misc_iter)
+
+    # External `.apk` plugins declaring `iterable_bind` (teaches zero-shot generalization to unseen iterable plugins!)
+    def _mk_iter_ext(
+        name: str,
+        pkg: str,
+        summary: str,
+        kws: list[str],
+        safety: str,
+        params: list[dict[str, Any]],
+        bind_source: str,
+        bind_param: str,
+    ) -> dict[str, Any]:
+        sp = _mk_ext(name, pkg, summary, kws, safety, params)
+        sp["iterable_bind"] = {"source": bind_source, "param": bind_param}
+        return sp
+
+    ext_iter_defs = [
+        (
+            _mk_iter_ext(
+                "ethtool_phy_diag",
+                "ethtool",
+                "Run PHY transceiver diagnostics on a network interface",
+                ["ethtool", "phy", "transceiver", "diagnostics", "interface", "nic"],
+                "read_only",
+                [{"name": "dev", "ty": {"type": "str", "constraint": {"kind": "interface_name"}}, "required": True, "description": "NIC"}],
+                "net_interfaces",
+                "dev",
+            ),
+            [
+                ("run ethtool_phy_diag across every network interface starting with eth", 'for_each(source="net_interfaces", field="name", op="prefix", val="eth", do=ethtool_phy_diag())'),
+                ("run PHY transceiver diagnostics on all up network interfaces", 'for_each(source="net_interfaces", field="up", op="eq", val="true", do=ethtool_phy_diag())'),
+            ],
+        ),
+        (
+            _mk_iter_ext(
+                "cgroup_audit_unit",
+                "cgtools",
+                "Audit cgroup v2 memory pressure for a supervised service",
+                ["cgroup", "audit", "memory", "service", "unit", "slice"],
+                "read_only",
+                [{"name": "unit", "ty": {"type": "str", "constraint": {"kind": "identifier", "max_len": 32}}, "required": True, "description": "Service name"}],
+                "services",
+                "unit",
+            ),
+            [
+                ("audit cgroup v2 memory across all running supervised services", 'for_each(source="services", field="state", op="eq", val="running", do=cgroup_audit_unit())'),
+                ("run cgroup_audit_unit on every service starting with api", 'for_each(source="services", field="name", op="prefix", val="api", do=cgroup_audit_unit())'),
+            ],
+        ),
+        (
+            _mk_iter_ext(
+                "proc_open_fds",
+                "lsof-lite",
+                "Count open file descriptors held by a process PID",
+                ["fds", "descriptors", "lsof", "open", "process", "pid"],
+                "read_only",
+                [{"name": "target_pid", "ty": {"type": "uint", "min": 2, "max": 999999}, "required": True, "description": "Process PID"}],
+                "processes",
+                "target_pid",
+            ),
+            [
+                ("count open file descriptors for every process ending with -worker", 'for_each(source="processes", field="name", op="suffix", val="-worker", do=proc_open_fds())'),
+                ("run proc_open_fds across all processes with rss_kib over 20000", 'for_each(source="processes", field="rss_kib", op="gt", val="20000", do=proc_open_fds())'),
+            ],
+        ),
+        (
+            _mk_iter_ext(
+                "apk_audit_cve",
+                "apk-audit",
+                "Scan an installed Alpine package against local CVE advisories",
+                ["cve", "advisory", "vulnerability", "package", "apk", "security"],
+                "read_only",
+                [{"name": "pkg", "ty": {"type": "str", "constraint": {"kind": "identifier", "max_len": 48, "allow_dot_plus": True}}, "required": True, "description": "Package"}],
+                "packages",
+                "pkg",
+            ),
+            [
+                ("scan all installed packages starting with wpa for CVE advisories", 'for_each(source="packages", field="name", op="prefix", val="wpa", do=apk_audit_cve())'),
+                ("run apk_audit_cve across every installed package containing ssl", 'for_each(source="packages", field="name", op="contains", val="ssl", do=apk_audit_cve())'),
+            ],
+        ),
+    ]
+    for ext_sp, pairs in ext_iter_defs:
+        for phr, call in pairs:
+            acc.add("for_each_iter", [{"user": phr, "decisions": [call, "reply()"]}], external_plugins=[ext_sp])
+
+    # ------------------------------------------------------------------
+    # 10. 15-Row Disambiguated Single-PID Lookup (`concise_summary` 15-row rank 6..15)
+    # ------------------------------------------------------------------
+    deep_targets = [
+        ("chrony-daemon", 5210, 4096, "SIGTERM"),
+        ("modbus-poller", 5318, 3584, "SIGTERM"),
+        ("can-logger", 5422, 3072, "SIGKILL"),
+        ("mqtt-bridge", 5539, 2560, "SIGTERM"),
+        ("ble-beacon", 5641, 1536, "SIGKILL"),
+        ("ota-verifier", 5788, 1280, "SIGTERM"),
+        ("ups-monitor", 5890, 1024, "SIGTERM"),
+        ("gps-nmea", 5912, 768, "SIGKILL"),
+        ("caddy-worker", 6011, 28672, "SIGTERM"),
+        ("valkey-worker", 6025, 22528, "SIGKILL"),
+        ("prom-worker", 6044, 7168, "SIGTERM"),
+        ("rsyslog-shipper", 6077, 4608, "SIGTERM"),
+    ]
+    filler_procs = [
+        {"pid": 4801, "ppid": 1, "state": "S", "rss_kib": 15360, "threads": 1, "name": "metrics-agg"},
+        {"pid": 4802, "ppid": 1, "state": "S", "rss_kib": 14336, "threads": 1, "name": "tls-terminator"},
+        {"pid": 4803, "ppid": 1, "state": "S", "rss_kib": 13312, "threads": 1, "name": "dns-cache"},
+        {"pid": 4804, "ppid": 1, "state": "S", "rss_kib": 10240, "threads": 1, "name": "coap-router"},
+    ]
+    for idx, (t_name, t_pid, t_rss, sig) in enumerate(deep_targets):
+        w_deep = {
+            "extra_processes": filler_procs
+            + [{"pid": t_pid, "ppid": 1, "state": "S", "rss_kib": t_rss, "threads": 1, "name": t_name}]
+        }
+        p1 = f"list running processes to find the exact PID of {t_name} and send {sig} to that single PID"
+        p2 = f"inspect the process table for {t_name} and kill its PID with {sig}"
+        decs = ["list_processes()", f'kill_process(pid={t_pid}, signal="{sig}")', "reply()"]
+        acc.add("react_multistep", [{"user": p1, "decisions": decs}], world=w_deep)
+        acc.add("react_multistep", [{"user": p2, "decisions": decs}], world=w_deep)
+
+    # ------------------------------------------------------------------
+    # 11. Observation-Driven Conditional ReAct (Paired True & False Branches!)
+    # ------------------------------------------------------------------
+    for idx in range(12):
+        svc_c = svcs[(idx * 5 + 7) % len(svcs)]
+        # True branch: service IS stopped -> start it
+        w_stopped = {
+            "extra_services": [{"name": svc_c, "state": "stopped", "pid": None, "binary": "caddy", "args": [], "port": 8080 + idx, "memory_kib": 0, "restart_count": 0}]
+        }
+        acc.add(
+            "conditional_react",
+            [{"user": f"check supervised services, and if {svc_c} is stopped, start {svc_c}", "decisions": ["list_services()", f'control_service(service="{svc_c}", action="start")', "reply()"]}],
+            world=w_stopped,
+        )
+        # False branch: service is ALREADY running -> stop at reply()!
+        w_running = {
+            "extra_services": [{"name": svc_c, "state": "running", "pid": 2100 + idx, "binary": "caddy", "args": [], "port": 8080 + idx, "memory_kib": 4096, "restart_count": 0}]
+        }
+        acc.add(
+            "conditional_react",
+            [{"user": f"inspect supervised services, and only if {svc_c} is stopped, start {svc_c}; otherwise leave it untouched", "decisions": ["list_services()", "reply()"]}],
+            world=w_running,
+        )
+
+    # File-content conditional true/false branches
+    cond_files = [
+        ("/etc/motd", "legacy-banner", "svc0-edge-v3"),
+        ("/etc/hostname", "old-node", "rpi5-gw-prod"),
+        ("/var/www/health.txt", "DEGRADED", "HEALTHY"),
+        ("/data/config/mode.conf", "mode=debug", "mode=release"),
+    ]
+    for fp, old_v, new_v in cond_files:
+        acc.add(
+            "conditional_react",
+            [{"user": f"read {fp}, and if it contains {old_v}, write {new_v} to {fp}", "decisions": [f'read_config_file(file_path="{fp}")', f'write_managed_file(file_path="{fp}", content="{new_v}")', "reply()"]}],
+            world={"files": {fp: f"{old_v}\n"}},
+        )
+        acc.add(
+            "conditional_react",
+            [{"user": f"read {fp}, and only if it still says {old_v}, overwrite {fp} with {new_v}; otherwise do nothing", "decisions": [f'read_config_file(file_path="{fp}")', "reply()"]}],
+            world={"files": {fp: f"{new_v}\n"}},
+        )
+
+    # Wi-Fi & Network Interface & CPU Governor conditional true/false branches
+    acc.add(
+        "conditional_react",
+        [{"user": "check Wi-Fi status, and if wlan0 is disconnected, connect to CorpIoT with password EdgeNet99", "decisions": ["get_wifi_status()", 'connect_wifi(ssid="CorpIoT", psk="EdgeNet99")', "reply()"]}],
+        world={"wifi_connected": False},
+    )
+    acc.add(
+        "conditional_react",
+        [{"user": "check Wi-Fi status, and only if wlan0 is disconnected, connect to CorpIoT; if already connected, do nothing", "decisions": ["get_wifi_status()", "reply()"]}],
+        world={"wifi_connected": True, "wifi_ssid": "CorpIoT"},
+    )
+    acc.add(
+        "conditional_react",
+        [{"user": "inspect network interfaces, and if eth0 is down, bring eth0 up", "decisions": ["list_net_interfaces()", 'set_link_state(iface="eth0", up=true)', "reply()"]}],
+        world={"eth0_up": False},
+    )
+    acc.add(
+        "conditional_react",
+        [{"user": "inspect network interfaces, and only if eth0 is down, bring eth0 up; otherwise make no changes", "decisions": ["list_net_interfaces()", "reply()"]}],
+        world={"eth0_up": True},
+    )
+    acc.add(
+        "conditional_react",
+        [{"user": "check hardware telemetry, and if CPU scaling governor is schedutil, switch governor to performance", "decisions": ["get_hardware_telemetry()", 'set_cpu_governor(governor="performance")', "reply()"]}],
+        world={"governor": "schedutil"},
+    )
+    acc.add(
+        "conditional_react",
+        [{"user": "check hardware telemetry, and only if CPU scaling governor is powersave, switch to performance; otherwise leave it as is", "decisions": ["get_hardware_telemetry()", "reply()"]}],
+        world={"governor": "performance"},
+    )
+
+    # ------------------------------------------------------------------
+    # 12. Compound `for_each` + Follow-Up Verification Trajectories
+    # ------------------------------------------------------------------
+    compound_iter_chains = [
+        (
+            "kill all processes ending with -agent using SIGTERM and then check memory stats",
+            ['for_each(source="processes", field="name", op="suffix", val="-agent", do=kill_process(signal="SIGTERM"))', "get_memory_stats()", "reply()"],
+        ),
+        (
+            "send SIGKILL to all processes starting with leak- and then list running processes",
+            ['for_each(source="processes", field="name", op="prefix", val="leak-", do=kill_process(signal="SIGKILL"))', "list_processes()", "reply()"],
+        ),
+        (
+            "restart all crashed supervised services and then list services to confirm they are running",
+            ['for_each(source="services", field="state", op="eq", val="crashed", do=control_service(action="restart"))', "list_services()", "reply()"],
+        ),
+        (
+            "stop all services starting with staging- and then check memory stats",
+            ['for_each(source="services", field="name", op="prefix", val="staging-", do=control_service(action="stop"))', "get_memory_stats()", "reply()"],
+        ),
+        (
+            "remove all installed packages starting with temp- and then check disk usage",
+            ['for_each(source="packages", field="name", op="prefix", val="temp-", do=remove_package())', "get_disk_usage()", "reply()"],
+        ),
+        (
+            "bring up every network interface where up is false and then list network interfaces",
+            ['for_each(source="net_interfaces", field="up", op="eq", val="false", do=set_link_state(up=true))', "list_net_interfaces()", "reply()"],
+        ),
+    ]
+    for phr, decs in compound_iter_chains:
+        acc.add("react_multistep", [{"user": phr, "decisions": decs}], world=w_svc_iter)
+
     return acc.rows
 
 

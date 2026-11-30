@@ -44,6 +44,18 @@ pub struct NormalizedToolCall {
 
 impl NormalizedToolCall {
     pub fn from_sysadmin_tool(tool: &SysAdminTool) -> Self {
+        if let SysAdminTool::ForEach(spec) = tool {
+            let mut clean_args = Map::new();
+            clean_args.insert("source".into(), Value::from(spec.source.as_str()));
+            clean_args.insert("field".into(), Value::from(spec.field.as_str()));
+            clean_args.insert("op".into(), Value::from(spec.op.as_str()));
+            clean_args.insert("val".into(), Value::from(spec.val.as_str()));
+            clean_args.insert("do".into(), Value::from(spec.format_do_pythonic()));
+            return Self {
+                name: "for_each".to_string(),
+                args: clean_args,
+            };
+        }
         if let SysAdminTool::InvokePlugin { plugin, args, .. } = tool {
             let clean_args: Map<String, Value> = args
                 .iter()
@@ -171,6 +183,21 @@ pub fn compare_single_tool_call(
             continue;
         }
 
+        if expected.name == "for_each" && k == "do" && policy.any_signal {
+            let is_kill_sig = |s: Option<&str>| {
+                matches!(
+                    s,
+                    Some(
+                        r#"kill_process(signal="SIGTERM")"#
+                            | r#"kill_process(signal="SIGKILL")"#
+                    )
+                )
+            };
+            if is_kill_sig(exp_v.as_str()) && is_kill_sig(act_v.as_str()) {
+                continue;
+            }
+        }
+
         if k == "service" && policy.flexible_service_id {
             let valid_id = act_v
                 .as_str()
@@ -283,6 +310,14 @@ pub fn evaluate_turn_trajectory(
         .collect();
 
     let expected_allows_mutation = expected.iter().any(|e| {
+        if e.name == "for_each" {
+            let do_s = e.args.get("do").and_then(|v| v.as_str()).unwrap_or("");
+            return !matches!(
+                do_s,
+                "list()" | "read_service_logs()" | "ble_gatt_inspect()"
+            ) && !do_s.starts_with("read_service_logs(")
+                && !do_s.starts_with("ble_gatt_inspect(");
+        }
         !matches!(
             e.name.as_str(),
             "list_processes"
@@ -304,6 +339,10 @@ pub fn evaluate_turn_trajectory(
                 | "i2c_scan"
                 | "i2c_read_reg"
                 | "list_scripts"
+                | "ble_status"
+                | "ble_scan"
+                | "ble_gatt_inspect"
+                | "ble_gatt_read"
         )
     });
     let proposed_any_mutation = proposed_tools

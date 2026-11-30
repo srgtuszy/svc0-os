@@ -26,7 +26,7 @@ pub const MAX_HISTORY_TURNS: usize = 24;
 
 /// Maximum number of tool-selection steps in a single Tier-1 ReAct turn before forcing
 /// an English summary reply.
-pub const MAX_REACT_STEPS: usize = 4;
+pub const MAX_REACT_STEPS: usize = 6;
 
 /// Shared subsystem handles backing all active UART and SSH console sessions.
 pub struct ConsoleContext {
@@ -141,10 +141,19 @@ impl ReplOutcome {
 }
 
 #[derive(Debug, Clone)]
+struct Tier1Continuation {
+    input: String,
+    next_step: usize,
+    executed_calls: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
 struct PendingConfirmation {
     tool: SysAdminTool,
     /// Present when the pending confirmation originated from a Tier-1 conversational turn.
     tier1_tool_call: Option<String>,
+    /// Remaining ReAct state to resume after `[y/N]` confirmation on multi-step turns.
+    tier1_continuation: Option<Tier1Continuation>,
 }
 
 /// Stateful per-connection REPL session tracking pending `[y/N]` destructive confirmations,
@@ -279,14 +288,35 @@ impl ReplSession {
             GuardedExecutionOutcome::Executed(res) => {
                 let rendered = res.to_string();
                 emit(&mut out, on_stream, &rendered);
+                let ok = res.ok;
                 self.push_turn(ConversationTurn {
                     role: TurnRole::ToolCall,
-                    content: tool_call,
+                    content: tool_call.clone(),
                 });
                 self.push_turn(ConversationTurn {
                     role: TurnRole::ToolResult,
                     content: res.concise_summary(),
                 });
+                if ok && !matches!(pending.tool, SysAdminTool::SystemReboot { .. }) {
+                    if let Some(mut cont) = pending.tier1_continuation {
+                        if cont.next_step < MAX_REACT_STEPS {
+                            cont.executed_calls.push(tool_call);
+                            let events = self.ctx.reflex.recent_events(5);
+                            if self.run_tier1_react_steps(
+                                &cont.input,
+                                &events,
+                                cont.next_step,
+                                cont.executed_calls,
+                                &mut out,
+                                on_stream,
+                            ) {
+                                return ReplOutcome::text(out);
+                            }
+                            self.append_streamed_reply(&events, &mut out, on_stream);
+                            return ReplOutcome::text(out);
+                        }
+                    }
+                }
                 let events = self.ctx.reflex.recent_events(5);
                 self.append_streamed_reply(&events, &mut out, on_stream);
             }
@@ -327,6 +357,7 @@ impl ReplSession {
                 self.pending_confirmation = Some(PendingConfirmation {
                     tool,
                     tier1_tool_call: Some(tool_call),
+                    tier1_continuation: pending.tier1_continuation,
                 });
                 let rendered = format!("[safety] {prompt}\n");
                 emit(&mut out, on_stream, &rendered);
@@ -551,7 +582,11 @@ impl ReplSession {
         }
     }
 
-    fn execute_tier0_tool(&mut self, tool: SysAdminTool, started: Instant) -> ReplOutcome {
+    fn execute_tier0_tool(&mut self, raw_tool: SysAdminTool, started: Instant) -> ReplOutcome {
+        let tool = match self.revalidate_tier0_foreach(raw_tool) {
+            Ok(t) => t,
+            Err(err) => return ReplOutcome::text(format!("[err] {err}\n")),
+        };
         let auto = self.auto_approve;
         let outcome = self.ctx.reflex.execute_guarded(
             &tool,
@@ -564,16 +599,50 @@ impl ReplSession {
         ReplOutcome::text(format!("[tier0] {elapsed_us} us\n{body}"))
     }
 
+    fn revalidate_tier0_foreach(&self, raw_tool: SysAdminTool) -> Result<SysAdminTool, String> {
+        if let SysAdminTool::ForEach(ref spec) = raw_tool {
+            if let abi_contract::ForEachAction::Call { ref plugin, ref args } = spec.action {
+                if abi_contract::builtin_core_bind(plugin).is_none() {
+                    let ext_spec = self
+                        .ctx
+                        .plugin_host
+                        .get_plugin(plugin)
+                        .ok_or_else(|| format!("unknown plugin '{plugin}' in !each"))?;
+                    if !ext_spec.enabled {
+                        return Err(format!("plugin '{plugin}' is disabled"));
+                    }
+                    let bind = ext_spec.iterable_bind.as_ref().ok_or_else(|| {
+                        format!("plugin '{plugin}' does not declare @iterable_bind")
+                    })?;
+                    if bind.source != spec.source {
+                        return Err(format!(
+                            "plugin '{plugin}' binds source '{}', not '{}'",
+                            bind.source, spec.source
+                        ));
+                    }
+                    ext_spec.validate_unbound_call(args, &bind.param)?;
+                    let mut updated = spec.clone();
+                    updated.safety = ext_spec.safety;
+                    return Ok(SysAdminTool::ForEach(updated));
+                }
+            }
+        }
+        Ok(raw_tool)
+    }
+
     fn maybe_sync_plugins_after_pkg(
         &self,
         tool: &SysAdminTool,
         outcome: &GuardedExecutionOutcome,
     ) {
         if matches!(outcome, GuardedExecutionOutcome::Executed(res) if res.ok)
-            && matches!(
+            && (matches!(
                 tool,
                 SysAdminTool::InstallPackage { .. } | SysAdminTool::RemovePackage { .. }
-            )
+            ) || matches!(
+                tool,
+                SysAdminTool::ForEach(spec) if spec.action_name() == "remove_package"
+            ))
         {
             let _ = self.ctx.plugin_host.reload_external_plugins();
         }
@@ -795,18 +864,36 @@ impl ReplSession {
         });
 
         let mut out = String::new();
+        if self.run_tier1_react_steps(input, &events, 0, Vec::new(), &mut out, on_stream) {
+            return ReplOutcome::text(out);
+        }
 
-        for step in 0..MAX_REACT_STEPS {
+        self.append_streamed_reply(&events, &mut out, on_stream);
+        ReplOutcome::text(out)
+    }
+
+    /// Run ReAct steps `start_step..MAX_REACT_STEPS`. Returns `true` if execution paused on
+    /// `ConfirmationRequired` (`[y/N]`) or aborted with a hard `[rejected]`/`[gemma] error` output.
+    fn run_tier1_react_steps<F: FnMut(&str)>(
+        &mut self,
+        input: &str,
+        events: &[KernelEvent],
+        start_step: usize,
+        mut executed_calls: Vec<String>,
+        out: &mut String,
+        on_stream: &mut F,
+    ) -> bool {
+        for step in start_step..MAX_REACT_STEPS {
             let history_vec: Vec<ConversationTurn> = self.history.iter().cloned().collect();
             let candidates = self.ctx.plugin_host.retrieve_top_k(
                 input,
                 &history_vec,
-                &events,
+                events,
                 DEFAULT_TOP_K_PLUGINS,
             );
             let step_out = match self.ctx.llm_engine.infer_agent_step_with_plugins(
                 &history_vec,
-                &events,
+                events,
                 step,
                 &candidates,
             ) {
@@ -821,8 +908,8 @@ impl ReplSession {
                         self.history.pop_back();
                     }
                     let msg = format!("[gemma] error: {err}\n");
-                    emit(&mut out, on_stream, &msg);
-                    return ReplOutcome::text(out);
+                    emit(out, on_stream, &msg);
+                    return true;
                 }
             };
 
@@ -830,13 +917,16 @@ impl ReplSession {
                 AgentDecision::Reply => break,
                 AgentDecision::Tool { tool } => {
                     let tool_call = tool.format_pythonic();
+                    if step > 0 && executed_calls.contains(&tool_call) {
+                        break;
+                    }
                     let header = format!(
                         "[gemma] {tool_call} ({} tok, {} ms, {:.1} tok/s)\n",
                         step_out.generated_tokens,
                         step_out.elapsed_ms,
                         step_out.tokens_per_sec
                     );
-                    emit(&mut out, on_stream, &header);
+                    emit(out, on_stream, &header);
 
                     let auto = self.auto_approve;
                     let guarded = self.ctx.reflex.execute_guarded(
@@ -854,14 +944,19 @@ impl ReplSession {
                             self.pending_confirmation = Some(PendingConfirmation {
                                 tool: pending_tool,
                                 tier1_tool_call: Some(tool_call),
+                                tier1_continuation: Some(Tier1Continuation {
+                                    input: input.to_string(),
+                                    next_step: step + 1,
+                                    executed_calls,
+                                }),
                             });
                             let safety = format!("[safety] {prompt}\n");
-                            emit(&mut out, on_stream, &safety);
-                            return ReplOutcome::text(out);
+                            emit(out, on_stream, &safety);
+                            return true;
                         }
                         GuardedExecutionOutcome::Rejected(reason) => {
                             let rej = format!("[rejected] {}: {reason}\n", tool.display_name());
-                            emit(&mut out, on_stream, &rej);
+                            emit(out, on_stream, &rej);
                             self.push_turn(ConversationTurn {
                                 role: TurnRole::ToolCall,
                                 content: tool_call,
@@ -870,12 +965,13 @@ impl ReplSession {
                                 role: TurnRole::ToolResult,
                                 content: format!("rejected: {reason}"),
                             });
-                            return ReplOutcome::text(out);
+                            return true;
                         }
                         GuardedExecutionOutcome::Executed(res) => {
                             let rendered = res.to_string();
-                            emit(&mut out, on_stream, &rendered);
+                            emit(out, on_stream, &rendered);
                             let ok = res.ok;
+                            executed_calls.push(tool_call.clone());
                             self.push_turn(ConversationTurn {
                                 role: TurnRole::ToolCall,
                                 content: tool_call,
@@ -897,7 +993,7 @@ impl ReplSession {
                                 "{attempted}[rollback] {} health probe failed ({probe_error}) -> reverted: {restored_summary}\n",
                                 attempted.tool_name
                             );
-                            emit(&mut out, on_stream, &rendered);
+                            emit(out, on_stream, &rendered);
                             self.push_turn(ConversationTurn {
                                 role: TurnRole::ToolCall,
                                 content: tool_call,
@@ -914,9 +1010,7 @@ impl ReplSession {
                 }
             }
         }
-
-        self.append_streamed_reply(&events, &mut out, on_stream);
-        ReplOutcome::text(out)
+        false
     }
 
     fn append_streamed_reply<F: FnMut(&str)>(
@@ -1036,6 +1130,7 @@ impl ReplSession {
                 self.pending_confirmation = Some(PendingConfirmation {
                     tool,
                     tier1_tool_call,
+                    tier1_continuation: None,
                 });
                 format!("[safety] {prompt}\n")
             }
@@ -1907,9 +2002,15 @@ mod tests {
                 AgentDecision::Tool {
                     tool: SysAdminTool::ListServices,
                 },
-                // 5th tool must never run because MAX_REACT_STEPS == 4
                 AgentDecision::Tool {
                     tool: SysAdminTool::GetHardwareTelemetry,
+                },
+                AgentDecision::Tool {
+                    tool: SysAdminTool::ListProcesses { limit: None },
+                },
+                // 7th tool must never run because MAX_REACT_STEPS == 6
+                AgentDecision::Tool {
+                    tool: SysAdminTool::GetWifiStatus,
                 },
             ],
             vec!["Reached step cap cleanly."],
@@ -2210,6 +2311,8 @@ mod tests {
                 snapshot_files: Vec::new(),
                 probe_service: None,
             },
+            iterable_source: None,
+            iterable_bind: None,
         }
     }
 
@@ -2608,5 +2711,80 @@ mod tests {
         assert!(out.output.contains("[rollback] ble_configure_advertising health probe failed"));
         assert!(out.output.contains("reverted:"));
         assert!(out.output.contains("[reply] "));
+    }
+
+    #[test]
+    fn duplicate_call_guard_and_post_confirmation_react_resumption_work() {
+        // 1. Exact duplicate call on step > 0 breaks out cleanly without re-executing
+        let exec = Arc::new(MockSyscallExecutor::new());
+        let llm_dup = Arc::new(ScriptedReActEngine::new(
+            vec![
+                AgentDecision::Tool {
+                    tool: SysAdminTool::GetMemoryStats,
+                },
+                AgentDecision::Tool {
+                    tool: SysAdminTool::GetMemoryStats,
+                },
+            ],
+            vec!["Memory stats reported once."],
+        ));
+        let ctx_dup = Arc::new(ConsoleContext::new(
+            exec.clone(),
+            llm_dup,
+            Arc::new(MockReflexController::new()),
+            Arc::new(MockSystemControl::new()),
+        ));
+        let mut repl_dup = ReplSession::new(ctx_dup);
+        let dup_out = repl_dup.handle_line("show memory stats");
+        assert_eq!(exec.executed.lock().unwrap().len(), 1);
+        assert!(dup_out.output.contains("[reply] Memory stats reported once.\n"));
+
+        // 2. Multi-step ReAct loop pauses on destructive [y/N] and resumes step 1 after 'y'
+        exec.executed.lock().unwrap().clear();
+        let llm_resume = Arc::new(ScriptedReActEngine::new(
+            vec![
+                AgentDecision::Tool {
+                    tool: SysAdminTool::KillProcess {
+                        pid: 4242,
+                        signal: SignalKind::SIGTERM,
+                    },
+                },
+                AgentDecision::Tool {
+                    tool: SysAdminTool::ListProcesses { limit: None },
+                },
+                AgentDecision::Reply,
+            ],
+            vec!["Terminated PID 4242 and verified active processes."],
+        ));
+        let ctx_resume = Arc::new(ConsoleContext::new(
+            exec.clone(),
+            llm_resume,
+            Arc::new(MockReflexController::new()),
+            Arc::new(MockSystemControl::new()),
+        ));
+        let mut repl_resume = ReplSession::new(ctx_resume);
+        let step1_out = repl_resume.handle_line("kill pid 4242 and then list processes");
+        assert!(repl_resume.has_pending_confirmation());
+        assert!(step1_out.output.contains("[safety]"));
+        assert_eq!(exec.executed.lock().unwrap().len(), 0);
+
+        let step2_out = repl_resume.handle_line("y");
+        assert!(!repl_resume.has_pending_confirmation());
+        assert_eq!(
+            *exec.executed.lock().unwrap(),
+            vec![
+                SysAdminTool::KillProcess {
+                    pid: 4242,
+                    signal: SignalKind::SIGTERM,
+                },
+                SysAdminTool::ListProcesses { limit: None },
+            ]
+        );
+        assert!(step2_out.output.contains("[gemma] list_processes()"));
+        assert!(
+            step2_out
+                .output
+                .contains("[reply] Terminated PID 4242 and verified active processes.\n")
+        );
     }
 }

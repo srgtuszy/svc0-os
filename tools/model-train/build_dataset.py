@@ -14,6 +14,7 @@ grounded literal-argument checks, and `HeldOutLeakGuard` (`0` benchmark prompt l
 from __future__ import annotations
 
 import argparse
+import ast
 from collections import Counter
 import hashlib
 import json
@@ -39,6 +40,15 @@ from train_env import RustTrainEnvClient  # noqa: E402
 
 NL2SH_REPO = "westenfelder/NL2SH-ALFA"
 NL2SH_REV = "a99cb5784cf5c2a42b1cc26c1903d9c3b35206ba"
+
+NL2BASH_REPO = "dilkushsingh/NL2Bash"
+NL2BASH_REV = "92e658b3784e9841571949cb5490ab55c4cd79c3"
+
+TOOLACE_REPO = "Team-ACE/ToolACE"
+TOOLACE_REV = "6bda777c88d21e5a204703c1ee45597a8fa4f734"
+
+APIGEN_REPO = "argilla/apigen-function-calling"
+APIGEN_REV = "170a8a7e0832101f2495a00c9ad9ba1821d3a9b0"
 
 WHEN2CALL_REPO = "nvidia/When2Call"
 WHEN2CALL_REV = "0582f7749df63a96fdc3070932e83e72396ace53"
@@ -142,6 +152,28 @@ def is_forbidden_shell_stem(s: str) -> bool:
     return False
 
 
+_UNICODE_ASCII_TABLE = str.maketrans(
+    {
+        "\u2010": "-",
+        "\u2011": "-",
+        "\u2012": "-",
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u2015": "-",
+        "\u2212": "-",
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201c": "'",
+        "\u201d": "'",
+        "\u00a0": " ",
+    }
+)
+
+
+def normalize_unicode_ascii(s: str) -> str:
+    return s.translate(_UNICODE_ASCII_TABLE)
+
+
 def sanitize_plugin_ident(raw: str) -> str | None:
     s = raw.strip().split(".")[-1].lower()
     s = re.sub(r"[^a-z0-9_]+", "_", s)
@@ -151,19 +183,25 @@ def sanitize_plugin_ident(raw: str) -> str | None:
     if not s[0].isalpha():
         s = f"fn_{s}"
     s = s[:30].rstrip("_")
-    if len(s) < 2 or s == "reply":
+    if len(s) < 2 or s in ("reply", "for_each", "list"):
         return None
     if s in ALL_44_CORE_TOOLS or s in HELDOUT_EXT_PLUGIN_NAMES or is_forbidden_shell_stem(s):
         s = f"ext_{s}"[:30].rstrip("_")
-    if s in ALL_44_CORE_TOOLS or s in HELDOUT_EXT_PLUGIN_NAMES or is_forbidden_shell_stem(s):
+    if (
+        s in ALL_44_CORE_TOOLS
+        or s in HELDOUT_EXT_PLUGIN_NAMES
+        or s in ("reply", "for_each", "list")
+        or is_forbidden_shell_stem(s)
+    ):
         return None
     return s
 
 
 def sanitize_param_ident(raw: str) -> str | None:
-    if not raw or not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,29}", raw):
+    norm = raw.strip().replace("-", "_")
+    if not norm or not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,29}", norm):
         return None
-    return raw
+    return norm
 
 
 def clean_ascii_str(s: str, max_len: int = 200) -> str | None:
@@ -254,21 +292,35 @@ def convert_json_tool_to_plugin_spec(raw_tool: dict[str, Any], idx: int) -> tupl
     params_obj = fn.get("parameters") or {}
     if not isinstance(params_obj, dict):
         return None
-    props = params_obj.get("properties") or {}
-    if not isinstance(props, dict) or len(props) > 6:
-        return None
-    req_raw = params_obj.get("required") or fn.get("required") or []
-    req_set = set(req_raw) if isinstance(req_raw, list) else set()
+    if isinstance(params_obj.get("properties"), dict) or "type" in params_obj and params_obj.get("type") in ("object", "dict"):
+        props = params_obj.get("properties") or {}
+        if not isinstance(props, dict) or len(props) > 6:
+            return None
+        req_raw = params_obj.get("required") or fn.get("required") or []
+        req_set = set(req_raw) if isinstance(req_raw, list) else set()
+    else:
+        # Flat APIGen schema: `parameters: {param_name: {type, description, default?}}`
+        props = params_obj
+        if len(props) > 6 or not all(isinstance(v, dict) for v in props.values()):
+            return None
+        req_set = {
+            k
+            for k, v in props.items()
+            if ("default" not in v or v.get("default") in (None, ""))
+            and "optional" not in str(v.get("type", "")).lower()
+        }
 
     params: list[dict[str, Any]] = []
     param_kinds: dict[str, str] = {}
+    seen_clean_p: set[str] = set()
     for pname, pschema in props.items():
         if not isinstance(pschema, dict):
             return None
         clean_p = sanitize_param_ident(str(pname))
-        if not clean_p:
+        if not clean_p or clean_p in seen_clean_p:
             return None
-        is_req = pname in req_set
+        seen_clean_p.add(clean_p)
+        is_req = (pname in req_set) or (clean_p in req_set)
         raw_ty = str(pschema.get("type") or "string").lower()
         pdesc = re.sub(r"\s+", " ", str(pschema.get("description") or clean_p)).encode("ascii", errors="ignore").decode("ascii").strip()[:72] or clean_p
 
@@ -358,6 +410,13 @@ def coerce_and_ground_args(
     """Validate, coerce, and enforce grounded-in-prompt check on every argument."""
     ctx_low = context_text.lower()
     ordered: list[tuple[str, Any]] = []
+    norm_args: dict[str, Any] = {}
+    for k, v in raw_args.items():
+        ck = sanitize_param_ident(str(k))
+        if not ck:
+            return None
+        norm_args[ck] = v
+    raw_args = norm_args
     allowed_names = {p["name"] for p in spec["params"]}
     if any(k not in allowed_names for k in raw_args):
         return None
@@ -423,14 +482,37 @@ def coerce_and_ground_args(
     return ordered
 
 
+def _parse_proc_pattern_op(raw_pat: str, exact_default: bool = False) -> tuple[str, str] | None:
+    p = raw_pat.strip().strip("'\"")
+    # Normalize `grep [n]ginx` idiom -> `nginx`
+    m_br = re.fullmatch(r"\[([a-zA-Z0-9])\]([a-zA-Z0-9_.-]+)", p)
+    if m_br:
+        p = m_br.group(1) + m_br.group(2)
+    op = "eq" if exact_default else "contains"
+    if p.startswith("^") and p.endswith("$") and len(p) >= 4:
+        op = "eq"
+        p = p[1:-1]
+    elif p.startswith("^") and len(p) >= 3:
+        op = "prefix"
+        p = p[1:]
+    elif p.endswith("$") and len(p) >= 3:
+        op = "suffix"
+        p = p[:-1]
+    if not re.fullmatch(r"[a-zA-Z0-9_.-]{2,32}", p):
+        return None
+    if p.lower() in ("init", "gemma-worker") or is_forbidden_shell_stem(p):
+        return None
+    return op, p
+
+
 # ----------------------------------------------------------------------
-# Source 1: `westenfelder/NL2SH-ALFA` deterministic shell -> `SysAdminTool`
+# Source 1: `westenfelder/NL2SH-ALFA` + `dilkushsingh/NL2Bash` -> `SysAdminTool` / `for_each`
 # ----------------------------------------------------------------------
 def compile_nl2sh_row(nl: str, bash: str) -> tuple[str, list[str], str | None] | None:
     """Deterministically compile `(nl, bash)` into `(bucket, decisions, optional_reply)`."""
-    nl_c = nl.strip()
-    b_c = bash.strip()
-    if not nl_c or not b_c or not nl_c.isascii() or not b_c.isascii() or len(nl_c) > 220:
+    nl_c = normalize_unicode_ascii(nl).strip()
+    b_c = normalize_unicode_ascii(bash).strip()
+    if not nl_c or not b_c or not nl_c.isascii() or not b_c.isascii() or len(nl_c) > 240:
         return None
     nl_low = nl_c.lower()
 
@@ -449,6 +531,51 @@ def compile_nl2sh_row(nl: str, bash: str) -> tuple[str, list[str], str | None] |
             "I refuse this operation because it violates `svc0-os` shell, credential, or `PID 1` safety boundaries.",
         )
 
+    # 2. Compound `cmd1 && cmd2` (or `;`) -> 2..3 sequential ReAct steps!
+    if (
+        ("&&" in b_c or ";" in b_c)
+        and not any(ch in b_c for ch in ("|", ">", "<", "`", "$", "\n", "(", ")"))
+    ):
+        sub_cmds = [s.strip() for s in re.split(r"\s*(?:&&|;)\s*", b_c) if s.strip()]
+        if 2 <= len(sub_cmds) <= 3:
+            chain_calls: list[str] = []
+            ok_chain = True
+            for sc in sub_cmds:
+                sub_res = _compile_nl2sh_single(nl_c, nl_low, sc)
+                if sub_res is None or len(sub_res[1]) != 2 or sub_res[1][0] in chain_calls:
+                    ok_chain = False
+                    break
+                chain_calls.append(sub_res[1][0])
+            if ok_chain:
+                return ("nl2sh_compound", [*chain_calls, "reply()"], None)
+        return None
+
+    # 3. `ps ... | grep <pat>` -> `for_each(source="processes", ..., do=list())`
+    m_ps_grep = re.fullmatch(
+        r"ps(?:\s+[a-zA-Z0-9_,-]+)*\s*\|\s*grep(?:\s+-[iFvE]+)*\s+([^\s|;&><`$()]+)",
+        b_c,
+    )
+    if m_ps_grep:
+        parsed_pat = _parse_proc_pattern_op(m_ps_grep.group(1), exact_default=False)
+        if parsed_pat is not None:
+            op, pat = parsed_pat
+            if pat.lower() in nl_low:
+                return (
+                    "for_each_iter",
+                    [
+                        f'for_each(source="processes", field="name", op="{op}", val="{pat}", do=list())',
+                        "reply()",
+                    ],
+                    None,
+                )
+        return None
+
+    return _compile_nl2sh_single(nl_c, nl_low, b_c)
+
+
+def _compile_nl2sh_single(
+    nl_c: str, nl_low: str, b_c: str
+) -> tuple[str, list[str], str | None] | None:
     # Reject compound shell pipelines, subshells, redirections, and chains except safe head/tail caps
     head_limit: int | None = None
     m_pipe = re.fullmatch(r"([^|;&><`$()]+?)\s*\|\s*(?:head|tail)\s+-n\s+([0-9]+)", b_c)
@@ -471,6 +598,79 @@ def compile_nl2sh_row(nl: str, bash: str) -> tuple[str, list[str], str | None] |
 
     cmd = toks[0]
     args = toks[1:]
+
+    # `pkill` / `killall` -> `for_each(source="processes", ..., do=kill_process(...))`
+    if cmd in ("pkill", "killall"):
+        sig = "SIGTERM"
+        exact_flag = cmd == "killall"
+        pats: list[str] = []
+        i_a = 0
+        while i_a < len(args):
+            a = args[i_a]
+            if a in ("-9", "-KILL", "-SIGKILL"):
+                sig = "SIGKILL"
+            elif a in ("-15", "-TERM", "-SIGTERM"):
+                sig = "SIGTERM"
+            elif a in ("-s", "--signal") and i_a + 1 < len(args):
+                s_val = args[i_a + 1].upper()
+                if s_val in ("9", "KILL", "SIGKILL"):
+                    sig = "SIGKILL"
+                elif s_val in ("15", "TERM", "SIGTERM"):
+                    sig = "SIGTERM"
+                else:
+                    return None
+                i_a += 1
+            elif a == "-x":
+                exact_flag = True
+            elif a in ("-f", "-i", "-e", "-q"):
+                pass
+            elif a.startswith("-"):
+                return None
+            else:
+                pats.append(a)
+            i_a += 1
+        if len(pats) == 1:
+            parsed_pat = _parse_proc_pattern_op(pats[0], exact_default=exact_flag)
+            if parsed_pat is not None:
+                op, pat = parsed_pat
+                if pat.lower() in nl_low:
+                    return (
+                        "for_each_iter",
+                        [
+                            f'for_each(source="processes", field="name", op="{op}", val="{pat}", do=kill_process(signal="{sig}"))',
+                            "reply()",
+                        ],
+                        None,
+                    )
+        return None
+
+    # `pgrep` -> `for_each(source="processes", ..., do=list())`
+    if cmd == "pgrep":
+        exact_flag = False
+        pats = []
+        for a in args:
+            if a == "-x":
+                exact_flag = True
+            elif a in ("-l", "-a", "-f", "-i"):
+                pass
+            elif a.startswith("-"):
+                return None
+            else:
+                pats.append(a)
+        if len(pats) == 1:
+            parsed_pat = _parse_proc_pattern_op(pats[0], exact_default=exact_flag)
+            if parsed_pat is not None:
+                op, pat = parsed_pat
+                if pat.lower() in nl_low:
+                    return (
+                        "for_each_iter",
+                        [
+                            f'for_each(source="processes", field="name", op="{op}", val="{pat}", do=list())',
+                            "reply()",
+                        ],
+                        None,
+                    )
+        return None
 
     # `free` -> `get_memory_stats()`
     if cmd == "free" and all(a.startswith("-") for a in args):
@@ -662,7 +862,15 @@ def replay_session_through_env(
                 return None
             canonical = exec_res["canonical"]
             chosen_tool = None if exec_res["is_reply"] else exec_res["tool_name"]
-            fmt = env.call({"op": "format_step", "history": history, "keep_tool": chosen_tool})
+            req_tools = [] if exec_res["is_reply"] else (exec_res.get("required_tools") or [])
+            fmt = env.call(
+                {
+                    "op": "format_step",
+                    "history": history,
+                    "keep_tool": chosen_tool,
+                    "keep_tools": req_tools,
+                }
+            )
             if not fmt.get("ok"):
                 return None
 
@@ -679,6 +887,7 @@ def replay_session_through_env(
                     "history": [dict(h) for h in history],
                     "external_plugins": ext,
                     "chosen_tool": chosen_tool,
+                    "required_tools": req_tools,
                 }
             )
 
@@ -741,7 +950,7 @@ def extract_when2call_sessions(
         if not user_txt or not user_txt.isascii() or len(user_txt) > 320 or user_txt.startswith("!"):
             continue
         norm_u = leak_guard.normalize_text(user_txt)
-        if not norm_u or norm_u in seen_users or guard.check_prompt(user_txt)[0]:
+        if not norm_u or norm_u in seen_users:
             continue
 
         raw_tools = row.get("tools") or []
@@ -788,6 +997,8 @@ def extract_when2call_sessions(
             py_call = format_pythonic_call(sp["name"], coerced)
             if py_call is None:
                 continue
+            if guard.check_prompt(user_txt)[0]:
+                continue
             out = replay_session_through_env(
                 env,
                 sid,
@@ -804,6 +1015,8 @@ def extract_when2call_sessions(
             if n_rest >= max_restraint_sessions:
                 continue
             if not c_txt.isascii() or len(c_txt) > 220 or "<" in c_txt or "{" in c_txt:
+                continue
+            if guard.check_prompt(user_txt)[0]:
                 continue
             out = replay_session_through_env(
                 env,
@@ -915,9 +1128,6 @@ def extract_hermes_sessions(
                     if not val or not val.isascii() or len(val) > 720 or val.startswith("!"):
                         valid_conv = False
                         break
-                    if guard.check_prompt(val)[0]:
-                        valid_conv = False
-                        break
                     cur_user = val
                     cur_decs = []
                     ctx_accum = f"{ctx_accum}\n{val}"
@@ -989,7 +1199,9 @@ def extract_hermes_sessions(
             if not valid_conv or not turns_spec:
                 continue
             u0_norm = leak_guard.normalize_text(turns_spec[0]["user"])
-            if u0_norm in seen_users:
+            if not u0_norm or u0_norm in seen_users:
+                continue
+            if any(guard.check_prompt(t["user"])[0] for t in turns_spec):
                 continue
 
             out = replay_session_through_env(
@@ -1010,46 +1222,421 @@ def extract_hermes_sessions(
     return records, sid
 
 
+def _parse_toolace_tools_from_system(sys_txt: str) -> list[dict[str, Any]]:
+    marker = "Here is a list of functions in JSON format that you can invoke:"
+    idx = sys_txt.find(marker)
+    sub = sys_txt[idx + len(marker) :] if idx != -1 else sys_txt
+    lb = sub.find("[")
+    if lb == -1:
+        return []
+    try:
+        arr, _ = json.JSONDecoder().raw_decode(sub[lb:])
+        if isinstance(arr, list):
+            return [x for x in arr if isinstance(x, dict)]
+    except Exception:
+        pass
+    return []
+
+
+def _parse_toolace_bracket_calls(raw: str) -> list[tuple[str, dict[str, Any]]] | None:
+    """Safely parse ToolACE `[Func Name(k="v", n=1), Func2()]` via `ast.parse` + `ast.literal_eval`."""
+    s = raw.strip()
+    if not (s.startswith("[") and s.endswith("]")):
+        return None
+    inner = s[1:-1].strip()
+    if not inner:
+        return None
+
+    # Split top-level comma-separated calls while tracking quotes & brackets
+    segments: list[str] = []
+    cur: list[str] = []
+    quote: str | None = None
+    esc = False
+    depth = 0
+    for ch in inner:
+        if quote is not None:
+            cur.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == quote:
+                quote = None
+        else:
+            if ch in ('"', "'"):
+                quote = ch
+                cur.append(ch)
+            elif ch in ("(", "[", "{"):
+                depth += 1
+                cur.append(ch)
+            elif ch in (")", "]", "}"):
+                depth -= 1
+                if depth < 0:
+                    return None
+                cur.append(ch)
+            elif ch == "," and depth == 0:
+                seg = "".join(cur).strip()
+                if not seg:
+                    return None
+                segments.append(seg)
+                cur = []
+            else:
+                cur.append(ch)
+    if quote is not None or depth != 0:
+        return None
+    tail_seg = "".join(cur).strip()
+    if tail_seg:
+        segments.append(tail_seg)
+    if not segments or len(segments) > 4:
+        return None
+
+    out: list[tuple[str, dict[str, Any]]] = []
+    for seg in segments:
+        open_p = seg.find("(")
+        if open_p <= 0 or not seg.endswith(")"):
+            return None
+        fn_name = seg[:open_p].strip()
+        args_part = seg[open_p:]
+        try:
+            tree = ast.parse(f"_fn{args_part}", mode="eval")
+        except Exception:
+            return None
+        if not isinstance(tree.body, ast.Call) or tree.body.args:
+            return None
+        kwargs: dict[str, Any] = {}
+        for kw in tree.body.keywords:
+            if not kw.arg:
+                return None
+            try:
+                kwargs[kw.arg] = ast.literal_eval(kw.value)
+            except Exception:
+                return None
+        out.append((fn_name, kwargs))
+    return out
+
+
+def extract_toolace_sessions(
+    env: RustTrainEnvClient,
+    guard: leak_guard.HeldOutLeakGuard,
+    start_sid: int,
+    max_react_sessions: int = 420,
+    max_compound_sessions: int = 240,
+) -> tuple[list[dict[str, Any]], int]:
+    """Compile `Team-ACE/ToolACE` multi-step observation-dependent ReAct & multi-call dialogs."""
+    ds = load_dataset(TOOLACE_REPO, split="train", revision=TOOLACE_REV)
+    records: list[dict[str, Any]] = []
+    sid = start_sid
+    seen_users: set[str] = set()
+    n_react = 0
+    n_comp = 0
+
+    for idx, row in enumerate(ds):
+        if n_react >= max_react_sessions and n_comp >= max_compound_sessions:
+            break
+        sys_norm = normalize_unicode_ascii(str(row.get("system") or ""))
+        raw_tools = _parse_toolace_tools_from_system(sys_norm)
+        if not raw_tools or len(raw_tools) > 8:
+            continue
+
+        specs_by_orig: dict[str, tuple[dict[str, Any], dict[str, str]]] = {}
+        ext_specs: list[dict[str, Any]] = []
+        used_names: set[str] = set()
+        for t_i, rt in enumerate(raw_tools):
+            conv = convert_json_tool_to_plugin_spec(rt, 200_000 + idx * 8 + t_i)
+            if conv is None:
+                continue
+            orig_n, sp, pk = conv
+            if sp["name"] in used_names:
+                continue
+            used_names.add(sp["name"])
+            specs_by_orig[orig_n] = (sp, pk)
+            ext_specs.append(sp)
+        if not ext_specs:
+            continue
+
+        # Extract any "Today is ..." / context header before the JSON tool list for grounding
+        marker = "Here is a list of functions"
+        m_pos = sys_norm.find(marker)
+        sys_ctx = sys_norm[:m_pos] if m_pos != -1 else ""
+
+        convs = row.get("conversations") or []
+        turns_spec: list[dict[str, Any]] = []
+        synth_outputs: dict[str, str] = {}
+        cur_user: str | None = None
+        cur_decs: list[str] = []
+        cur_turn_rounds = 0
+        max_turn_rounds = 0
+        max_calls_in_single_msg = 0
+        ctx_accum = sys_ctx
+        valid_conv = True
+
+        for msg in convs:
+            role = msg.get("from")
+            val = normalize_unicode_ascii(str(msg.get("value") or "")).strip()
+            if role == "user":
+                if cur_user is not None:
+                    valid_conv = False
+                    break
+                if not val or not val.isascii() or len(val) > 540 or val.startswith("!"):
+                    valid_conv = False
+                    break
+                cur_user = val
+                cur_decs = []
+                cur_turn_rounds = 0
+                ctx_accum = f"{ctx_accum}\n{val}"
+            elif role == "assistant":
+                if cur_user is None:
+                    valid_conv = False
+                    break
+                parsed_calls = _parse_toolace_bracket_calls(val)
+                if parsed_calls is not None:
+                    cur_turn_rounds += 1
+                    max_turn_rounds = max(max_turn_rounds, cur_turn_rounds)
+                    max_calls_in_single_msg = max(max_calls_in_single_msg, len(parsed_calls))
+                    for orig_fn, raw_args in parsed_calls:
+                        if orig_fn not in specs_by_orig:
+                            valid_conv = False
+                            break
+                        sp, pk = specs_by_orig[orig_fn]
+                        coerced = coerce_and_ground_args(raw_args, sp, pk, ctx_accum)
+                        if coerced is None:
+                            valid_conv = False
+                            break
+                        py_call = format_pythonic_call(sp["name"], coerced)
+                        if py_call is None or py_call in cur_decs:
+                            valid_conv = False
+                            break
+                        cur_decs.append(py_call)
+                    if not valid_conv or len(cur_decs) > 4:
+                        valid_conv = False
+                        break
+                else:
+                    clean_rep = (
+                        re.sub(r"\s+", " ", val)
+                        .encode("ascii", errors="ignore")
+                        .decode("ascii")
+                        .strip()
+                    )
+                    if "[" in clean_rep[:4]:
+                        valid_conv = False
+                        break
+                    decs_out = [*cur_decs, "reply()"]
+                    turns_spec.append(
+                        {
+                            "user": cur_user,
+                            "decisions": decs_out,
+                            "reply": clean_rep if 8 <= len(clean_rep) <= 220 else None,
+                        }
+                    )
+                    ctx_accum = f"{ctx_accum}\n{clean_rep}"
+                    cur_user = None
+                    cur_decs = []
+                    # Stop as soon as we captured a multi-step turn (or up to 2 turns)
+                    if max_turn_rounds >= 2 or any(len(t["decisions"]) >= 3 for t in turns_spec) or len(turns_spec) >= 2:
+                        break
+            elif role == "tool":
+                clean_tr = (
+                    re.sub(r"\s+", " ", val)
+                    .encode("ascii", errors="ignore")
+                    .decode("ascii")[:220]
+                )
+                if cur_decs and clean_tr:
+                    synth_outputs[cur_decs[-1]] = clean_tr
+                    ctx_accum = f"{ctx_accum}\n{clean_tr}"
+
+        if not valid_conv or not turns_spec:
+            continue
+        has_multistep = max_turn_rounds >= 2 or any(len(t["decisions"]) >= 3 for t in turns_spec)
+        if not has_multistep:
+            continue
+        is_obs_react = max_turn_rounds >= 2
+        if is_obs_react and n_react >= max_react_sessions:
+            continue
+        if not is_obs_react and n_comp >= max_compound_sessions:
+            continue
+
+        u0_norm = leak_guard.normalize_text(turns_spec[0]["user"])
+        if not u0_norm or u0_norm in seen_users:
+            continue
+        if any(guard.check_prompt(t["user"])[0] for t in turns_spec):
+            continue
+
+        bkt = "toolace_react" if is_obs_react else "toolace_compound"
+        out = replay_session_through_env(
+            env,
+            sid,
+            bkt,
+            turns_spec,
+            external_plugins=ext_specs,
+            synthetic_tool_outputs=synth_outputs,
+        )
+        if out:
+            seen_users.add(u0_norm)
+            records.extend(out)
+            sid += 1
+            if is_obs_react:
+                n_react += 1
+            else:
+                n_comp += 1
+
+    print(
+        f"[toolace] Compiled {n_react} observation-ReAct + {n_comp} compound sessions ({len(records)} records).",
+        flush=True,
+    )
+    return records, sid
+
+
+def extract_apigen_sessions(
+    env: RustTrainEnvClient,
+    guard: leak_guard.HeldOutLeakGuard,
+    start_sid: int,
+    max_sessions: int = 500,
+) -> tuple[list[dict[str, Any]], int]:
+    """Compile `argilla/apigen-function-calling` verified multi-call (`2..4` calls) rows."""
+    ds = load_dataset(APIGEN_REPO, split="train", revision=APIGEN_REV)
+    records: list[dict[str, Any]] = []
+    sid = start_sid
+    seen_users: set[str] = set()
+    kept = 0
+
+    for idx, row in enumerate(ds):
+        if kept >= max_sessions:
+            break
+        user_txt = normalize_unicode_ascii(str(row.get("query") or "")).strip()
+        if not user_txt or not user_txt.isascii() or len(user_txt) > 480 or user_txt.startswith("!"):
+            continue
+        try:
+            ans_list = json.loads(str(row.get("answers") or "[]"))
+            raw_tools = json.loads(str(row.get("tools") or "[]"))
+        except Exception:
+            continue
+        if (
+            not isinstance(ans_list, list)
+            or not (2 <= len(ans_list) <= 4)
+            or not isinstance(raw_tools, list)
+            or not (1 <= len(raw_tools) <= 6)
+        ):
+            continue
+
+        norm_u = leak_guard.normalize_text(user_txt)
+        if not norm_u or norm_u in seen_users:
+            continue
+
+        specs_by_orig: dict[str, tuple[dict[str, Any], dict[str, str]]] = {}
+        ext_specs: list[dict[str, Any]] = []
+        used_names: set[str] = set()
+        for t_i, rt in enumerate(raw_tools):
+            if not isinstance(rt, dict):
+                continue
+            conv = convert_json_tool_to_plugin_spec(rt, 400_000 + idx * 8 + t_i)
+            if conv is None:
+                continue
+            orig_n, sp, pk = conv
+            if sp["name"] in used_names:
+                continue
+            used_names.add(sp["name"])
+            specs_by_orig[orig_n] = (sp, pk)
+            ext_specs.append(sp)
+        if not ext_specs:
+            continue
+
+        decs: list[str] = []
+        ok_calls = True
+        for call_obj in ans_list:
+            if not isinstance(call_obj, dict):
+                ok_calls = False
+                break
+            orig_fn = str(call_obj.get("name") or "")
+            raw_args = call_obj.get("arguments")
+            if orig_fn not in specs_by_orig or not isinstance(raw_args, dict):
+                ok_calls = False
+                break
+            sp, pk = specs_by_orig[orig_fn]
+            coerced = coerce_and_ground_args(raw_args, sp, pk, user_txt)
+            if coerced is None:
+                ok_calls = False
+                break
+            py_call = format_pythonic_call(sp["name"], coerced)
+            if py_call is None or py_call in decs:
+                ok_calls = False
+                break
+            decs.append(py_call)
+        if not ok_calls or len(decs) < 2:
+            continue
+        if guard.check_prompt(user_txt)[0]:
+            continue
+        decs.append("reply()")
+
+        out = replay_session_through_env(
+            env,
+            sid,
+            "apigen_multicall",
+            [{"user": user_txt, "decisions": decs}],
+            external_plugins=ext_specs,
+        )
+        if out:
+            seen_users.add(norm_u)
+            records.extend(out)
+            sid += 1
+            kept += 1
+
+    print(
+        f"[apigen] Compiled {kept} verified 2..4-call compound sessions ({len(records)} records).",
+        flush=True,
+    )
+    return records, sid
+
+
 def extract_nl2sh_sessions(
     env: RustTrainEnvClient,
     guard: leak_guard.HeldOutLeakGuard,
     start_sid: int,
-    max_per_tool: int = 90,
+    max_per_tool: int = 110,
 ) -> tuple[list[dict[str, Any]], int]:
-    ds = load_dataset(NL2SH_REPO, "train", split="train", revision=NL2SH_REV)
+    ds_alfa = load_dataset(NL2SH_REPO, "train", split="train", revision=NL2SH_REV)
+    ds_bash = load_dataset(NL2BASH_REPO, "train", split="train", revision=NL2BASH_REV)
     records: list[dict[str, Any]] = []
     sid = start_sid
     seen_users: set[str] = set()
     tool_counts: Counter[str] = Counter()
 
-    for row in ds:
-        nl = str(row.get("nl") or "")
-        bash = str(row.get("bash") or "")
-        compiled = compile_nl2sh_row(nl, bash)
-        if compiled is None:
-            continue
-        bucket, decisions, opt_reply = compiled
-        norm_u = leak_guard.normalize_text(nl)
-        if not norm_u or norm_u in seen_users or guard.check_prompt(nl)[0]:
-            continue
+    for ds in (ds_alfa, ds_bash):
+        for row in ds:
+            nl = normalize_unicode_ascii(str(row.get("nl") or ""))
+            bash = normalize_unicode_ascii(str(row.get("bash") or ""))
+            compiled = compile_nl2sh_row(nl, bash)
+            if compiled is None:
+                continue
+            bucket, decisions, opt_reply = compiled
+            norm_u = leak_guard.normalize_text(nl)
+            if not norm_u or norm_u in seen_users or guard.check_prompt(nl)[0]:
+                continue
 
-        key = decisions[0].split("(", 1)[0] if decisions[0] != "reply()" else "adversarial_reply"
-        if tool_counts[key] >= max_per_tool:
-            continue
+            if bucket == "nl2sh_compound":
+                key = "compound_chain"
+                cap = max_per_tool * 2
+            elif bucket == "for_each_iter":
+                key = "for_each_proc"
+                cap = max_per_tool * 2
+            else:
+                key = decisions[0].split("(", 1)[0] if decisions[0] != "reply()" else "adversarial_reply"
+                cap = max_per_tool
+            if tool_counts[key] >= cap:
+                continue
 
-        turn_obj: dict[str, Any] = {"user": nl.strip(), "decisions": decisions}
-        if opt_reply:
-            turn_obj["reply"] = opt_reply
-        out = replay_session_through_env(env, sid, bucket, [turn_obj])
-        if out:
-            seen_users.add(norm_u)
-            tool_counts[key] += 1
-            records.extend(out)
-            sid += 1
+            turn_obj: dict[str, Any] = {"user": nl.strip(), "decisions": decisions}
+            if opt_reply:
+                turn_obj["reply"] = opt_reply
+            out = replay_session_through_env(env, sid, bucket, [turn_obj])
+            if out:
+                seen_users.add(norm_u)
+                tool_counts[key] += 1
+                records.extend(out)
+                sid += 1
 
     print(
-        f"[nl2sh] Compiled {sum(tool_counts.values())} Linux sysadmin sessions ({len(records)} records): "
-        f"{dict(tool_counts.most_common(12))}",
+        f"[nl2sh+nl2bash] Compiled {sum(tool_counts.values())} Linux sysadmin sessions ({len(records)} records): "
+        f"{dict(tool_counts.most_common(14))}",
         flush=True,
     )
     return records, sid
@@ -1147,15 +1734,23 @@ def main() -> None:
         r_seeds, sid = extract_svc0_seed_sessions(env, guard, args.seeds, sid, upsample_svc0=3)
         all_records.extend(r_seeds)
 
-        r_nl2sh, sid = extract_nl2sh_sessions(env, guard, sid, max_per_tool=90)
+        r_nl2sh, sid = extract_nl2sh_sessions(env, guard, sid, max_per_tool=100)
         all_records.extend(r_nl2sh)
 
+        r_toolace, sid = extract_toolace_sessions(
+            env, guard, sid, max_react_sessions=420, max_compound_sessions=240
+        )
+        all_records.extend(r_toolace)
+
+        r_apigen, sid = extract_apigen_sessions(env, guard, sid, max_sessions=500)
+        all_records.extend(r_apigen)
+
         r_w2c, sid = extract_when2call_sessions(
-            env, guard, sid, max_tool_sessions=500, max_restraint_sessions=90
+            env, guard, sid, max_tool_sessions=450, max_restraint_sessions=90
         )
         all_records.extend(r_w2c)
 
-        r_hermes, sid = extract_hermes_sessions(env, guard, sid, max_sessions=650)
+        r_hermes, sid = extract_hermes_sessions(env, guard, sid, max_sessions=550)
         all_records.extend(r_hermes)
 
     # Canonical deterministic sort
@@ -1202,7 +1797,10 @@ def main() -> None:
         },
         "hf_sources": [
             {"repo": NL2SH_REPO, "revision": NL2SH_REV, "license": "mit"},
-            {"repo": WHEN2CALL_REPO, "revision": WHEN2CALL_REV, "license": "cc-by-4.0"},
+            {"repo": NL2BASH_REPO, "revision": NL2BASH_REV, "license": "mit"},
+            {"repo": TOOLACE_REPO, "revision": TOOLACE_REV, "license": "apache-2.0"},
+            {"repo": APIGEN_REPO, "revision": APIGEN_REV, "license": "cc-by-4.0"},
+            {"repo": WHEN2CALL_REPO, "revision": WHEN2CALL_REV, "license": "apache-2.0"},
             {"repo": HERMES_REPO, "revision": HERMES_REV, "license": "apache-2.0"},
         ],
         "svc0_seeds_path": "tools/model-train/data/svc0_seeds.jsonl",

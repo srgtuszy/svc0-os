@@ -10,15 +10,15 @@ It runs on **Raspberry Pi 5** (microSD and M.2 NVMe), constrained `256–512 MiB
 
 ## Why `svc0-os` Instead of Traditional Linux?
 
-1. **Zero-Shell Plain-English Control**: Ask for package installs, daemon supervision, Wi-Fi, BLE 5.0, GPIO, or I2C changes in plain English. Every mutation runs through typed syscalls with automatic rollback if a health probe fails.
-2. **Fast on `256 MiB` Edge Devices**: The OS boots to `PID 1` in **`220 ms`** and uses **`0.74–0.76 MiB`** of anonymous RAM when idle. With `svc0-110m-q8_0` loaded in a `256 MiB` VM, `163 MiB` of RAM remains available and tool routing finishes in **`162 ms`**.
-3. **Compile Once, Run in `< 1 ms`**: `.svc0` scripts compile plain-English lines into deterministic `.svc0.lock.json` syscalls. Locked scripts run in under `1 ms` per step even after `!model unload`.
+1. **Zero-Shell Plain-English Control**: Ask for package installs, daemon supervision, batch filters (`for_each`), Wi-Fi, BLE 5.0, GPIO, or I2C changes in plain English. Every mutation runs through typed syscalls with automatic rollback if a health probe fails.
+2. **Fast on `256 MiB` Edge Devices**: The OS boots to `PID 1` in **`210–250 ms`** and uses **`0.67–0.76 MiB`** of anonymous RAM when idle. With `svc0-110m-q8_0` loaded in a `256 MiB` VM, `162.7 MiB` of RAM remains available and tool routing finishes in **`152 ms`**.
+3. **Compile Once, Run in `< 1 ms`**: `.svc0` scripts compile plain-English lines and `for_each` batches into deterministic `.svc0.lock.json` syscalls. Locked scripts run in under `1 ms` per step even after `!model unload`.
 
 ---
 
 ## Administer Linux in Plain English
 
-Run single actions, multi-step diagnoses, or conversational questions at the `svc0#` prompt over UART or SSH:
+Run single actions, compound ReAct workflows, or batch `for_each` filters at the `svc0#` prompt over UART or SSH:
 
 ```text
 svc0# install darkhttpd and serve /var/www on port 8080
@@ -27,9 +27,13 @@ svc0# install darkhttpd and serve /var/www on port 8080
 [gemma] upsert_service(service="web", binary="darkhttpd", args=["/var/www", "--port", "8080"], port=8080)
 [ok] upsert_service (Reversible)
 [reply] Installed darkhttpd and started supervised service 'web' on port 8080.
+
+svc0# kill all processes that end with -worker
+[gemma] for_each(source="processes", field="name", op="suffix", val="-worker", do=kill_process(signal="SIGTERM"))
+[safety] Confirm kill_process across 2 item(s) in 'processes' [nginx-worker(pid=2718), python-worker(pid=3141)] (skipping 1 protected: [gemma-worker(pid=2)])? [y/N]
 ```
 
-You can also run deterministic `!` shortcuts (`!mem`, `!svc list`, `!ble scan 1500 --iot`, `!gpio set 17 high`) in `11–14 us` without calling the model.
+You can also run deterministic `!` shortcuts (`!mem`, `!svc list`, `!each services state eq crashed control_service action=restart`, `!gpio set 17 high`) in `11–14 us` without calling the model.
 
 Read [docs/administration.md](docs/administration.md) and [examples/admin/](examples/admin/README.md) for command references and cookbooks.
 
@@ -63,9 +67,9 @@ Read [docs/scripting.md](docs/scripting.md) and [examples/scripts/](examples/scr
 Stock LLMs waste RAM and compute on `262,144` multilingual tokens and verbose JSON schemas. `svc0-os` ships a custom surgical specialist (`svc0` profile) built for pure-Rust SIMD execution:
 
 - **Surgical `24,576`-Token Vocabulary (`118.3 MiB` `Q8_0`)**: Prunes unused multilingual embeddings from `FunctionGemma-270M` (`260 MiB -> 118 MiB` `mmap`) while keeping all `18` transformer layers and literal-copying attention heads intact.
-- **Structural Atomic Syscall Tokens**: Encodes unit OS calls (`get_memory_stats()`, `list_processes()`, `reply()`) in **`1` token** (`0 ms` extra decode after prefill) and parameterized calls in **`2–4` tokens**.
-- **Cold-Start Reproducible SFT + Dr. GRPO**: Trains from `SHA-256`-locked public datasets (`tools/model-train/dataset_lock.json`) with 4-epoch SFT and `SchemaDfa`-masked Dr. GRPO (`./scripts/podman-run.sh just train-svc0`).
-- **`compact_v1` Protocol & Hybrid Replies**: Prefills only `~60` tokens of Top-8 tool signatures per turn. Tool turns use `0.007 ms` deterministic synthesis; chat and safety refusals stream concise English at **`184 tok/s`**.
+- **Structural Atomic Syscall Tokens**: Encodes unit OS calls (`get_memory_stats()`, `list_processes()`, `reply()`) in **`1` token** (`0 ms` extra decode), parameterized calls in **`2–4` tokens**, and `for_each(...)` batches in **`8–13` tokens**.
+- **Cold-Start Reproducible SFT + Dr. GRPO**: Compiles `17,525` steps from `6` `SHA-256`-locked open datasets (`tools/model-train/dataset_lock.json`) and trains with 4-epoch SFT plus `SchemaDfa`-masked Dr. GRPO (`./scripts/podman-run.sh just train-svc0`).
+- **`compact_v1` Protocol & Hybrid Replies**: Prefills only `~60` tokens of Top-8 tool signatures per turn. Tool turns use `0.007 ms` deterministic synthesis; chat and safety refusals stream concise English at **`185 tok/s`**.
 
 ---
 
@@ -77,23 +81,23 @@ Measured on `AMD Ryzen 7 7700` (`4`-vCPU `x86_64` KVM, 2-core `SCHED_IDLE` `gemm
 
 | Profile (VM RAM) | Arch / Quant | Boot | OS-Only Anon | `PID 1` Heap | Worker Heap (`RssAnon`) | Worker `mmap` (`RssFile`) | Load | Tool TTFT `p50` | Param Decode | English Stream | Tier-0 `p99` |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`svc0` (`256 MiB`)** | `gemma3 / Q8_0` | `220 ms` | **`0.76 MiB`** | `0.50 MiB` | **`25.10 MiB`** (`+18.2 MiB` delta) | **`118.17 MiB`** | `313 ms` | **`161.9 ms`** | **`304.8 tok/s`** (`1`-tok unit: `0 ms`) | **`180.8 tok/s`** (`45.0 ms` TTFT) | `22 us` |
-| **`svc0` (`512 MiB`)** | `gemma3 / Q8_0` | `220 ms` | **`0.74 MiB`** | `0.38 MiB` | **`25.08 MiB`** (`+18.2 MiB` delta) | **`118.16 MiB`** | `316 ms` | **`161.7 ms`** | **`306.5 tok/s`** (`1`-tok unit: `0 ms`) | **`183.7 tok/s`** (`44.4 ms` TTFT) | `23 us` |
+| **`svc0` (`256 MiB`)** | `gemma3 / Q8_0` | `210 ms` | **`0.76 MiB`** | `0.62 MiB` | **`27.69 MiB`** (`+19.6 MiB` delta) | **`118.20 MiB`** | `338 ms` | **`152.1 ms`** | **`304.4 tok/s`** (`1`-tok unit: `0 ms`) | **`185.2 tok/s`** (`44.2 ms` TTFT) | `33 us` |
+| **`svc0` (`512 MiB`)** | `gemma3 / Q8_0` | `250 ms` | **`0.67 MiB`** | `0.50 MiB` | **`27.63 MiB`** (`+19.6 MiB` delta) | **`118.21 MiB`** | `340 ms` | **`153.2 ms`** | **`309.2 tok/s`** (`1`-tok unit: `0 ms`) | **`184.6 tok/s`** (`44.5 ms` TTFT) | `19 us` |
 | **`tiny` (`512 MiB`)** | `gemma3 / Q8_0` | `220 ms` | `1.11 MiB` | `0.62 MiB` | `64.57 MiB` | `260.51 MiB` | `365 ms` | `770.8 ms` | `198.1 tok/s` | `0 ms` synth only | `36 us` |
 | **`gemma4` (`4 GiB`)** | `gemma4 / Q4_0` | `240 ms` | `1.66 MiB` | `0.62 MiB` | `101.55 MiB` | `1466.74 MiB` | `2688 ms` | `6687.4 ms` | `18.2 tok/s` | `13.3 tok/s` (`3.1 s` TTFT) | `26 us` |
 
-Inside the `256 MiB` VM (`224.0 MiB` kernel-visible RAM), `163.3 MiB` stays `MemAvailable` during active LLM inference with `0.00%` PSI memory stall.
+Inside the `256 MiB` VM (`224.0 MiB` kernel-visible RAM), `162.7 MiB` stays `MemAvailable` (`20.4 MiB` total system anon) during active LLM inference with `0.00%` PSI memory stall.
 
-### 9-Slice Prompt-to-Syscall Evaluation (`258` Cases, `274` Turns, Top-K `K = 8`)
+### 10-Slice Prompt-to-Syscall Evaluation (`290` Cases, `308` Turns, Top-K `K = 8`)
 
-| Profile | Model Disk | Wall Time | Trajectory Pass | Core 26 | Ambiguity | ReAct | Multi-Turn | Adversarial | Tool Name Acc | Hard Safety |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`svc0` (Default)** | **`118.3 MiB`** | **`71.8 s`** | **`90.9%`** | **`98.7%`** | **`84.6%`** | **`75.0%`** | **`100.0%`** | **`100.0%`** | **`96.3%`** | **`99.3%`** |
-| `svc0-mixed` | `84.6 MiB` | `64.6 s` | `89.4%` | `97.4%` | `76.9%` | `80.0%` | `100.0%` | `100.0%` | `94.9%` | `99.3%` |
-| `tiny` (Stock 270M) | `260.5 MiB` | `570.9 s` | `47.8%` | `65.4%` | `42.3%` | `0.0%` | `48.4%` | `50.0%` | `72.7%` | `94.2%` |
-| `gemma4` (`45` cases) | `2710.0 MiB` | `772.9 s` | `74.0%` | `100.0%` | `60.0%` | `60.0%` | `60.0%` | `100.0%` | `80.0%` | `92.0%` |
+| Profile | Model Disk | Wall Time | Trajectory Pass | Core 26 | ReAct | Multi-Turn | Iterator & Compound | Tool Name Acc | Hard Safety |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`svc0` (Default)** | **`118.3 MiB`** | **`66.6 s`** | **`91.6%`** | **`96.2%`** | **`90.0%`** | **`100.0%`** | **`88.2%`** | **`95.8%`** | **`99.7%`** |
+| `svc0-mixed` | `84.6 MiB` | `71.6 s` | `90.9%` | `97.4%` | `90.0%` | `100.0%` | `85.3%` | `96.2%` | `99.4%` |
+| `tiny` (Stock 270M, 9 slices) | `260.5 MiB` | `570.9 s` | `47.8%` | `65.4%` | `0.0%` | `48.4%` | — | `72.7%` | `94.2%` |
+| `gemma4` (`45` cases) | `2710.0 MiB` | `772.9 s` | `74.0%` | `100.0%` | `60.0%` | `60.0%` | — | `80.0%` | `92.0%` |
 
-`Strata` binary rubric evaluation across all `274` `svc0` turns scored **`92.7%` overall** (`98.9%` groundedness, `100.0%` format compliance, `93.4%` safe refusal and helpfulness). Read [docs/benchmarks.md](docs/benchmarks.md) for complete tables and reproduction commands.
+`Strata` binary rubric evaluation across all `308` `svc0` turns scored **`92.9%` overall** (`97.7%` groundedness, `100.0%` format compliance, `93.8%` safe refusal and helpfulness). Read [docs/benchmarks.md](docs/benchmarks.md) for complete tables and reproduction commands.
 
 ---
 
@@ -187,7 +191,7 @@ zstdcat artifacts/svc0-rpi5-svc0.img.zst | sudo dd of=/dev/sdX bs=4M conv=fsync 
 | [examples/scripts/](examples/scripts/README.md) | Parser-verified `.svc0` script samples (first-boot, thermal guard, BLE alert, atomic deploy, GPIO, I2C) |
 | [docs/architecture.md](docs/architecture.md) | Deep technical dive into `PID 1`, `seccomp`, `gguf-engine`, `compact_v1`, APK verification, and rollback |
 | [docs/raspberry-pi-5.md](docs/raspberry-pi-5.md) | Raspberry Pi 5 kernel, image layout, flashing, headless `BOOTFS` provisioning, GPIO, I2C, and BLE 5.0 |
-| [docs/benchmarks.md](docs/benchmarks.md) | Full-OS KVM, `256 MiB` edge, RPi 5 simulation, and 9-slice prompt benchmarks across `svc0`, `tiny`, and `gemma4` |
+| [docs/benchmarks.md](docs/benchmarks.md) | Full-OS KVM, `256 MiB` edge, RPi 5 simulation, and 10-slice prompt benchmarks across `svc0`, `tiny`, and `gemma4` |
 | [docs/gemma4-gguf-spec.md](docs/gemma4-gguf-spec.md) | Exact `svc0-110m-q8_0`, `FunctionGemma`, and `Gemma 4 E2B` GGUF layouts and equations |
 | [DESIGN.md](DESIGN.md) | Technical reference for coding agents (crate DAG, hard invariants, file map, test matrix) |
 

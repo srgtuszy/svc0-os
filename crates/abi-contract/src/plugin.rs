@@ -8,11 +8,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    decode_valid_hex, is_valid_bdaddr, is_valid_ble_gatt_target, is_valid_ble_uuid,
-    is_valid_managed_file_path, validate_binary_and_args, validate_ble_ad_ltv,
+    builtin_core_bind, decode_valid_hex, is_valid_bdaddr, is_valid_ble_gatt_target,
+    is_valid_ble_uuid, is_valid_managed_file_path, validate_binary_and_args, validate_ble_ad_ltv,
     validate_script_invocation, AgentDecision, BleAddrType, BleAdvPreset, BleGattPermission,
     BleIoCapability, BleScMode, BleSecurityLevel, ContractValidationError, ConversationTurn,
-    CpuGovernor, KernelEvent, RebootMode, ServiceAction, SignalKind, SysAdminTool, ToolSafetyClass,
+    CpuGovernor, FilterOp, ForEachAction, ForEachSpec, IterableBindSpec, IterableSourceSpec,
+    KernelEvent, RebootMode, ServiceAction, SignalKind, SysAdminTool, ToolSafetyClass,
     MAX_BINARY_ARGS, MAX_BLE_ADV_HEX_CHARS,
 };
 
@@ -511,6 +512,10 @@ pub struct PluginSpec {
     pub enabled: bool,
     pub source: PluginSource,
     pub exec: PluginExecSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iterable_source: Option<IterableSourceSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iterable_bind: Option<IterableBindSpec>,
 }
 
 impl PluginSpec {
@@ -535,10 +540,23 @@ impl PluginSpec {
                 format!("{}{opt}: {}", p.name, p.ty.compact_label())
             })
             .collect();
+        let mut iter_tags = String::new();
+        if let Some(ref src) = self.iterable_source {
+            let fields: Vec<String> = src
+                .fields
+                .iter()
+                .map(|(k, v)| format!("{k}:{}", v.as_str()))
+                .collect();
+            iter_tags.push_str(&format!(" [source:{}({})]", src.source_id, fields.join(",")));
+        }
+        if let Some(ref bind) = self.iterable_bind {
+            iter_tags.push_str(&format!(" [iter:{}->{}]", bind.source, bind.param));
+        }
         format!(
-            "{}({}) # {}",
+            "{}({}){} # {}",
             self.name,
             params_str.join(", "),
+            iter_tags,
             self.summary
         )
     }
@@ -643,6 +661,48 @@ impl PluginSpec {
         }
         Ok(())
     }
+
+    /// Validate unbound arguments inside `for_each(..., do=<plugin>(...))` where `bound_param`
+    /// is supplied dynamically per matched item.
+    pub fn validate_unbound_call(
+        &self,
+        unbound_args: &BTreeMap<String, PluginValue>,
+        bound_param: &str,
+    ) -> Result<(), String> {
+        if unbound_args.contains_key(bound_param) {
+            return Err(format!(
+                "bound parameter '{bound_param}' must be omitted inside for_each do={}(...)",
+                self.name
+            ));
+        }
+        for p in &self.params {
+            if p.name == bound_param {
+                continue;
+            }
+            match unbound_args.get(&p.name) {
+                Some(val) => p
+                    .ty
+                    .validate_value(val)
+                    .map_err(|e| format!("invalid argument '{}' for '{}': {e}", p.name, self.name))?,
+                None if p.required => {
+                    return Err(format!(
+                        "missing required parameter '{}' for '{}'",
+                        p.name, self.name
+                    ));
+                }
+                None => {}
+            }
+        }
+        for key in unbound_args.keys() {
+            if !self.params.iter().any(|p| p.name == *key) {
+                return Err(format!(
+                    "unknown parameter '{key}' for '{}'",
+                    self.name
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Compact row entry rendered by `ToolOutput::PluginList` (`!plugin list`).
@@ -676,8 +736,6 @@ impl PluginLifecycleOp {
         }
     }
 }
-
-/// Single-line `stdin` IPC request sent by `PID 1` to a verified `Stdio` plugin ELF.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StdioPluginRequest {
     pub op: PluginLifecycleOp,
@@ -1390,11 +1448,24 @@ impl SysAdminTool {
                 name: plugin.clone(),
                 args: args.clone(),
             },
+            Self::ForEach(spec) => PluginCall {
+                name: "for_each".into(),
+                args: BTreeMap::from([
+                    ("source".into(), PluginValue::Str(spec.source.clone())),
+                    ("field".into(), PluginValue::Str(spec.field.clone())),
+                    ("op".into(), PluginValue::Str(spec.op.as_str().into())),
+                    ("val".into(), PluginValue::Str(spec.val.clone())),
+                    ("do".into(), PluginValue::Str(spec.format_do_pythonic())),
+                ]),
+            },
         }
     }
 
     /// Format this tool call in compact Pythonic syntax (`kill_process(pid=4242, signal="SIGTERM")`).
     pub fn format_pythonic(&self) -> String {
+        if let Self::ForEach(spec) = self {
+            return spec.format_pythonic();
+        }
         self.to_plugin_call().format_pythonic()
     }
 
@@ -1983,14 +2054,134 @@ impl AgentDecision {
     }
 }
 
-/// Raw parsed Pythonic decision (`reply()` vs `<plugin>(k=v, ...)`).
+/// Raw parsed Pythonic decision (`reply()`, `for_each(...)`, or `<plugin>(k=v, ...)`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedPythonicDecision {
     Reply,
     Call(PluginCall),
+    ForEach {
+        source: String,
+        field: String,
+        op: FilterOp,
+        val: String,
+        action: ForEachAction,
+    },
 }
 
-/// Parse a Pythonic keyword tool call (`kill_process(pid=4242, signal="SIGTERM")`) or `reply()`.
+fn parse_pythonic_foreach(inner: &str, full_expr: &str) -> Result<ParsedPythonicDecision, String> {
+    let bytes = inner.as_bytes();
+    let mut pos = 0usize;
+    let mut kv: BTreeMap<String, String> = BTreeMap::new();
+
+    loop {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let key_start = pos;
+        while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+            pos += 1;
+        }
+        if pos == key_start {
+            return Err(format!(
+                "expected parameter name at byte {pos} in '{full_expr}'"
+            ));
+        }
+        let key = &inner[key_start..pos];
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() || bytes[pos] != b'=' {
+            return Err(format!(
+                "expected '=' after parameter '{key}' in '{full_expr}'"
+            ));
+        }
+        pos += 1;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return Err(format!(
+                "missing value for parameter '{key}' in '{full_expr}'"
+            ));
+        }
+
+        if key == "do" {
+            let do_raw = inner[pos..].trim();
+            let action = if do_raw == "list()" {
+                ForEachAction::List
+            } else {
+                match parse_pythonic_decision(do_raw)? {
+                    ParsedPythonicDecision::Call(c) => {
+                        if c.name == "for_each" || c.name == "list" {
+                            return Err(format!(
+                                "for_each do=... cannot invoke '{}' in '{full_expr}'",
+                                c.name
+                            ));
+                        }
+                        ForEachAction::Call {
+                            plugin: c.name,
+                            args: c.args,
+                        }
+                    }
+                    _ => {
+                        return Err(format!(
+                            "for_each do=... must be list() or <plugin>(...) in '{full_expr}'"
+                        ))
+                    }
+                }
+            };
+
+            let source = kv
+                .remove("source")
+                .ok_or_else(|| format!("missing 'source' in '{full_expr}'"))?;
+            let field = kv
+                .remove("field")
+                .ok_or_else(|| format!("missing 'field' in '{full_expr}'"))?;
+            let op_s = kv
+                .remove("op")
+                .ok_or_else(|| format!("missing 'op' in '{full_expr}'"))?;
+            let val = kv
+                .remove("val")
+                .ok_or_else(|| format!("missing 'val' in '{full_expr}'"))?;
+            if let Some((extra_k, _)) = kv.into_iter().next() {
+                return Err(format!(
+                    "unknown parameter '{extra_k}' in for_each '{full_expr}'"
+                ));
+            }
+            let op = FilterOp::from_str_name(&op_s)?;
+            return Ok(ParsedPythonicDecision::ForEach {
+                source,
+                field,
+                op,
+                val,
+                action,
+            });
+        }
+
+        if bytes[pos] != b'"' {
+            return Err(format!(
+                "expected quoted string for '{key}' in for_each '{full_expr}'"
+            ));
+        }
+        let (s_val, next_pos) = parse_quoted_str(inner, pos)?;
+        if kv.insert(key.to_string(), s_val).is_some() {
+            return Err(format!("duplicate parameter '{key}' in '{full_expr}'"));
+        }
+        pos = next_pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos < bytes.len() && bytes[pos] == b',' {
+            pos += 1;
+        } else {
+            return Err(format!(
+                "expected ',' and trailing 'do=...' after '{key}' in '{full_expr}'"
+            ));
+        }
+    }
+}
+
+/// Parse a Pythonic keyword tool call (`kill_process(pid=4242, signal="SIGTERM")`), `for_each(...)`, or `reply()`.
 pub fn parse_pythonic_decision(input: &str) -> Result<ParsedPythonicDecision, String> {
     let s = input.trim();
     if s.is_empty() {
@@ -2017,6 +2208,9 @@ pub fn parse_pythonic_decision(input: &str) -> Result<ParsedPythonicDecision, St
             return Err("reply() takes no arguments".to_string());
         }
         return Ok(ParsedPythonicDecision::Reply);
+    }
+    if name == "for_each" {
+        return parse_pythonic_foreach(inner, s);
     }
     if inner.is_empty() {
         return Ok(ParsedPythonicDecision::Call(PluginCall {
@@ -2243,6 +2437,56 @@ where
             let tool = SysAdminTool::from_plugin_call(&call, ext)?;
             Ok(AgentDecision::Tool { tool })
         }
+        ParsedPythonicDecision::ForEach {
+            source,
+            field,
+            op,
+            val,
+            action,
+        } => {
+            let safety = match &action {
+                ForEachAction::List => ToolSafetyClass::ReadOnly,
+                ForEachAction::Call { plugin, args } => {
+                    if let Some(bind) = builtin_core_bind(plugin) {
+                        let sample_val = match bind.source.as_str() {
+                            "processes" => PluginValue::Int(100),
+                            "services" => PluginValue::Str("svc".to_string()),
+                            "packages" => PluginValue::Str("curl".to_string()),
+                            "net_interfaces" => PluginValue::Str("eth0".to_string()),
+                            "ble_bonds" => PluginValue::Str("AA:BB:CC:11:22:33".to_string()),
+                            "scripts" => PluginValue::Str("healthcheck".to_string()),
+                            _ => PluginValue::Str("item".to_string()),
+                        };
+                        let mut full = args.clone();
+                        full.insert(bind.param, sample_val);
+                        SysAdminTool::from_plugin_call(
+                            &PluginCall {
+                                name: plugin.clone(),
+                                args: full,
+                            },
+                            None,
+                        )?
+                        .safety_class()
+                    } else {
+                        external_safety(plugin).ok_or_else(|| {
+                            format!("unknown or unregistered plugin '{plugin}' in for_each")
+                        })?
+                    }
+                }
+            };
+            let spec = ForEachSpec {
+                source,
+                field,
+                op,
+                val,
+                action,
+                safety,
+            };
+            spec.validate().map_err(|e| e.to_string())?;
+            Ok(AgentDecision::Tool {
+                tool: SysAdminTool::ForEach(spec),
+            })
+        }
     }
 }
 
@@ -2269,6 +2513,8 @@ pub(crate) fn validate_invoke_plugin_variant(
     if plugin.is_empty()
         || plugin.len() > 32
         || plugin == "reply"
+        || plugin == "for_each"
+        || plugin == "list"
         || !plugin.as_bytes()[0].is_ascii_lowercase()
         || !plugin
             .bytes()

@@ -54,7 +54,11 @@ def prepare_agent_step_prompt(
         return None
     target_str = str(rec["target"]).strip()
     keep_name = rec.get("chosen_tool")
-    if target_str != "reply()" and "(" in target_str:
+    if (
+        target_str != "reply()"
+        and not target_str.startswith("for_each(")
+        and "(" in target_str
+    ):
         keep_name = target_str.split("(", 1)[0].strip()
 
     r_rst = env.call(
@@ -71,6 +75,7 @@ def prepare_agent_step_prompt(
         "op": "format_step",
         "history": rec["history"],
         "keep_tool": keep_name,
+        "keep_tools": rec.get("required_tools") or [],
     }
     if shuffle_seed is not None:
         payload["shuffle_seed"] = shuffle_seed
@@ -88,8 +93,12 @@ def prepare_agent_step_prompt(
         prompt_ids = sys_ids + suf_ids[-keep:]
 
     cands = [c["spec"] for c in fmt["candidates"]]
-    if target_str != "reply()" and keep_name not in {c["name"] for c in cands}:
+    cand_names = {c["name"] for c in cands}
+    if target_str != "reply()" and keep_name and keep_name not in cand_names:
         return None
+    for req_t in rec.get("required_tools") or []:
+        if req_t not in cand_names:
+            return None
     return prompt_ids, cands, target_str
 
 
@@ -103,7 +112,7 @@ def evaluate_constrained_agent_accuracy(
     *,
     max_cases: int = 360,
     batch_size: int = 24,
-    max_new_tokens: int = 28,
+    max_new_tokens: int = 40,
 ) -> tuple[float, float, float]:
     """Evaluate runtime-exact `SchemaDfa`-constrained greedy accuracy, tool-name accuracy, and
     mean `SchemaDfa`-masked step-0 entropy $H_0$ (in nats) across held-out validation records."""
@@ -291,7 +300,7 @@ def run_grpo_training(
     grpo_steps: int = 250,
     prompts_per_step: int = 12,
     group_size: int = 8,
-    max_new_tokens: int = 24,
+    max_new_tokens: int = 36,
     temperature: float = 1.0,
     lr: float = 2.0e-6,
     atomic_emb_lr: float = 6.0e-6,
@@ -343,7 +352,17 @@ def run_grpo_training(
         if r.get("kind") != "agent_step":
             continue
         agent_pool.append(r)
-        if r.get("bucket") in ("react_multistep", "sibling_contrast", "multiturn", "adversarial", "ext_linux"):
+        if r.get("bucket") in (
+            "for_each_iter",
+            "conditional_react",
+            "react_multistep",
+            "sibling_contrast",
+            "multiturn",
+            "adversarial",
+            "ext_linux",
+            "toolace_react",
+            "apigen_multicall",
+        ):
             agent_pool.append(r)
     rng.shuffle(agent_pool)
 

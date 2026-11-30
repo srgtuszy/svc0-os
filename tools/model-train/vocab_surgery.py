@@ -82,11 +82,29 @@ ATOMIC_SVC0_TOKENS: tuple[str, ...] = (
     'ble_gatt_write(bdaddr="',
     "ble_configure_gatt_server(enabled=",
     'run_script(script="',
+    # Declarative `for_each(...)` structural combinator tokens (literals remain native BPE!)
+    'for_each(source="',
+    '", field="',
+    '", op="',
+    '", val="',
+    '", do=',
+    "list())",
+    'kill_process(signal="',
+    'control_service(action="',
+    "set_link_state(up=",
+    "remove_package())",
+    "ble_unpair_device())",
+    "read_service_logs())",
+    "ble_gatt_inspect())",
+    "run_script())",
     # Pure structural delimiters & boolean closers
     '")',
+    '"))',
     '", ',
     '=true)',
+    '=true))',
     '=false)',
+    '=false))',
 )
 
 _ASCII_ALLOWED_RE = re.compile(r"^[\u2581\x09\x0a\x0d\x20-\x7e]+$")

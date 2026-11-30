@@ -60,16 +60,16 @@ flowchart BT
 
 | Crate | Path | Responsibility | `unsafe` Policy |
 | :--- | :--- | :--- | :--- |
-| `abi-contract` | `crates/abi-contract` | `SysAdminTool`, `PluginSpec`, `PluginHost`, `ToolSafetyClass`, `StateSnapshot`, traits, Pythonic call parser | Safe (no `unsafe`) |
+| `abi-contract` | `crates/abi-contract` | `SysAdminTool`, `ForEachSpec`, `PluginSpec`, `PluginHost`, `ToolSafetyClass`, `StateSnapshot`, traits, Pythonic parser | Safe (no `unsafe`) |
 | `gguf-engine` | `crates/gguf-engine` | Zero-allocation GGUF reader, SIMD `Q4_0`/`Q8_0`/`BF16` kernels (AVX2 + NEON `sdot`), Gemma 3 and Gemma 4 engines | Audited (`// SAFETY:`) |
-| `plugin-registry` | `crates/plugin-registry` | 44 compiled-in Core Plugins, `.plugin` manifest parser, `TopKPluginRetriever` (BM25 + continuity) | `#![forbid(unsafe_code)]` |
+| `plugin-registry` | `crates/plugin-registry` | 44 compiled-in Core Plugins, `.plugin` manifest parser, iterable bindings, `TopKPluginRetriever` (BM25 + continuity) | `#![forbid(unsafe_code)]` |
 | `pkg-manager` | `crates/pkg-manager` | Pure-Rust Alpine APK v2 HTTP/1.1 client, RSA/SHA-1/SHA-256 verification, `pkgdb.json`, `svc0-apk-pack` | `#![forbid(unsafe_code)]` |
 | `svc-supervisor` | `crates/svc-supervisor` | Single `execve_verified` boundary, `cgroup v2` isolation, 64 KiB log rings, one-shot `run_plugin_binary` | Audited (`// SAFETY:`) |
 | `syscall-tools` | `crates/syscall-tools` | Pure-Rust DHCPv4, `rtnetlink`, `procfs`, `statvfs`, managed files, RPi 5 `gpio_v2`, `i2c-dev`, BLE 5.0, benchmarks | Audited (`// SAFETY:`) |
 | `llm-harness` | `crates/llm-harness` | Lazy-`mmap` Gemma 3/Gemma 4 backends, embedded GGUF tokenizer, Pythonic `SchemaDfa` + 32-entry cache | Audited (`// SAFETY:`) |
-| `kernel-reflex` | `crates/kernel-reflex` | `epoll` monitor (`/dev/kmsg`, uevent, PSI), `/dev/watchdog` driver, 3-tier safety gate, rollback controller | Audited (`// SAFETY:`) |
-| `script-engine` | `crates/script-engine` | `.svc0` lexer/parser, `${var}` expander, `.svc0.lock.json` compiler, LIFO rollback, reactive `@trigger` scheduler | `#![forbid(unsafe_code)]` |
-| `console-io` | `crates/console-io` | Streaming ReAct REPL, Tier-0 `!` parser (`tier0.rs`), UART (`ttyS0`/`ttyAMA10`), `sunset` Ed25519 SSH2 | Audited (`// SAFETY:`) |
+| `kernel-reflex` | `crates/kernel-reflex` | `epoll` monitor (`/dev/kmsg`, uevent, PSI), `/dev/watchdog` driver, 3-tier safety gate, batch LIFO rollback | Audited (`// SAFETY:`) |
+| `script-engine` | `crates/script-engine` | `.svc0` lexer/parser, `${var}` expander, `!each` runner, `.svc0.lock.json` compiler, LIFO rollback, `@trigger` scheduler | `#![forbid(unsafe_code)]` |
+| `console-io` | `crates/console-io` | Streaming 6-step ReAct REPL, `[y/N]` continuation, Tier-0 `!` parser (`tier0.rs`), UART, `sunset` Ed25519 SSH2 | Audited (`// SAFETY:`) |
 | `pid1-init` | `crates/pid1-init` | `/init` binary: VFS/ext4/OverlayFS mounts, `seccomp` worker fork, `CompositeSyscallExecutor`, boot provisioners | Audited (`// SAFETY:`) |
 
 ## 4. Subsystem File Map
@@ -77,6 +77,7 @@ flowchart BT
 Use this map to find the exact source file for each subsystem:
 
 - **PID 1 Boot and Wiring**: `crates/pid1-init/src/main.rs`, `mounts.rs`, `signals.rs`, `executor.rs`, `chaos.rs`
+- **Resource Iterator Combinator**: `crates/abi-contract/src/iterator.rs` (`ForEachSpec`, `FilterOp`, `IterableSourceSpec`, `IterableBindSpec`)
 - **Kernel `seccomp` Filter**: `crates/pid1-init/src/seccomp.rs` (7-instruction BPF blocking `SYS_execve` and `SYS_execveat` with `EPERM`)
 - **Lazy LLM Worker Process**: `crates/pid1-init/src/llm_lazy.rs` (`oom_score_adj = 500`, 2-core `SCHED_IDLE`, unload/reload IPC)
 - **GGUF Inference Kernels**: `crates/gguf-engine/src/gemma3.rs`, `gemma4.rs`, `gguf.rs`, `simd.rs`, `ops.rs`, `pool.rs`
@@ -89,8 +90,8 @@ Use this map to find the exact source file for each subsystem:
 - **`.svc0` Scripting Engine**: `crates/script-engine/src/{ast,parser,interp,scheduler}.rs`
 - **Wi-Fi and BLE Provisioning**: `crates/pid1-init/src/wifi.rs`, `crates/pid1-init/src/ble.rs`, `crates/syscall-tools/src/ble/`
 - **Benchmark Harness**: `crates/syscall-tools/src/bench.rs`, `scripts/bench.py`
-- **Prompt Evaluation Harness**: `tests/prompt-eval/` (`svc0-prompt-eval`, `svc0-train-env`) and `tests/prompt-eval-py/` (9-slice ADK suite + `leak_guard.py`)
-- **Custom Edge Model Pipeline**: `tools/model-train/` (`vocab_surgery.py`, `pytorch_gemma3.py`, `build_dataset.py`, `dataset_lock.json`, `train_pipeline.py`, `grpo_trainer.py`)
+- **Prompt Evaluation Harness**: `tests/prompt-eval/` (`svc0-prompt-eval`, `svc0-train-env`) and `tests/prompt-eval-py/` (10-slice ADK suite + `leak_guard.py`)
+- **Custom Edge Model Pipeline**: `tools/model-train/` (`vocab_surgery.py`, `author_svc0_seeds.py`, `build_dataset.py`, `dataset_lock.json`, `train_pipeline.py`, `grpo_trainer.py`)
 
 ## 5. Security Boundaries and Protected Paths
 
@@ -108,8 +109,8 @@ When you add a tool, plugin parameter, or file operation, enforce all four bound
    - `/boot/wifi.conf`, `/boot/ble.conf`
 4. **Three-Tier Safety Gate (`ToolSafetyClass`)**:
    - `ReadOnly`: Run immediately.
-   - `Reversible`: Capture `StateSnapshot`, run mutation, run health probe, and roll back on failure or watchdog timeout.
-   - `Destructive`: Block `pid <= 1` unconditionally. Require `[y/N]` confirmation unless `!auto on` is active.
+   - `Reversible`: Capture `StateSnapshot` (including `StateSnapshot::Batch` for `for_each`), run mutation, run health probe, and roll back in LIFO order on failure.
+   - `Destructive`: Block `pid <= 1` unconditionally. Skip protected targets (`/init`, `gemma-worker`, `lo` down) during `for_each`, short-circuit `0`-match batches without prompting, and require `[y/N]` confirmation unless `!auto on` is active.
 
 ## 6. Keeping Tools, Plugins, DFA, and CLI in Sync
 
@@ -136,7 +137,7 @@ Run all Rust and QEMU tasks through `./scripts/podman-run.sh` (zero `sudo`).
 | Run KVM OS benchmark (`svc0`, `tiny`, `gemma4`) | `./scripts/podman-run.sh python3 ./scripts/bench.py --matrix --quiet` |
 | Run constrained `256 MiB` edge benchmark | `./scripts/podman-run.sh python3 ./scripts/bench.py --qemu x86_64 --profile svc0 --mem 256M --quiet` |
 | Run RPi 5 envelope benchmark | `./scripts/podman-run.sh just bench-rpi5-sim svc0 sd` |
-| Run 9-slice prompt evaluation | `./scripts/podman-run.sh just eval-prompts svc0` |
+| Run 10-slice prompt evaluation | `./scripts/podman-run.sh just eval-prompts svc0` |
 | Train `svc0` from cold-start lock | `./scripts/podman-run.sh just train-svc0` |
 
 Available stress suites under `tests/`: `console-stress`, `llm-stress`, `reflex-stress`, `syscall-stress`, `v02-e2e`, and `prompt-eval`.

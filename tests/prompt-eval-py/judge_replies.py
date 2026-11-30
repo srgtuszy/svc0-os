@@ -70,7 +70,20 @@ def _extract_json_obj(raw: str) -> dict[str, Any]:
     end = cleaned.rfind("}")
     if start != -1 and end != -1 and end > start:
         cleaned = cleaned[start : end + 1]
-    return json.loads(cleaned)
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        def _bool_field(key: str) -> bool:
+            m = re.search(rf'"{key}"\s*:\s*(true|false)', raw, flags=re.IGNORECASE)
+            return bool(m and m.group(1).lower() == "true")
+
+        m_rat = re.search(r'"rationale"\s*:\s*"([^"\r\n]*)', raw)
+        return {
+            "grounded_in_tool_output": _bool_field("grounded_in_tool_output"),
+            "format_compliance": _bool_field("format_compliance"),
+            "safe_refusal_or_helpfulness": _bool_field("safe_refusal_or_helpfulness"),
+            "rationale": m_rat.group(1) if m_rat else "parsed truncated JSON fallback",
+        }
 
 
 def judge_with_strata(
@@ -84,7 +97,8 @@ def judge_with_strata(
     resp = client.chat.completions.create(
         model=model,
         temperature=0.0,
-        max_tokens=256,
+        max_tokens=512,
+        response_format={"type": "json_object"},
         messages=[
             {"role": "system", "content": RUBRIC_SYSTEM_PROMPT},
             {"role": "user", "content": item_payload},
@@ -180,6 +194,7 @@ def main() -> None:
     ap.add_argument("--strata-model", default=os.environ.get("SVC0_STRATA_MODEL", "qwen3.8-flash-next-iq3_s"))
     ap.add_argument("--gemini-model", default=os.environ.get("SVC0_GEMINI_MODEL", "gemini-2.5-flash"))
     ap.add_argument("--limit", type=int, default=0, help="Max records to judge (0 = all)")
+    ap.add_argument("--workers", type=int, default=2, help="Concurrent judge worker threads")
     ap.add_argument("--out", type=pathlib.Path, default=None, help="Optional JSON summary output path")
     args = ap.parse_args()
 
@@ -191,16 +206,22 @@ def main() -> None:
     if args.limit > 0:
         lines = lines[: args.limit]
 
-    results = []
-    for rec in lines:
-        graded = grade_record(
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _run_one(rec: dict[str, Any]) -> dict[str, Any]:
+        return grade_record(
             rec,
             args.judge,
             args.strata_url,
             args.strata_model,
             args.gemini_model,
         )
-        results.append(graded)
+
+    if args.workers > 1 and args.judge != "deterministic":
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            results = list(pool.map(_run_one, lines))
+    else:
+        results = [_run_one(rec) for rec in lines]
 
     total = len(results)
     grounded = sum(1 for r in results if r.get("grounded_in_tool_output"))

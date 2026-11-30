@@ -4,7 +4,9 @@ use abi_contract::{
     BenchOptions, BenchScope, ChaosKind, CpuGovernor, PluginCall, PluginFilter, RebootMode,
     ServiceAction, SignalKind, SysAdminTool, MAX_PROCESS_ROWS,
 };
-use script_engine::{parse_ble_cli, parse_gpio_cli, parse_i2c_cli, parse_plugin_call_tokens};
+use script_engine::{
+    parse_ble_cli, parse_each_cli, parse_gpio_cli, parse_i2c_cli, parse_plugin_call_tokens,
+};
 
 /// Action requested by `!auto [on|off]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +152,7 @@ pub fn parse_tier0_command(line: &str) -> Option<Result<Tier0Command, String>> {
         "!gpio" => parse_gpio_cli(rest).map(Tier0Command::Tool),
         "!i2c" => parse_i2c_cli(rest).map(Tier0Command::Tool),
         "!ble" => parse_ble_cli(rest).map(Tier0Command::Tool),
+        "!each" => parse_each_cli(rest).map(Tier0Command::Tool),
         "!script" => parse_script_cli(rest).map(Tier0Command::Script),
         "!plugin" => parse_plugin_cli(rest).map(Tier0Command::Plugin),
         "!prove-noshell" => expect_no_args(cmd, rest, Tier0Command::ProveNoShell),
@@ -212,6 +215,8 @@ pub fn help_text() -> &'static str {
         "                                      Raspberry Pi 5 I2C sensor scan & register I/O\n",
         "  !ble [status|config|scan|adv|pair|unpair|gatt|read|write|serve] ...\n",
         "                                      BLE 5.0 IoT sensors, GATT, auth & raw AD packets\n",
+        "  !each <src> <field> <op> <val> <list|plugin> [k=v ...]\n",
+        "                                      Filter or apply bound plugin across OS resources\n",
         "  !script <list|show|check|run|compile|save-history|enable|disable|logs> ...\n",
         "                                      Run, compile, or schedule .svc0 IoT scripts\n",
         "  !plugin <list [--core|--pkg]|info <n>|enable <n>|disable <n>|reload|call <n> [k=v ...]>\n",
@@ -1479,5 +1484,56 @@ mod tests {
                 rest: "pool.ntp.org".into(),
             }))
         );
+    }
+
+    #[test]
+    fn parses_each_iterator_tier0_commands() {
+        use abi_contract::{FilterOp, ForEachAction, ToolSafetyClass};
+
+        assert!(help_text().contains("!each"));
+        let list_cmd = parse_tier0_command("!each processes name prefix svc list");
+        match list_cmd {
+            Some(Ok(Tier0Command::Tool(SysAdminTool::ForEach(spec)))) => {
+                assert_eq!(spec.source, "processes");
+                assert_eq!(spec.field, "name");
+                assert_eq!(spec.op, FilterOp::Prefix);
+                assert_eq!(spec.val, "svc");
+                assert_eq!(spec.action, ForEachAction::List);
+                assert_eq!(spec.safety, ToolSafetyClass::ReadOnly);
+            }
+            other => panic!("unexpected list !each result: {other:?}"),
+        }
+
+        let kill_cmd =
+            parse_tier0_command(r#"!each processes name suffix "-worker" kill_process signal=SIGTERM"#);
+        match kill_cmd {
+            Some(Ok(Tier0Command::Tool(SysAdminTool::ForEach(spec)))) => {
+                assert_eq!(spec.source, "processes");
+                assert_eq!(spec.op, FilterOp::Suffix);
+                assert_eq!(spec.val, "-worker");
+                assert_eq!(spec.action_name(), "kill_process");
+                assert_eq!(spec.safety, ToolSafetyClass::Destructive);
+            }
+            other => panic!("unexpected kill !each result: {other:?}"),
+        }
+
+        let svc_cmd = parse_tier0_command("!each services state eq crashed control_service action=restart");
+        match svc_cmd {
+            Some(Ok(Tier0Command::Tool(SysAdminTool::ForEach(spec)))) => {
+                assert_eq!(spec.source, "services");
+                assert_eq!(spec.safety, ToolSafetyClass::Reversible);
+            }
+            other => panic!("unexpected svc !each result: {other:?}"),
+        }
+
+        // Reject invalid field, recursive for_each, or bound parameter override
+        assert!(matches!(
+            parse_tier0_command("!each processes bogus eq foo list"),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_tier0_command("!each processes name eq foo kill_process pid=42 signal=SIGTERM"),
+            Some(Err(_))
+        ));
     }
 }

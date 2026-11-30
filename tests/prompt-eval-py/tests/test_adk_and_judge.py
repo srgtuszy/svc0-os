@@ -27,15 +27,15 @@ REPO_ROOT = PROJECT_DIR.parents[1]
 DATASETS_DIR = REPO_ROOT / "tests" / "prompt-eval" / "datasets"
 
 
-def test_all_9_golden_evalset_files_validate_under_google_adk() -> None:
+def test_all_10_golden_evalset_files_validate_under_google_adk() -> None:
     files = sorted(DATASETS_DIR.glob("*.evalset.json"))
-    assert len(files) == 9
+    assert len(files) == 10
     total_cases = 0
     for f in files:
         es = EvalSet.model_validate_json(f.read_text(encoding="utf-8"))
         assert len(es.eval_cases) > 0
         total_cases += len(es.eval_cases)
-    assert total_cases >= 250
+    assert total_cases >= 280
 
 
 def test_heldout_leak_guard_blocks_exact_and_near_duplicates() -> None:

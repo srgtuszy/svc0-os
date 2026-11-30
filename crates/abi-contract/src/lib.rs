@@ -11,7 +11,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub mod iterator;
 pub mod plugin;
+pub use iterator::*;
 pub use plugin::*;
 
 /// Hard ceiling on process rows returned to prevent LLM KV-cache prefill bloat.
@@ -423,6 +425,9 @@ pub enum SysAdminTool {
         args: BTreeMap<String, PluginValue>,
         safety: ToolSafetyClass,
     },
+    /// Filter an iterable OS or plugin collection and list or bind a tool across matched items.
+    #[schemars(skip)]
+    ForEach(ForEachSpec),
     /// Inspect BLE controller status (`hci0`), radio/security settings, active advertisements, and bonds.
     #[serde(deserialize_with = "deserialize_strict_unit")]
     BleStatus,
@@ -666,6 +671,7 @@ impl SysAdminTool {
             Self::BleGattWrite { .. } => "ble_gatt_write",
             Self::BleConfigureGattServer { .. } => "ble_configure_gatt_server",
             Self::InvokePlugin { .. } => "invoke_plugin",
+            Self::ForEach(_) => "for_each",
         }
     }
 
@@ -739,6 +745,7 @@ impl SysAdminTool {
             | Self::SystemReboot { .. } => ToolSafetyClass::Destructive,
 
             Self::InvokePlugin { safety, .. } => *safety,
+            Self::ForEach(spec) => spec.safety,
         }
     }
 
@@ -921,6 +928,7 @@ impl SysAdminTool {
             Self::InvokePlugin { plugin, args, .. } => {
                 plugin::validate_invoke_plugin_variant(plugin, args)
             }
+            Self::ForEach(spec) => spec.validate(),
             Self::BleConfigureAdapter { name, passkey, .. } => {
                 if let Some(n) = name {
                     if n.is_empty()
@@ -1756,6 +1764,11 @@ pub enum ToolOutput {
     BleDevices(Vec<BleDeviceSummary>),
     BleGattProfile(BleGattInspectReport),
     BleGattValue(BleGattReadData),
+    IterableItems {
+        source: String,
+        summary: String,
+        items: Vec<IterableItem>,
+    },
     Mutated { summary: String },
 }
 
@@ -1805,7 +1818,7 @@ impl ToolResult {
             Some(ToolOutput::Processes(rows)) => {
                 let top: Vec<String> = rows
                     .iter()
-                    .take(5)
+                    .take(MAX_PROCESS_ROWS)
                     .map(|p| format!("{}(pid={},{}KiB)", p.name, p.pid, p.rss_kib))
                     .collect();
                 format!("{} processes; top RSS: {}", rows.len(), top.join(", "))
@@ -2096,6 +2109,7 @@ impl ToolResult {
                     val.bdaddr, val.uuid, val.handle, val.value_hex, extra
                 )
             }
+            Some(ToolOutput::IterableItems { summary, .. }) => summary.clone(),
             Some(ToolOutput::Mutated { summary }) => summary.clone(),
             None => format!("{} succeeded", self.tool_name),
         }
@@ -2608,6 +2622,14 @@ impl fmt::Display for ToolResult {
                     writeln!(f, "  utf8: {txt:?}")?;
                 }
             }
+            Some(ToolOutput::IterableItems {
+                summary, items, ..
+            }) => {
+                writeln!(f, "  {summary}")?;
+                for item in items {
+                    writeln!(f, "    - {}", item.label)?;
+                }
+            }
             Some(ToolOutput::Mutated { summary }) => {
                 writeln!(f, "  {summary}")?;
             }
@@ -2832,6 +2854,9 @@ pub enum StateSnapshot {
     BleLocalGattTable {
         previous_json: String,
     },
+    Batch {
+        snapshots: Vec<StateSnapshot>,
+    },
 }
 
 /// Built-in fork-only fault injectors for live self-healing and resilience verification.
@@ -2926,6 +2951,41 @@ pub trait SyscallExecutor: Send + Sync {
     fn restore_snapshot(&self, snapshot: &StateSnapshot) -> Result<String, String>;
     fn health_probe(&self, snapshot: &StateSnapshot) -> Result<(), String>;
     fn describe_pid(&self, pid: u32) -> Option<ProcessSummary>;
+
+    /// Materialize items from a core or external `.plugin` iterable collection (`for_each`).
+    fn collect_iterable_items(&self, _source: &str) -> Result<Vec<IterableItem>, String> {
+        Err("iterable sources are not supported by this executor".to_string())
+    }
+
+    /// Bind one item's `id_val` into `plugin` for `source`, returning a validated [`SysAdminTool`].
+    fn bind_foreach_call(
+        &self,
+        source: &str,
+        plugin: &str,
+        unbound_args: &BTreeMap<String, PluginValue>,
+        id_val: PluginValue,
+    ) -> Result<SysAdminTool, String> {
+        let Some(bind) = builtin_core_bind(plugin) else {
+            return Err(format!(
+                "plugin '{plugin}' does not declare an iterable_bind for '{source}'"
+            ));
+        };
+        if bind.source != source {
+            return Err(format!(
+                "plugin '{plugin}' binds source '{}', not '{source}'",
+                bind.source
+            ));
+        }
+        let mut full_args = unbound_args.clone();
+        full_args.insert(bind.param, id_val);
+        SysAdminTool::from_plugin_call(
+            &PluginCall {
+                name: plugin.to_string(),
+                args: full_args,
+            },
+            None,
+        )
+    }
 }
 
 pub trait LlmConstrainedEngine: Send + Sync {

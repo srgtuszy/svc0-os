@@ -26,7 +26,7 @@ pub use scheduler::{
     spawn_script_scheduler, ScriptSchedulerHandle,
 };
 pub use tier0_exec::{
-    parse_ble_cli, parse_gpio_cli, parse_i2c_cli, parse_plugin_alias_args,
+    parse_ble_cli, parse_each_cli, parse_gpio_cli, parse_i2c_cli, parse_plugin_alias_args,
     parse_plugin_call_tokens, parse_plugin_kv_args, parse_script_tier0_line, ScriptTier0Action,
 };
 
@@ -1002,6 +1002,8 @@ Turn gpio 4 high now.
                 snapshot_files: Vec::new(),
                 probe_service: None,
             },
+            iterable_source: None,
+            iterable_bind: None,
         }
     }
 

@@ -29,6 +29,20 @@ Use `${name}` to insert `@param` or `@let` values:
 - The parser rejects `$(...)` command substitution at parse time.
 - Expansion strips `\0`, `\r`, and `\n` from variable values so arguments cannot inject extra lines.
 
+### Batch Resource Iteration (`!each` and `for_each`)
+
+Scripts support deterministic `!each` lines and plain-English batch steps without `/bin/sh` loops:
+
+```text
+@on-error rollback
+!each services state eq crashed control_service action=restart
+!each processes name prefix ${worker_prefix} list
+```
+
+- `!script compile` locks plain-English batch lines (`restart all crashed supervised services`) as typed `for_each` entries in `.svc0.lock.json`.
+- Under `@on-error rollback`, reversible `for_each` steps record `StateSnapshot::Batch` and unwind in LIFO order on failure.
+- Protected OS targets (`pid <= 1`, `/init`, `gemma-worker`, and `lo` down) stay excluded in every script mode.
+
 ## 2. Directives Reference
 
 ### Top-Level Directives

@@ -11,7 +11,23 @@ pub mod services;
 pub mod telemetry;
 pub mod tuning;
 
-use abi_contract::{ParamType, PluginExecSpec, PluginParamSpec, PluginSource, PluginSpec, ToolSafetyClass};
+use abi_contract::{
+    builtin_core_bind, builtin_iterable_source, IterableSourceSpec, ParamType, PluginExecSpec,
+    PluginParamSpec, PluginSource, PluginSpec, ToolSafetyClass,
+};
+
+fn core_iterable_source(plugin_name: &str) -> Option<IterableSourceSpec> {
+    let source_id = match plugin_name {
+        "list_processes" => "processes",
+        "list_services" => "services",
+        "list_installed_packages" => "packages",
+        "list_net_interfaces" => "net_interfaces",
+        "ble_status" => "ble_bonds",
+        "list_scripts" => "scripts",
+        _ => return None,
+    };
+    builtin_iterable_source(source_id)
+}
 
 /// Return all 44 built-in core `svc0-os` tool plugins as [`PluginSpec`]s.
 pub fn core_plugin_specs() -> Vec<PluginSpec> {
@@ -104,6 +120,8 @@ pub(crate) fn core_spec(
             category: category.to_string(),
         },
         exec: PluginExecSpec::CoreInProcess,
+        iterable_source: core_iterable_source(name),
+        iterable_bind: builtin_core_bind(name),
     }
 }
 

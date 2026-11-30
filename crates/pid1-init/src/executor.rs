@@ -429,6 +429,7 @@ impl CompositeSyscallExecutor {
                 args,
                 safety,
             } => Some(self.execute_invoke_plugin(plugin, args, *safety)),
+            SysAdminTool::ForEach(spec) => Some(abi_contract::execute_foreach_on_executor(self, spec)),
             _ => None,
         }
     }
@@ -538,6 +539,7 @@ impl SyscallExecutor for CompositeSyscallExecutor {
                     PluginExecSpec::CoreInProcess | PluginExecSpec::Script { .. } => Ok(None),
                 }
             }
+            SysAdminTool::ForEach(spec) => abi_contract::snapshot_foreach_on_executor(self, spec),
             _ => self.kernel.snapshot_before(tool),
         }
     }
@@ -596,6 +598,17 @@ impl SyscallExecutor for CompositeSyscallExecutor {
                         backed_up_files.len()
                     ),
                 })
+            }
+            StateSnapshot::Batch { snapshots } => {
+                let mut summaries = Vec::with_capacity(snapshots.len());
+                for snap in snapshots.iter().rev() {
+                    summaries.push(self.restore_snapshot(snap)?);
+                }
+                Ok(format!(
+                    "batch LIFO rollback ({}): {}",
+                    summaries.len(),
+                    summaries.join("; ")
+                ))
             }
             _ => self.kernel.restore_snapshot(snapshot),
         }
@@ -656,12 +669,185 @@ impl SyscallExecutor for CompositeSyscallExecutor {
                 }
                 Ok(())
             }
+            StateSnapshot::Batch { snapshots } => {
+                for snap in snapshots {
+                    self.health_probe(snap)?;
+                }
+                Ok(())
+            }
             _ => self.kernel.health_probe(snapshot),
         }
     }
 
     fn describe_pid(&self, pid: u32) -> Option<ProcessSummary> {
         self.kernel.describe_pid(pid)
+    }
+
+    fn collect_iterable_items(
+        &self,
+        source: &str,
+    ) -> Result<Vec<abi_contract::IterableItem>, String> {
+        use abi_contract::{IterableFieldKind, IterableItem, PluginFilter};
+
+        match source {
+            "processes" | "net_interfaces" | "ble_bonds" => {
+                self.kernel.collect_iterable_items(source)
+            }
+            "services" => {
+                let svcs = self.supervisor.list_services()?;
+                Ok(svcs
+                    .into_iter()
+                    .map(|s| IterableItem {
+                        id: s.name.clone(),
+                        id_is_int: false,
+                        label: format!("{}({},pid={:?},port={:?})", s.name, s.state, s.pid, s.port),
+                        fields: BTreeMap::from([
+                            ("binary".into(), PluginValue::Str(s.binary)),
+                            ("name".into(), PluginValue::Str(s.name)),
+                            ("port".into(), PluginValue::Uint(u64::from(s.port.unwrap_or(0)))),
+                            ("restart_count".into(), PluginValue::Uint(u64::from(s.restart_count))),
+                            ("state".into(), PluginValue::Str(s.state)),
+                        ]),
+                        protected_from_mutation: false,
+                    })
+                    .collect())
+            }
+            "packages" => {
+                let pkgs = self.pkg.list_installed()?;
+                Ok(pkgs
+                    .into_iter()
+                    .map(|p| {
+                        let prot = p.name == "musl";
+                        IterableItem {
+                            id: p.name.clone(),
+                            id_is_int: false,
+                            label: format!("{}-{}", p.name, p.version),
+                            fields: BTreeMap::from([
+                                ("installed_bytes".into(), PluginValue::Uint(p.installed_bytes)),
+                                ("name".into(), PluginValue::Str(p.name)),
+                                ("version".into(), PluginValue::Str(p.version)),
+                            ]),
+                            protected_from_mutation: prot,
+                        }
+                    })
+                    .collect())
+            }
+            "scripts" => {
+                let scripts = self.script_engine.list_scripts()?;
+                Ok(scripts
+                    .into_iter()
+                    .map(|sc| {
+                        let trig = sc.trigger.unwrap_or_else(|| "manual".to_string());
+                        IterableItem {
+                            id: sc.name.clone(),
+                            id_is_int: false,
+                            label: format!("{}(trigger={},enabled={})", sc.name, trig, sc.enabled),
+                            fields: BTreeMap::from([
+                                ("enabled".into(), PluginValue::Bool(sc.enabled)),
+                                ("name".into(), PluginValue::Str(sc.name)),
+                                ("trigger".into(), PluginValue::Str(trig)),
+                            ]),
+                            protected_from_mutation: false,
+                        }
+                    })
+                    .collect())
+            }
+            other => {
+                let provider = self
+                    .plugin_host
+                    .list_plugins(PluginFilter::All)
+                    .into_iter()
+                    .find(|p| {
+                        p.enabled
+                            && p.iterable_source
+                                .as_ref()
+                                .is_some_and(|src| src.source_id == other)
+                    })
+                    .ok_or_else(|| format!("unknown iterable source '{other}'"))?;
+                let src_spec = provider.iterable_source.clone().unwrap();
+                let out = self.execute_invoke_plugin(
+                    &provider.name,
+                    &BTreeMap::new(),
+                    ToolSafetyClass::ReadOnly,
+                )?;
+                let body = match out {
+                    ToolOutput::Plugin { body, .. } => body,
+                    _ => return Ok(Vec::new()),
+                };
+                let rows: Vec<serde_json::Value> = serde_json::from_str(body.trim())
+                    .map_err(|e| format!("iterable source '{other}' must emit JSON array: {e}"))?;
+                let mut items = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let Some(obj) = row.as_object() else {
+                        continue;
+                    };
+                    let mut fields = BTreeMap::new();
+                    for (fname, fkind) in &src_spec.fields {
+                        if let Some(jv) = obj.get(fname) {
+                            let pv = match fkind {
+                                IterableFieldKind::Str => jv
+                                    .as_str()
+                                    .map(|s| PluginValue::Str(s.to_string()))
+                                    .unwrap_or_else(|| PluginValue::Str(jv.to_string())),
+                                IterableFieldKind::Int => {
+                                    PluginValue::Int(jv.as_i64().unwrap_or(0))
+                                }
+                                IterableFieldKind::Bool => {
+                                    PluginValue::Bool(jv.as_bool().unwrap_or(false))
+                                }
+                            };
+                            fields.insert(fname.clone(), pv);
+                        }
+                    }
+                    let Some(id_pv) = fields.get(&src_spec.id_field) else {
+                        continue;
+                    };
+                    let (id_str, id_is_int) = match id_pv {
+                        PluginValue::Uint(u) => (u.to_string(), true),
+                        PluginValue::Int(n) => (n.to_string(), true),
+                        PluginValue::Str(s) => (s.clone(), false),
+                        PluginValue::Bool(b) => (b.to_string(), false),
+                        PluginValue::StrList(_) => continue,
+                    };
+                    items.push(IterableItem {
+                        label: format!("{}={}", src_spec.id_field, id_str),
+                        id: id_str,
+                        id_is_int,
+                        fields,
+                        protected_from_mutation: false,
+                    });
+                }
+                Ok(items)
+            }
+        }
+    }
+
+    fn bind_foreach_call(
+        &self,
+        source: &str,
+        plugin: &str,
+        unbound_args: &BTreeMap<String, PluginValue>,
+        id_val: PluginValue,
+    ) -> Result<SysAdminTool, String> {
+        let spec = self
+            .plugin_host
+            .get_plugin(plugin)
+            .ok_or_else(|| format!("unknown plugin '{plugin}' in for_each"))?;
+        let bind = spec.iterable_bind.as_ref().ok_or_else(|| {
+            format!("plugin '{plugin}' does not declare an iterable_bind")
+        })?;
+        if bind.source != source {
+            return Err(format!(
+                "plugin '{plugin}' binds source '{}', not '{source}'",
+                bind.source
+            ));
+        }
+        let mut full_args = unbound_args.clone();
+        full_args.insert(bind.param.clone(), id_val);
+        self.plugin_host.resolve_call(&PluginCall {
+            name: plugin.to_string(),
+            args: full_args,
+        })
     }
 }
 
@@ -1198,6 +1384,8 @@ mod tests {
                 snapshot_files: vec!["/etc/svc0/live.conf".into()],
                 probe_service: Some("missing-health-svc".into()),
             },
+            iterable_source: None,
+            iterable_bind: None,
         };
 
         let host = Arc::new(MockPluginHost::new(vec![spec]));
@@ -1290,6 +1478,8 @@ mod tests {
                 snapshot_files: vec!["/etc/svc0/kv.json".into()],
                 probe_service: None,
             },
+            iterable_source: None,
+            iterable_bind: None,
         };
 
         let kv_file_for_runner = kv_file.clone();

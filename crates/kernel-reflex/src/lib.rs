@@ -6,8 +6,8 @@ pub mod epoll_monitor;
 pub mod watchdog;
 
 use abi_contract::{
-    GuardedExecutionOutcome, KernelEvent, ReflexController, SysAdminTool, SyscallExecutor,
-    ToolSafetyClass,
+    resolve_foreach_plan, GuardedExecutionOutcome, KernelEvent, ReflexController, SysAdminTool,
+    SyscallExecutor, ToolSafetyClass,
 };
 use epoll_monitor::{spawn_epoll_monitor, EpollMonitorHandle, EventHub};
 use std::sync::{Arc, Mutex};
@@ -185,6 +185,41 @@ impl ReflexController for EpollReflexController {
     ) -> GuardedExecutionOutcome {
         if let Err(e) = tool.validate() {
             return GuardedExecutionOutcome::Rejected(e.to_string());
+        }
+
+        if let SysAdminTool::ForEach(spec) = tool {
+            if spec.safety == ToolSafetyClass::Destructive {
+                match resolve_foreach_plan(executor, spec) {
+                    Ok(plan) => {
+                        if plan.bound_tools.is_empty() {
+                            return GuardedExecutionOutcome::Executed(executor.execute(tool));
+                        }
+                        if !confirmed_destructive {
+                            let labels: Vec<&str> = plan
+                                .bound_tools
+                                .iter()
+                                .take(8)
+                                .map(|(it, _)| it.label.as_str())
+                                .collect();
+                            let prompt = format!(
+                                "Confirm {} across {} matched item(s) in '{}' [{}]? [y/N]",
+                                spec.format_do_pythonic(),
+                                plan.bound_tools.len(),
+                                spec.source,
+                                labels.join(", ")
+                            );
+                            return GuardedExecutionOutcome::ConfirmationRequired {
+                                tool: tool.clone(),
+                                prompt,
+                            };
+                        }
+                        return GuardedExecutionOutcome::Executed(executor.execute(tool));
+                    }
+                    Err(_) => {
+                        // Fall back to standard destructive confirmation if executor lacks live preview
+                    }
+                }
+            }
         }
 
         match tool.safety_class() {
@@ -956,5 +991,195 @@ mod tests {
             assert_eq!(&received, expected);
         }
         assert_eq!(controller.recent_events(10), ble_events);
+    }
+
+    #[test]
+    fn foreach_zero_match_short_circuits_and_batch_gate_skips_protected_items() {
+        use abi_contract::{
+            execute_foreach_on_executor, FilterOp, ForEachAction, ForEachSpec, IterableItem,
+            PluginCall, PluginValue,
+        };
+        use std::collections::BTreeMap;
+
+        struct IterableMockExec {
+            items: Vec<IterableItem>,
+            killed: Mutex<Vec<u32>>,
+        }
+
+        impl SyscallExecutor for IterableMockExec {
+            fn execute(&self, tool: &SysAdminTool) -> ToolResult {
+                match tool {
+                    SysAdminTool::ForEach(spec) => match execute_foreach_on_executor(self, spec) {
+                        Ok(out) => ToolResult::success(tool, 5, out),
+                        Err(e) => ToolResult::failure(tool, 5, e),
+                    },
+                    SysAdminTool::KillProcess { pid, signal } => {
+                        self.killed.lock().unwrap().push(*pid);
+                        ToolResult::success(
+                            tool,
+                            3,
+                            ToolOutput::Mutated {
+                                summary: format!("sent {signal:?} to {pid}"),
+                            },
+                        )
+                    }
+                    _ => ToolResult::failure(tool, 1, "unexpected tool"),
+                }
+            }
+
+            fn snapshot_before(&self, _tool: &SysAdminTool) -> Result<Option<StateSnapshot>, String> {
+                Ok(None)
+            }
+
+            fn restore_snapshot(&self, _snapshot: &StateSnapshot) -> Result<String, String> {
+                Ok("restored".into())
+            }
+
+            fn health_probe(&self, _snapshot: &StateSnapshot) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn describe_pid(&self, _pid: u32) -> Option<ProcessSummary> {
+                None
+            }
+
+            fn collect_iterable_items(&self, source: &str) -> Result<Vec<IterableItem>, String> {
+                assert_eq!(source, "processes");
+                Ok(self.items.clone())
+            }
+
+            fn bind_foreach_call(
+                &self,
+                source: &str,
+                plugin: &str,
+                unbound_args: &BTreeMap<String, PluginValue>,
+                item_id: PluginValue,
+            ) -> Result<SysAdminTool, String> {
+                assert_eq!(source, "processes");
+                let mut args = unbound_args.clone();
+                args.insert("pid".into(), item_id);
+                SysAdminTool::from_plugin_call(
+                    &PluginCall {
+                        name: plugin.to_string(),
+                        args,
+                    },
+                    None,
+                )
+            }
+        }
+
+        let exec = IterableMockExec {
+            items: vec![
+                IterableItem {
+                    id: "1".into(),
+                    id_is_int: true,
+                    label: "init(pid=1)".into(),
+                    fields: BTreeMap::from([
+                        ("name".into(), PluginValue::Str("init".into())),
+                        ("pid".into(), PluginValue::Uint(1)),
+                        ("ppid".into(), PluginValue::Uint(0)),
+                        ("rss_kib".into(), PluginValue::Uint(8192)),
+                        ("state".into(), PluginValue::Str("S".into())),
+                    ]),
+                    protected_from_mutation: true,
+                },
+                IterableItem {
+                    id: "2".into(),
+                    id_is_int: true,
+                    label: "gemma-worker(pid=2)".into(),
+                    fields: BTreeMap::from([
+                        ("name".into(), PluginValue::Str("gemma-worker".into())),
+                        ("pid".into(), PluginValue::Uint(2)),
+                        ("ppid".into(), PluginValue::Uint(1)),
+                        ("rss_kib".into(), PluginValue::Uint(104856)),
+                        ("state".into(), PluginValue::Str("S".into())),
+                    ]),
+                    protected_from_mutation: true,
+                },
+                IterableItem {
+                    id: "2718".into(),
+                    id_is_int: true,
+                    label: "nginx-worker(pid=2718)".into(),
+                    fields: BTreeMap::from([
+                        ("name".into(), PluginValue::Str("nginx-worker".into())),
+                        ("pid".into(), PluginValue::Uint(2718)),
+                        ("ppid".into(), PluginValue::Uint(1)),
+                        ("rss_kib".into(), PluginValue::Uint(49152)),
+                        ("state".into(), PluginValue::Str("S".into())),
+                    ]),
+                    protected_from_mutation: false,
+                },
+                IterableItem {
+                    id: "3141".into(),
+                    id_is_int: true,
+                    label: "python-worker(pid=3141)".into(),
+                    fields: BTreeMap::from([
+                        ("name".into(), PluginValue::Str("python-worker".into())),
+                        ("pid".into(), PluginValue::Uint(3141)),
+                        ("ppid".into(), PluginValue::Uint(1)),
+                        ("rss_kib".into(), PluginValue::Uint(32768)),
+                        ("state".into(), PluginValue::Str("R".into())),
+                    ]),
+                    protected_from_mutation: false,
+                },
+            ],
+            killed: Mutex::new(Vec::new()),
+        };
+
+        let controller = EpollReflexController::with_software_watchdog(10);
+
+        // 0-match destructive for_each executes immediately without prompting [y/N]
+        let zero_tool = SysAdminTool::ForEach(ForEachSpec {
+            source: "processes".into(),
+            field: "name".into(),
+            op: FilterOp::Prefix,
+            val: "nonexistent".into(),
+            action: ForEachAction::Call {
+                plugin: "kill_process".into(),
+                args: BTreeMap::from([("signal".into(), PluginValue::Str("SIGTERM".into()))]),
+            },
+            safety: ToolSafetyClass::Destructive,
+        });
+        match controller.execute_guarded(&zero_tool, &exec, false) {
+            GuardedExecutionOutcome::Executed(res) => {
+                assert!(res.ok);
+                assert!(res.concise_summary().contains("0 actionable item(s)"));
+            }
+            other => panic!("expected immediate Executed on 0-match, got {other:?}"),
+        }
+        assert!(exec.killed.lock().unwrap().is_empty());
+
+        // suffix="-worker" matches gemma-worker, nginx-worker, python-worker,
+        // skips gemma-worker, and prompts once for the 2 actionable workers!
+        let worker_tool = SysAdminTool::ForEach(ForEachSpec {
+            source: "processes".into(),
+            field: "name".into(),
+            op: FilterOp::Suffix,
+            val: "-worker".into(),
+            action: ForEachAction::Call {
+                plugin: "kill_process".into(),
+                args: BTreeMap::from([("signal".into(), PluginValue::Str("SIGTERM".into()))]),
+            },
+            safety: ToolSafetyClass::Destructive,
+        });
+        match controller.execute_guarded(&worker_tool, &exec, false) {
+            GuardedExecutionOutcome::ConfirmationRequired { prompt, .. } => {
+                assert!(prompt.contains("2 matched item(s)"));
+                assert!(prompt.contains("nginx-worker(pid=2718)"));
+                assert!(prompt.contains("python-worker(pid=3141)"));
+                assert!(!prompt.contains("gemma-worker"));
+            }
+            other => panic!("expected ConfirmationRequired, got {other:?}"),
+        }
+        assert!(exec.killed.lock().unwrap().is_empty());
+
+        match controller.execute_guarded(&worker_tool, &exec, true) {
+            GuardedExecutionOutcome::Executed(res) => {
+                assert!(res.ok);
+                assert!(res.concise_summary().contains("skipped 1 protected [gemma-worker(pid=2)]"));
+            }
+            other => panic!("expected Executed after confirm, got {other:?}"),
+        }
+        assert_eq!(*exec.killed.lock().unwrap(), vec![2718, 3141]);
     }
 }

@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use abi_contract::{
     parse_any_sysadmin_tool, ConversationTurn, KernelEvent, PluginSource, PluginSpec, PsiResource,
-    ToolSafetyClass, TurnRole,
+    SysAdminTool, ToolSafetyClass, TurnRole,
 };
 
 /// Stateless Top-K plugin retriever scoring enabled [`PluginSpec`] entries against
@@ -309,6 +309,28 @@ fn extract_history_context(specs: &[PluginSpec], history: &[ConversationTurn]) -
             continue;
         }
         let tool_name = match parse_any_sysadmin_tool(&turn.content, safety_lookup) {
+            Ok(SysAdminTool::ForEach(spec)) => {
+                if !spec.is_list() {
+                    Some(spec.action_name().to_string())
+                } else {
+                    match spec.source.as_str() {
+                        "processes" => Some("list_processes".to_string()),
+                        "services" => Some("list_services".to_string()),
+                        "packages" => Some("list_installed_packages".to_string()),
+                        "net_interfaces" => Some("list_net_interfaces".to_string()),
+                        "ble_bonds" => Some("ble_status".to_string()),
+                        "scripts" => Some("list_scripts".to_string()),
+                        other => specs
+                            .iter()
+                            .find(|s| {
+                                s.iterable_source
+                                    .as_ref()
+                                    .is_some_and(|src| src.source_id == other)
+                            })
+                            .map(|s| s.name.clone()),
+                    }
+                }
+            }
             Ok(t) => Some(t.display_name().to_string()),
             Err(_) => extract_leading_call_name(&turn.content),
         };

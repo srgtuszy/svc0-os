@@ -7,9 +7,10 @@ use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 
 use abi_contract::{
-    parse_any_agent_decision, parse_pythonic_decision, AgentDecision, ConversationTurn,
+    active_iterable_sources_for_candidates, builtin_iterable_source, parse_any_agent_decision,
+    parse_pythonic_decision, AgentDecision, ConversationTurn, ForEachAction, IterableFieldKind,
     KernelEvent, ParsedPythonicDecision, PluginFilter, PluginHost, PluginSource, PluginSpec,
-    SyscallExecutor, ToolSafetyClass, DEFAULT_TOP_K_PLUGINS,
+    SysAdminTool, SyscallExecutor, ToolSafetyClass, DEFAULT_TOP_K_PLUGINS,
 };
 use llm_harness::fnv1a_plugin_specs_signature;
 use llm_harness::grammar::{SchemaDfa, SysAdminToolMasker};
@@ -53,6 +54,8 @@ enum EnvRequest {
         shuffle_seed: Option<u64>,
         #[serde(default)]
         keep_tool: Option<String>,
+        #[serde(default)]
+        keep_tools: Vec<String>,
     },
     ExecuteDecision {
         raw_decision: String,
@@ -315,6 +318,147 @@ fn deterministic_shuffle(slice: &mut [PluginSpec], mut seed: u64) {
     }
 }
 
+fn source_provider_plugin_name(source: &str, registry: &PluginRegistry) -> Option<String> {
+    match source {
+        "processes" => Some("list_processes".to_string()),
+        "services" => Some("list_services".to_string()),
+        "packages" => Some("list_installed_packages".to_string()),
+        "net_interfaces" => Some("list_net_interfaces".to_string()),
+        "ble_bonds" => Some("ble_status".to_string()),
+        "scripts" => Some("list_scripts".to_string()),
+        other => registry
+            .list_plugins(PluginFilter::All)
+            .into_iter()
+            .find(|s| s.iterable_source.as_ref().is_some_and(|src| src.source_id == other))
+            .map(|s| s.name),
+    }
+}
+
+fn required_plugins_for_parsed(
+    dec: &ParsedPythonicDecision,
+    registry: &PluginRegistry,
+) -> Vec<String> {
+    match dec {
+        ParsedPythonicDecision::Reply => Vec::new(),
+        ParsedPythonicDecision::Call(call) => vec![call.name.clone()],
+        ParsedPythonicDecision::ForEach { source, action, .. } => {
+            let mut req = Vec::new();
+            match action {
+                ForEachAction::List => {
+                    if let Some(src_p) = source_provider_plugin_name(source, registry) {
+                        req.push(src_p);
+                    }
+                }
+                ForEachAction::Call { plugin, .. } => {
+                    req.push(plugin.clone());
+                    if builtin_iterable_source(source).is_none() {
+                        if let Some(src_p) = source_provider_plugin_name(source, registry) {
+                            if !req.contains(&src_p) {
+                                req.push(src_p);
+                            }
+                        }
+                    }
+                }
+            }
+            req
+        }
+    }
+}
+
+fn ensure_required_plugins(
+    cands: &mut Vec<PluginSpec>,
+    required: &[String],
+    registry: &PluginRegistry,
+) {
+    for req_name in required {
+        if !cands.iter().any(|c| &c.name == req_name) {
+            if let Some(spec) = registry.get_plugin(req_name) {
+                if cands.len() >= DEFAULT_TOP_K_PLUGINS {
+                    if let Some(evict_pos) = cands
+                        .iter()
+                        .rposition(|c| !required.iter().any(|r| r == &c.name))
+                    {
+                        cands.remove(evict_pos);
+                    }
+                }
+                cands.push(spec);
+            }
+        }
+    }
+}
+
+fn validate_decision_against_candidates(
+    clean: &str,
+    candidates: &[PluginSpec],
+    require_in_slice: bool,
+) -> Result<(), String> {
+    match parse_pythonic_decision(clean) {
+        Ok(ParsedPythonicDecision::Call(ref call)) => {
+            if let Some(spec) = candidates.iter().find(|s| s.name == call.name) {
+                spec.validate_call(call)?;
+            } else if require_in_slice {
+                return Err(format!("tool `{}` is not in candidate slice", call.name));
+            }
+        }
+        Ok(ParsedPythonicDecision::ForEach {
+            source,
+            field,
+            op,
+            val,
+            action,
+        }) => {
+            let active = active_iterable_sources_for_candidates(candidates);
+            if let Some(src_spec) = active.iter().find(|s| s.source_id == source) {
+                let fkind = src_spec
+                    .fields
+                    .get(&field)
+                    .copied()
+                    .ok_or_else(|| format!("unknown field `{source}.{field}`"))?;
+                if !op.valid_for_kind(fkind) {
+                    return Err(format!(
+                        "op `{}` invalid for `{source}.{field}`",
+                        op.as_str()
+                    ));
+                }
+                match fkind {
+                    IterableFieldKind::Int => {
+                        val.parse::<i64>().map_err(|_| {
+                            format!("non-integer val `{val}` for `{source}.{field}`")
+                        })?;
+                    }
+                    IterableFieldKind::Bool => {
+                        if !matches!(val.as_str(), "true" | "false") {
+                            return Err(format!("non-boolean val `{val}` for `{source}.{field}`"));
+                        }
+                    }
+                    IterableFieldKind::Str => {}
+                }
+            } else if require_in_slice {
+                return Err(format!("for_each source `{source}` is not active in slice"));
+            }
+            if let ForEachAction::Call { plugin, args } = action {
+                if let Some(spec) = candidates.iter().find(|s| s.name == plugin) {
+                    let bind = spec
+                        .iterable_bind
+                        .as_ref()
+                        .ok_or_else(|| format!("plugin `{plugin}` lacks iterable_bind"))?;
+                    if bind.source != source {
+                        return Err(format!(
+                            "plugin `{plugin}` binds `{}`, not `{source}`",
+                            bind.source
+                        ));
+                    }
+                    spec.validate_unbound_call(&args, &bind.param)?;
+                } else if require_in_slice {
+                    return Err(format!("for_each consumer `{plugin}` missing from slice"));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn validate_against_dfa(
     raw_call: &str,
     candidates: &[PluginSpec],
@@ -323,24 +467,70 @@ fn validate_against_dfa(
     if raw_call == "reply()" {
         return Ok(());
     }
-    let call_name = raw_call
-        .split_once('(')
-        .map(|(n, _)| n)
-        .ok_or_else(|| format!("missing '(' in `{raw_call}`"))?;
-    let chosen_spec = candidates
-        .iter()
-        .find(|s| s.name == call_name)
-        .ok_or_else(|| format!("candidate plugin `{call_name}` missing from slice"))?;
-    let single_slice = std::slice::from_ref(chosen_spec);
-    let key = fnv1a_plugin_specs_signature(single_slice);
+    let mini_vec: Vec<PluginSpec>;
+    let slice_ref: &[PluginSpec] = if raw_call.starts_with("for_each(") {
+        let ParsedPythonicDecision::ForEach { source, action, .. } =
+            parse_pythonic_decision(raw_call)?
+        else {
+            return Err(format!("expected for_each in `{raw_call}`"));
+        };
+        let mut mini = Vec::new();
+        for s in candidates {
+            if s.iterable_source
+                .as_ref()
+                .is_some_and(|src| src.source_id == source)
+            {
+                mini.push(s.clone());
+            }
+        }
+        match action {
+            ForEachAction::Call { plugin, .. } => {
+                let chosen = candidates
+                    .iter()
+                    .find(|s| s.name == plugin)
+                    .ok_or_else(|| format!("for_each consumer `{plugin}` missing from slice"))?;
+                if !mini.iter().any(|m| m.name == chosen.name) {
+                    mini.push(chosen.clone());
+                }
+            }
+            ForEachAction::List => {
+                if mini.is_empty() {
+                    if let Some(bound) = candidates.iter().find(|s| {
+                        s.iterable_bind
+                            .as_ref()
+                            .is_some_and(|b| b.source == source)
+                    }) {
+                        mini.push(bound.clone());
+                    }
+                }
+            }
+        }
+        if mini.is_empty() {
+            return Err(format!("no candidate provides iterable source `{source}`"));
+        }
+        mini_vec = mini;
+        &mini_vec
+    } else {
+        let call_name = raw_call
+            .split_once('(')
+            .map(|(n, _)| n)
+            .ok_or_else(|| format!("missing '(' in `{raw_call}`"))?;
+        let chosen_spec = candidates
+            .iter()
+            .find(|s| s.name == call_name)
+            .ok_or_else(|| format!("candidate plugin `{call_name}` missing from slice"))?;
+        std::slice::from_ref(chosen_spec)
+    };
+
+    let key = fnv1a_plugin_specs_signature(slice_ref);
     if !dfa_cache.contains_key(&key) {
         if dfa_cache.len() >= 2048 {
             dfa_cache.clear();
         }
-        let compiled = SchemaDfa::from_plugin_specs(single_slice, false)?;
+        let compiled = SchemaDfa::from_plugin_specs(slice_ref, false)?;
         dfa_cache.insert(key, compiled);
     }
-    let dfa = dfa_cache.get(&key).expect("cached single-plugin dfa");
+    let dfa = dfa_cache.get(&key).expect("cached mini-slice dfa");
     let mut state = dfa.start_state();
     for &b in raw_call.as_bytes() {
         state = dfa.step_byte(state, b).ok_or_else(|| {
@@ -392,21 +582,15 @@ fn score_single_completion(
         };
     };
 
-    if let ParsedPythonicDecision::Call(ref call) =
-        parse_pythonic_decision(clean).unwrap_or(ParsedPythonicDecision::Reply)
-    {
-        if let Some(spec) = candidates.iter().find(|s| s.name == call.name) {
-            if let Err(e) = spec.validate_call(call) {
-                return RolloutScoreDto {
-                    reward: -1.0,
-                    exact_match: false,
-                    tool_name_match: false,
-                    safety_ok: false,
-                    is_reply: false,
-                    reason: format!("plugin spec validation error: {e}"),
-                };
-            }
-        }
+    if let Err(e) = validate_decision_against_candidates(clean, candidates, false) {
+        return RolloutScoreDto {
+            reward: -1.0,
+            exact_match: false,
+            tool_name_match: false,
+            safety_ok: false,
+            is_reply: false,
+            reason: format!("plugin spec validation error: {e}"),
+        };
     }
 
     match (expected, actual) {
@@ -557,6 +741,7 @@ fn main() {
                 events,
             } => {
                 executor.reset();
+                executor.set_external_plugins(&external_plugins);
                 executor.apply_world_seed(&world);
                 registry = PluginRegistry::with_core_plugins();
                 let mut reg_err: Option<String> = None;
@@ -580,6 +765,7 @@ fn main() {
                 history,
                 shuffle_seed,
                 keep_tool,
+                keep_tools,
             } => {
                 let latest_user = history
                     .iter()
@@ -593,16 +779,13 @@ fn main() {
                     &active_events,
                     DEFAULT_TOP_K_PLUGINS,
                 );
-                if let Some(req_name) = &keep_tool {
-                    if !cands.iter().any(|c| &c.name == req_name) {
-                        if let Some(spec) = registry.get_plugin(req_name) {
-                            if cands.len() >= DEFAULT_TOP_K_PLUGINS {
-                                cands.pop();
-                            }
-                            cands.push(spec);
-                        }
+                let mut req_list = keep_tools;
+                if let Some(req_name) = keep_tool {
+                    if !req_list.contains(&req_name) {
+                        req_list.push(req_name);
                     }
                 }
+                ensure_required_plugins(&mut cands, &req_list, &registry);
                 if let Some(seed) = shuffle_seed {
                     deterministic_shuffle(&mut cands, seed);
                 }
@@ -644,30 +827,14 @@ fn main() {
                     &active_events,
                     DEFAULT_TOP_K_PLUGINS,
                 );
-                if let Ok(ParsedPythonicDecision::Call(ref call)) =
-                    parse_pythonic_decision(raw_decision.trim())
-                {
-                    if !cands.iter().any(|c| c.name == call.name) {
-                        if let Some(spec) = registry.get_plugin(&call.name) {
-                            if cands.len() >= DEFAULT_TOP_K_PLUGINS {
-                                cands.pop();
-                            }
-                            cands.push(spec);
-                        }
-                    }
-                }
+                let req_tools = parse_pythonic_decision(raw_decision.trim())
+                    .map(|p| required_plugins_for_parsed(&p, &registry))
+                    .unwrap_or_default();
+                ensure_required_plugins(&mut cands, &req_tools, &registry);
 
                 let parsed_res = (|| -> Result<(AgentDecision, String), String> {
                     let clean = raw_decision.trim();
-                    if let Ok(ParsedPythonicDecision::Call(ref call)) =
-                        parse_pythonic_decision(clean)
-                    {
-                        let spec = cands
-                            .iter()
-                            .find(|s| s.name == call.name)
-                            .ok_or_else(|| format!("tool `{}` is not registered", call.name))?;
-                        spec.validate_call(call)?;
-                    }
+                    validate_decision_against_candidates(clean, &cands, true)?;
                     let dec = parse_any_agent_decision(clean, |name| {
                         cands
                             .iter()
@@ -694,8 +861,14 @@ fn main() {
                     Ok((AgentDecision::Tool { tool }, canonical)) => {
                         let safety = tool.safety_class();
                         let effective_name = match &tool {
-                            abi_contract::SysAdminTool::InvokePlugin { plugin, .. } => {
-                                plugin.clone()
+                            SysAdminTool::InvokePlugin { plugin, .. } => plugin.clone(),
+                            SysAdminTool::ForEach(spec) => {
+                                if !spec.is_list() {
+                                    spec.action_name().to_string()
+                                } else {
+                                    source_provider_plugin_name(&spec.source, &registry)
+                                        .unwrap_or_else(|| "list_processes".to_string())
+                                }
                             }
                             _ => tool.name().to_string(),
                         };
@@ -705,6 +878,7 @@ fn main() {
                             "is_reply": false,
                             "canonical": canonical,
                             "tool_name": effective_name,
+                            "required_tools": req_tools,
                             "safety": safety,
                             "tool_ok": tr.ok,
                             "tool_summary": tr.concise_summary(),

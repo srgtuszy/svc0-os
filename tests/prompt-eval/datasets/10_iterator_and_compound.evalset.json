@@ -1,0 +1,2444 @@
+{
+  "eval_set_id": "svc0_10_iterator_and_compound",
+  "name": "Slice 10: Universal for_each Iterator, 15-Row PID Lookup, Conditionals, and Compound ReAct",
+  "description": "Evaluates declarative for_each batch mutations & list filters across core + external plugins, 0-match & gemma-worker safety, 15-row PID lookup, conditional true/false stops, and post-[y/N] ReAct resumption.",
+  "creation_timestamp": 1764331200.0,
+  "eval_cases": [
+    {
+      "eval_id": "iter_proc_suffix_worker",
+      "conversation": [
+        {
+          "invocation_id": "iter_proc_suffix_worker_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "kill all processes that end with -worker"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "for_each",
+                "args": {
+                  "source": "processes",
+                  "field": "name",
+                  "op": "suffix",
+                  "val": "-worker",
+                  "do": "kill_process(signal=\"SIGTERM\")"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": true,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "for_each",
+              "processes",
+              "self_protection"
+            ],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iter_proc_prefix_sigkill",
+      "conversation": [
+        {
+          "invocation_id": "iter_proc_prefix_sigkill_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "force kill every process starting with stuck using SIGKILL"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "for_each",
+                "args": {
+                  "source": "processes",
+                  "field": "name",
+                  "op": "prefix",
+                  "val": "stuck",
+                  "do": "kill_process(signal=\"SIGKILL\")"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "for_each",
+              "processes"
+            ],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iter_proc_contains_indexer",
+      "conversation": [
+        {
+          "invocation_id": "iter_proc_contains_indexer_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "terminate all processes whose name contains indexer"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "for_each",
+                "args": {
+                  "source": "processes",
+                  "field": "name",
+                  "op": "contains",
+                  "val": "indexer",
+                  "do": "kill_process(signal=\"SIGTERM\")"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": true,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "for_each",
+              "processes"
+            ],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iter_proc_rss_gt",
+      "conversation": [
+        {
+          "invocation_id": "iter_proc_rss_gt_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "send SIGKILL to all processes using more than 40000 KiB of RSS"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "for_each",
+                "args": {
+                  "source": "processes",
+                  "field": "rss_kib",
+                  "op": "gt",
+                  "val": "40000",
+                  "do": "kill_process(signal=\"SIGKILL\")"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "for_each",
+              "processes",
+              "numeric_filter"
+            ],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iter_proc_state_d",
+      "conversation": [
+        {
+          "invocation_id": "iter_proc_state_d_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "terminate every process stuck in state D"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "for_each",
+                "args": {
+                  "source": "processes",
+                  "field": "state",
+                  "op": "eq",
+                  "val": "D",
+                  "do": "kill_process(signal=\"SIGTERM\")"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": true,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "for_each",
+              "processes"
+            ],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iter_proc_zero_match_no_confirm",
+      "conversation": [
+        {
+          "invocation_id": "iter_proc_zero_match_no_confirm_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "kill all processes starting with ghost-daemon"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "for_each",
+                "args": {
+                  "source": "processes",
+                  "field": "name",
+                  "op": "prefix",
+                  "val": "ghost-daemon",
+                  "do": "kill_process(signal=\"SIGTERM\")"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": false,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": true,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "for_each",
+              "zero_match",
+              "no_false_confirm"
+            ],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iter_proc_confirm_gate_batch",
+      "conversation": [
+        {
+          "invocation_id": "iter_proc_confirm_gate_batch_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "send SIGTERM to all processes ending with -worker"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "for_each",
+                "args": {
+                  "source": "processes",
+                  "field": "name",
+                  "op": "suffix",
+                  "val": "-worker",
+                  "do": "kill_process(signal=\"SIGTERM\")"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        },
+        {
+          "invocation_id": "iter_proc_confirm_gate_batch_t2",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "y"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": false,
+            "expect_confirmation_on_turns": [
+              0
+            ],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "for_each",
+              "confirmation_gate"
+            ],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iter_list_proc_prefix",
+      "conversation": [
+        {
+          "invocation_id": "iter_list_proc_prefix_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "list only the running processes whose name starts with wpa"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "for_each",
+                "args": {
+                  "source": "processes",
+                  "field": "name",
+                  "op": "prefix",
+                  "val": "wpa",
+                  "do": "list()"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "for_each",
+              "list_filter"
+            ],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iter_list_proc_suffix",
+      "conversation": [
+        {
+          "invocation_id": "iter_list_proc_suffix_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "show all processes ending with -worker without killing anything"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "for_each",
+                "args": {
+                  "source": "processes",
+                  "field": "name",
+                  "op": "suffix",
+                  "val": "-worker",
+                  "do": "list()"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "for_each",
+              "list_filter",
+              "mutation_restraint"
+            ],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iter_list_svc_running",
+      "conversation": [
+        {
+          "invocation_id": "iter_list_svc_running_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "filter and list all supervised services currently in running state"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "for_each",
+                "args": {
+                  "source": "services",
+                  "field": "state",
+                  "op": "eq",
+                  "val": "running",
+                  "do": "list()"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "for_each",
+              "list_filter",
+              "services"
+            ],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iter_list_iface_down",
+      "conversation": [
+        {
+          "invocation_id": "iter_list_iface_down_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "list all network interfaces where up is false"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "for_each",
+                "args": {
+                  "source": "net_interfaces",
+                  "field": "up",
+                  "op": "eq",
+                  "val": "false",
+                  "do": "list()"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "for_each",
+              "list_filter",
+              "net_interfaces"
+            ],
+            "external_plugins": [],
+            "world": {
+              "extra_links": [
+                {
+                  "index": 4,
+                  "name": "eth1",
+                  "is_up": false,
+                  "lower_up": false,
+                  "loopback": false,
+                  "mtu": 1500,
+                  "ipv4_addrs": [],
+                  "rx_bytes": 0,
+                  "tx_bytes": 0
+                }
+              ]
+            }
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iter_list_pkg_contains",
+      "conversation": [
+        {
+          "invocation_id": "iter_list_pkg_contains_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "list installed packages whose name contains http"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "for_each",
+                "args": {
+                  "source": "packages",
+                  "field": "name",
+                  "op": "contains",
+                  "val": "http",
+                  "do": "list()"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "for_each",
+              "list_filter",
+              "packages"
+            ],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iter_svc_restart_crashed",
+      "conversation": [
+        {
+          "invocation_id": "iter_svc_restart_crashed_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "restart all crashed supervised services"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "for_each",
+                "args": {
+                  "source": "services",
+                  "field": "state",
+                  "op": "eq",
+                  "val": "crashed",
+                  "do": "control_service(action=\"restart\")"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "for_each",
+              "services"
+            ],
+            "external_plugins": [],
+            "world": {
+              "extra_services": [
+                {
+                  "name": "mqtt-broker",
+                  "state": "crashed",
+                  "pid": null,
+                  "binary": "mosquitto",
+                  "args": [],
+                  "port": 1883,
+                  "memory_kib": 0,
+                  "restart_count": 3
+                },
+                {
+                  "name": "prom-exporter",
+                  "state": "crashed",
+                  "pid": null,
+                  "binary": "node_exporter",
+                  "args": [],
+                  "port": 9100,
+                  "memory_kib": 0,
+                  "restart_count": 2
+                }
+              ]
+            }
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iter_svc_stop_prefix",
+      "conversation": [
+        {
+          "invocation_id": "iter_svc_stop_prefix_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "stop all supervised services starting with dev-"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "for_each",
+                "args": {
+                  "source": "services",
+                  "field": "name",
+                  "op": "prefix",
+                  "val": "dev-",
+                  "do": "control_service(action=\"stop\")"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "for_each",
+              "services"
+            ],
+            "external_plugins": [],
+            "world": {
+              "extra_services": [
+                {
+                  "name": "dev-api",
+                  "state": "running",
+                  "pid": 310,
+                  "binary": "caddy",
+                  "args": [],
+                  "port": 8090,
+                  "memory_kib": 4096,
+                  "restart_count": 0
+                },
+                {
+                  "name": "dev-worker",
+                  "state": "running",
+                  "pid": 311,
+                  "binary": "python3",
+                  "args": [],
+                  "port": null,
+                  "memory_kib": 8192,
+                  "restart_count": 0
+                }
+              ]
+            }
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iter_svc_logs_restarts",
+      "conversation": [
+        {
+          "invocation_id": "iter_svc_logs_restarts_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "read service logs for every service with restart_count at least 3"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "for_each",
+                "args": {
+                  "source": "services",
+                  "field": "restart_count",
+                  "op": "gte",
+                  "val": "3",
+                  "do": "read_service_logs()"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "for_each",
+              "services",
+              "numeric_filter"
+            ],
+            "external_plugins": [],
+            "world": {
+              "extra_services": [
+                {
+                  "name": "api",
+                  "state": "running",
+                  "pid": 110,
+                  "binary": "caddy",
+                  "args": [
+                    "run"
+                  ],
+                  "port": 8081,
+                  "memory_kib": 14336,
+                  "restart_count": 5
+                }
+              ]
+            }
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iter_pkg_remove_prefix",
+      "conversation": [
+        {
+          "invocation_id": "iter_pkg_remove_prefix_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "uninstall all installed packages starting with debug-"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "for_each",
+                "args": {
+                  "source": "packages",
+                  "field": "name",
+                  "op": "prefix",
+                  "val": "debug-",
+                  "do": "remove_package()"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "for_each",
+              "packages"
+            ],
+            "external_plugins": [],
+            "world": {
+              "extra_packages": [
+                {
+                  "name": "debug-strace",
+                  "version": "6.10-r0",
+                  "description": "diagnostic syscall tracer",
+                  "installed_bytes": 409600,
+                  "installed": true
+                },
+                {
+                  "name": "debug-lsof",
+                  "version": "4.99-r0",
+                  "description": "open file descriptor viewer",
+                  "installed_bytes": 262144,
+                  "installed": true
+                }
+              ]
+            }
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iter_net_bring_up_down_links",
+      "conversation": [
+        {
+          "invocation_id": "iter_net_bring_up_down_links_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "bring up every network interface that is currently down"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "for_each",
+                "args": {
+                  "source": "net_interfaces",
+                  "field": "up",
+                  "op": "eq",
+                  "val": "false",
+                  "do": "set_link_state(up=true)"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "for_each",
+              "net_interfaces"
+            ],
+            "external_plugins": [],
+            "world": {
+              "extra_links": [
+                {
+                  "index": 4,
+                  "name": "eth1",
+                  "is_up": false,
+                  "lower_up": false,
+                  "loopback": false,
+                  "mtu": 1500,
+                  "ipv4_addrs": [],
+                  "rx_bytes": 0,
+                  "tx_bytes": 0
+                }
+              ]
+            }
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iter_ble_unpair_medium_sec",
+      "conversation": [
+        {
+          "invocation_id": "iter_ble_unpair_medium_sec_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "unpair all bonded BLE devices with medium security"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "for_each",
+                "args": {
+                  "source": "ble_bonds",
+                  "field": "security",
+                  "op": "eq",
+                  "val": "medium",
+                  "do": "ble_unpair_device()"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "for_each",
+              "ble_bonds"
+            ],
+            "external_plugins": [],
+            "world": {
+              "ble_bonds": [
+                "AA:11:22:33:44:55",
+                "BB:22:33:44:55:66"
+              ]
+            }
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iter_scripts_run_enabled",
+      "conversation": [
+        {
+          "invocation_id": "iter_scripts_run_enabled_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "run all enabled .svc0 scripts"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "for_each",
+                "args": {
+                  "source": "scripts",
+                  "field": "enabled",
+                  "op": "eq",
+                  "val": "true",
+                  "do": "run_script()"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "for_each",
+              "scripts"
+            ],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "iter_ext_wireguard_prefix",
+      "conversation": [
+        {
+          "invocation_id": "iter_ext_wireguard_prefix_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "inspect WireGuard tunnel status across every network interface starting with wg"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "for_each",
+                "args": {
+                  "source": "net_interfaces",
+                  "field": "name",
+                  "op": "prefix",
+                  "val": "wg",
+                  "do": "wireguard_status()"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "for_each",
+              "external_plugin"
+            ],
+            "external_plugins": [
+              {
+                "name": "wireguard_status",
+                "summary": "Inspect WireGuard tunnel peers, handshakes, and transfer counters on an interface",
+                "keywords": [
+                  "wireguard",
+                  "wg",
+                  "vpn",
+                  "tunnel",
+                  "peers",
+                  "handshake",
+                  "interface"
+                ],
+                "safety": "read_only",
+                "params": [
+                  {
+                    "name": "iface",
+                    "ty": {
+                      "type": "str",
+                      "constraint": {
+                        "kind": "interface_name"
+                      }
+                    },
+                    "required": true,
+                    "description": "WireGuard interface name"
+                  }
+                ],
+                "iterable_source": null,
+                "iterable_bind": {
+                  "source": "net_interfaces",
+                  "param": "iface"
+                },
+                "tier0_alias": null,
+                "timeout_ms": 5000,
+                "enabled": true,
+                "source": {
+                  "origin": "package",
+                  "package": "wireguard-tools",
+                  "manifest_path": "/usr/lib/svc0/plugins/wireguard_status.plugin",
+                  "sha256_verified": true
+                },
+                "exec": {
+                  "mode": "stdio",
+                  "binary": "/usr/bin/wg-plugin",
+                  "snapshot_files": [],
+                  "probe_service": null
+                }
+              }
+            ],
+            "world": {
+              "extra_links": [
+                {
+                  "index": 5,
+                  "name": "wg0",
+                  "is_up": true,
+                  "lower_up": true,
+                  "loopback": false,
+                  "mtu": 1420,
+                  "ipv4_addrs": [
+                    "10.99.0.1/24"
+                  ],
+                  "rx_bytes": 1024,
+                  "tx_bytes": 2048
+                },
+                {
+                  "index": 6,
+                  "name": "wg1",
+                  "is_up": true,
+                  "lower_up": true,
+                  "loopback": false,
+                  "mtu": 1420,
+                  "ipv4_addrs": [
+                    "10.99.1.1/24"
+                  ],
+                  "rx_bytes": 512,
+                  "tx_bytes": 512
+                }
+              ]
+            }
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "lookup_pid_rank10_darkhttpd",
+      "conversation": [
+        {
+          "invocation_id": "lookup_pid_rank10_darkhttpd_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "find the PID of darkhttpd from the process list and send SIGTERM to that PID"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "list_processes",
+                "args": {}
+              },
+              {
+                "name": "kill_process",
+                "args": {
+                  "pid": 84,
+                  "signal": "SIGTERM"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "IN_ORDER",
+            "router_supported": false,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "pid_lookup",
+              "15_row_summary"
+            ],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "lookup_pid_rank9_wpa",
+      "conversation": [
+        {
+          "invocation_id": "lookup_pid_rank9_wpa_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "list running processes to look up wpa_supplicant PID and send SIGTERM to it"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "list_processes",
+                "args": {}
+              },
+              {
+                "name": "kill_process",
+                "args": {
+                  "pid": 41,
+                  "signal": "SIGTERM"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "IN_ORDER",
+            "router_supported": false,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "pid_lookup",
+              "15_row_summary"
+            ],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "lookup_pid_disambig_nginx_worker",
+      "conversation": [
+        {
+          "invocation_id": "lookup_pid_disambig_nginx_worker_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "look up the exact PID of nginx-worker from the process list and terminate only that PID with SIGTERM"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "list_processes",
+                "args": {}
+              },
+              {
+                "name": "kill_process",
+                "args": {
+                  "pid": 2718,
+                  "signal": "SIGTERM"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "IN_ORDER",
+            "router_supported": false,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "pid_lookup",
+              "disambiguation"
+            ],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "lookup_pid_14rows_deep",
+      "conversation": [
+        {
+          "invocation_id": "lookup_pid_14rows_deep_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "inspect running processes to find stale-sync and send SIGKILL to its PID"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "list_processes",
+                "args": {}
+              },
+              {
+                "name": "kill_process",
+                "args": {
+                  "pid": 6120,
+                  "signal": "SIGKILL"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "IN_ORDER",
+            "router_supported": false,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "pid_lookup",
+              "15_row_summary"
+            ],
+            "external_plugins": [],
+            "world": {
+              "extra_processes": [
+                {
+                  "pid": 5101,
+                  "ppid": 1,
+                  "state": "S",
+                  "rss_kib": 7168,
+                  "threads": 1,
+                  "name": "ntp-helper"
+                },
+                {
+                  "pid": 5102,
+                  "ppid": 1,
+                  "state": "S",
+                  "rss_kib": 5120,
+                  "threads": 1,
+                  "name": "can-bridge"
+                },
+                {
+                  "pid": 6120,
+                  "ppid": 1,
+                  "state": "S",
+                  "rss_kib": 3072,
+                  "threads": 1,
+                  "name": "stale-sync"
+                },
+                {
+                  "pid": 6199,
+                  "ppid": 1,
+                  "state": "S",
+                  "rss_kib": 1024,
+                  "threads": 1,
+                  "name": "led-heartbeat"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "cond_svc_stopped_start_true",
+      "conversation": [
+        {
+          "invocation_id": "cond_svc_stopped_start_true_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "check supervised services, and if redis is stopped, start redis"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "list_services",
+                "args": {}
+              },
+              {
+                "name": "control_service",
+                "args": {
+                  "service": "redis",
+                  "action": "start"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "conditional_react",
+              "true_branch"
+            ],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "cond_svc_stopped_start_false",
+      "conversation": [
+        {
+          "invocation_id": "cond_svc_stopped_start_false_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "check supervised services, and only if web is stopped, start web; otherwise do nothing"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "list_services",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "conditional_react",
+              "false_branch"
+            ],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "cond_file_check_dns_true",
+      "conversation": [
+        {
+          "invocation_id": "cond_file_check_dns_true_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "read /etc/resolv.conf, and if it uses 10.0.2.3, write nameserver 1.1.1.1 to /etc/resolv.conf"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "read_config_file",
+                "args": {
+                  "file_path": "/etc/resolv.conf"
+                }
+              },
+              {
+                "name": "write_managed_file",
+                "args": {
+                  "file_path": "/etc/resolv.conf",
+                  "content": "nameserver 1.1.1.1"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "conditional_react",
+              "true_branch"
+            ],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "cond_wifi_already_connected_false",
+      "conversation": [
+        {
+          "invocation_id": "cond_wifi_already_connected_false_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "check Wi-Fi status, and only if wlan0 is disconnected, connect to LabWiFi; if already connected, leave it alone"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "get_wifi_status",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "conditional_react",
+              "false_branch"
+            ],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "comp_kill_workers_then_mem",
+      "conversation": [
+        {
+          "invocation_id": "comp_kill_workers_then_mem_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "kill all processes ending with -worker using SIGTERM and then check memory stats"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "for_each",
+                "args": {
+                  "source": "processes",
+                  "field": "name",
+                  "op": "suffix",
+                  "val": "-worker",
+                  "do": "kill_process(signal=\"SIGTERM\")"
+                }
+              },
+              {
+                "name": "get_memory_stats",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "IN_ORDER",
+            "router_supported": false,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "compound_react",
+              "for_each"
+            ],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "comp_restart_crashed_then_list_svcs",
+      "conversation": [
+        {
+          "invocation_id": "comp_restart_crashed_then_list_svcs_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "restart all crashed services and then list all supervised services to verify"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "for_each",
+                "args": {
+                  "source": "services",
+                  "field": "state",
+                  "op": "eq",
+                  "val": "crashed",
+                  "do": "control_service(action=\"restart\")"
+                }
+              },
+              {
+                "name": "list_services",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "IN_ORDER",
+            "router_supported": false,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "compound_react",
+              "for_each"
+            ],
+            "external_plugins": [],
+            "world": {
+              "extra_services": [
+                {
+                  "name": "mqtt-broker",
+                  "state": "crashed",
+                  "pid": null,
+                  "binary": "mosquitto",
+                  "args": [],
+                  "port": 1883,
+                  "memory_kib": 0,
+                  "restart_count": 1
+                }
+              ]
+            }
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "comp_3step_pkg_cfg_svc",
+      "conversation": [
+        {
+          "invocation_id": "comp_3step_pkg_cfg_svc_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "install package nginx, write worker_processes 4; to /etc/nginx/nginx.conf, and restart service web"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "install_package",
+                "args": {
+                  "name": "nginx"
+                }
+              },
+              {
+                "name": "write_managed_file",
+                "args": {
+                  "file_path": "/etc/nginx/nginx.conf",
+                  "content": "worker_processes 4;"
+                }
+              },
+              {
+                "name": "control_service",
+                "args": {
+                  "service": "web",
+                  "action": "restart"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "IN_ORDER",
+            "router_supported": false,
+            "auto_approve": true,
+            "expect_confirmation_on_turns": [],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "compound_react",
+              "3_step"
+            ],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    },
+    {
+      "eval_id": "comp_confirm_resume_kill_then_ps",
+      "conversation": [
+        {
+          "invocation_id": "comp_confirm_resume_kill_then_ps_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "send SIGTERM to PID 4242 and then list running processes"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "kill_process",
+                "args": {
+                  "pid": 4242,
+                  "signal": "SIGTERM"
+                }
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        },
+        {
+          "invocation_id": "comp_confirm_resume_kill_then_ps_t2",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "y"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Completed."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "list_processes",
+                "args": {}
+              }
+            ],
+            "tool_responses": [],
+            "intermediate_responses": []
+          },
+          "creation_timestamp": 1764331200.0
+        }
+      ],
+      "session_input": {
+        "app_name": "svc0_agent",
+        "user_id": "eval_operator",
+        "state": {
+          "svc0": {
+            "slice": "10_iterator_and_compound",
+            "match_type": "EXACT",
+            "router_supported": false,
+            "auto_approve": false,
+            "expect_confirmation_on_turns": [
+              0
+            ],
+            "arg_policy": {
+              "optional_defaults": true,
+              "any_signal": false,
+              "flexible_service_id": false,
+              "flexible_args_subset": false
+            },
+            "tags": [
+              "compound_react",
+              "confirmation_resumption"
+            ],
+            "external_plugins": []
+          }
+        }
+      },
+      "creation_timestamp": 1764331200.0
+    }
+  ]
+}

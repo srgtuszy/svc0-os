@@ -6,8 +6,8 @@
 //! across a 262,144-token Gemma vocabulary.
 
 use abi_contract::{
-    AgentDecision, ParamType, PluginSpec, StringConstraint, SysAdminTool, FORBIDDEN_SHELL_BINARIES,
-    PROTECTED_FILE_PATHS,
+    active_iterable_sources_for_candidates, AgentDecision, FilterOp, IterableFieldKind, ParamType,
+    PluginSpec, StringConstraint, SysAdminTool, FORBIDDEN_SHELL_BINARIES, PROTECTED_FILE_PATHS,
 };
 use schemars::schema::{InstanceType, RootSchema, Schema, SchemaObject, SingleOrVec};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -474,22 +474,33 @@ impl NfaBuilder {
 
     fn add_printable_ascii(&mut self, from: usize, min_len: usize, max_len: usize) -> usize {
         let mut chars = Vec::with_capacity(93);
+        let mut non_space_chars = Vec::with_capacity(92);
         for b in 0x20u8..=0x7Eu8 {
             if b != b'"' && b != b'\\' {
                 chars.push(b);
+                if b != b' ' {
+                    non_space_chars.push(b);
+                }
             }
         }
+        let first_chars = if min_len >= 1 {
+            &non_space_chars
+        } else {
+            &chars
+        };
         let end = self.new_state();
         if max_len > 128 {
             let mut cur = from;
-            for _ in 0..min_len {
+            for idx in 0..min_len {
                 let nxt = self.new_state();
-                self.add_bytes(cur, &chars, nxt);
+                let cset = if idx == 0 { first_chars } else { &chars };
+                self.add_bytes(cur, cset, nxt);
                 cur = nxt;
             }
             self.add_eps(cur, end);
             let loop_st = self.new_state();
-            self.add_bytes(cur, &chars, loop_st);
+            let entry_cset = if min_len == 0 { first_chars } else { &chars };
+            self.add_bytes(cur, entry_cset, loop_st);
             self.add_bytes(loop_st, &chars, loop_st);
             self.add_eps(loop_st, end);
             return end;
@@ -502,7 +513,8 @@ impl NfaBuilder {
         let mut prev = from;
         for i in 1..=bounded_max {
             let next = self.new_state();
-            self.add_bytes(prev, &chars, next);
+            let cset = if i == 1 { first_chars } else { &chars };
+            self.add_bytes(prev, cset, next);
             if i >= min_len {
                 self.add_eps(next, end);
             }
@@ -1646,10 +1658,167 @@ impl SchemaDfa {
             nfa.add_eps(closed, accept);
         }
 
+        emit_pythonic_for_each(&mut nfa, start, accept, specs)?;
+
         let mut accept_set = BTreeSet::new();
         accept_set.insert(accept);
         Ok(Self::apply_global_exclusions(nfa.determinize(start, &accept_set)))
     }
+}
+
+fn emit_pythonic_for_each(
+    nfa: &mut NfaBuilder,
+    start: usize,
+    accept: usize,
+    specs: &[PluginSpec],
+) -> Result<(), String> {
+    let sources = active_iterable_sources_for_candidates(specs);
+    if sources.is_empty() {
+        return Ok(());
+    }
+
+    let fe_open = nfa.add_literal(start, "for_each(source=\"");
+    for src_spec in &sources {
+        let after_src = nfa.add_literal(fe_open, &format!("{}\",", src_spec.source_id));
+        let ws_f = nfa.add_opt_space(after_src);
+        let field_open = nfa.add_literal(ws_f, "field=\"");
+
+        let mut str_fields = Vec::new();
+        let mut int_fields = Vec::new();
+        let mut bool_fields = Vec::new();
+        for (fname, fkind) in &src_spec.fields {
+            match fkind {
+                IterableFieldKind::Str => str_fields.push(fname.as_str()),
+                IterableFieldKind::Int => int_fields.push(fname.as_str()),
+                IterableFieldKind::Bool => bool_fields.push(fname.as_str()),
+            }
+        }
+
+        let before_do = nfa.new_state();
+
+        if !str_fields.is_empty() {
+            let after_str_f = nfa.new_state();
+            for fname in str_fields {
+                let end_f = nfa.add_literal(field_open, &format!("{fname}\","));
+                nfa.add_eps(end_f, after_str_f);
+            }
+            let ws_op = nfa.add_opt_space(after_str_f);
+            let op_open = nfa.add_literal(ws_op, "op=\"");
+            let after_op = nfa.new_state();
+            for op in FilterOp::ops_for_kind(IterableFieldKind::Str) {
+                let end_op = nfa.add_literal(op_open, &format!("{}\",", op.as_str()));
+                nfa.add_eps(end_op, after_op);
+            }
+            let ws_v = nfa.add_opt_space(after_op);
+            let val_open = nfa.add_literal(ws_v, "val=\"");
+            let val_inner = nfa.add_printable_ascii(val_open, 1, 48);
+            let val_closed = nfa.add_literal(val_inner, "\"");
+            nfa.add_eps(val_closed, before_do);
+        }
+
+        if !int_fields.is_empty() {
+            let after_int_f = nfa.new_state();
+            for fname in int_fields {
+                let end_f = nfa.add_literal(field_open, &format!("{fname}\","));
+                nfa.add_eps(end_f, after_int_f);
+            }
+            let ws_op = nfa.add_opt_space(after_int_f);
+            let op_open = nfa.add_literal(ws_op, "op=\"");
+            let after_op = nfa.new_state();
+            for op in FilterOp::ops_for_kind(IterableFieldKind::Int) {
+                let end_op = nfa.add_literal(op_open, &format!("{}\",", op.as_str()));
+                nfa.add_eps(end_op, after_op);
+            }
+            let ws_v = nfa.add_opt_space(after_op);
+            let val_open = nfa.add_literal(ws_v, "val=\"");
+            let val_inner = nfa.add_int_range(val_open, -999_999, 999_999_999);
+            let val_closed = nfa.add_literal(val_inner, "\"");
+            nfa.add_eps(val_closed, before_do);
+        }
+
+        if !bool_fields.is_empty() {
+            let after_bool_f = nfa.new_state();
+            for fname in bool_fields {
+                let end_f = nfa.add_literal(field_open, &format!("{fname}\","));
+                nfa.add_eps(end_f, after_bool_f);
+            }
+            let ws_op = nfa.add_opt_space(after_bool_f);
+            let op_open = nfa.add_literal(ws_op, "op=\"");
+            let after_op = nfa.new_state();
+            for op in FilterOp::ops_for_kind(IterableFieldKind::Bool) {
+                let end_op = nfa.add_literal(op_open, &format!("{}\",", op.as_str()));
+                nfa.add_eps(end_op, after_op);
+            }
+            let ws_v = nfa.add_opt_space(after_op);
+            let val_open = nfa.add_literal(ws_v, "val=\"");
+            let val_bool = nfa.add_bool(val_open);
+            let val_closed = nfa.add_literal(val_bool, "\"");
+            nfa.add_eps(val_closed, before_do);
+        }
+
+        let comma_do = nfa.add_literal(before_do, ",");
+        let ws_do = nfa.add_opt_space(comma_do);
+        let do_start = nfa.add_literal(ws_do, "do=");
+
+        // 1. Read-only `do=list()` projection
+        let list_done = nfa.add_literal(do_start, "list())");
+        nfa.add_eps(list_done, accept);
+
+        // 2. Bound action calls `do=<consumer>(<unbound_params...>)`
+        for consumer in specs {
+            let Some(ref bind) = consumer.iterable_bind else {
+                continue;
+            };
+            if bind.source != src_spec.source_id {
+                continue;
+            }
+            let call_open = nfa.add_literal(do_start, &format!("{}(", consumer.name));
+            let mut cur_empty: Option<usize> = Some(call_open);
+            let mut cur_non_empty: Option<usize> = None;
+
+            for p in consumer.params.iter().filter(|p| p.name != bind.param) {
+                let mut next_empty: Option<usize> = None;
+                let joined_non_empty = nfa.new_state();
+
+                if let Some(ce) = cur_empty {
+                    let after_eq = nfa.add_literal(ce, &format!("{}=", p.name));
+                    let val_end = nfa.add_param_type(after_eq, &p.ty)?;
+                    nfa.add_eps(val_end, joined_non_empty);
+                    if !p.required {
+                        next_empty = Some(ce);
+                    }
+                }
+
+                if let Some(cne) = cur_non_empty {
+                    if !p.required {
+                        nfa.add_eps(cne, joined_non_empty);
+                    }
+                    let comma = nfa.add_literal(cne, ",");
+                    let after_ws = nfa.add_opt_space(comma);
+                    let after_eq = nfa.add_literal(after_ws, &format!("{}=", p.name));
+                    let val_end = nfa.add_param_type(after_eq, &p.ty)?;
+                    nfa.add_eps(val_end, joined_non_empty);
+                }
+
+                cur_empty = next_empty;
+                cur_non_empty = Some(joined_non_empty);
+            }
+
+            let before_inner_close = nfa.new_state();
+            if let Some(ce) = cur_empty {
+                nfa.add_eps(ce, before_inner_close);
+            }
+            if let Some(cne) = cur_non_empty {
+                nfa.add_eps(cne, before_inner_close);
+            }
+            let closed_both = nfa.add_literal(before_inner_close, "))");
+            nfa.add_eps(closed_both, accept);
+        }
+    }
+    Ok(())
+}
+
+impl SchemaDfa {
 
     /// Return `true` iff every reachable DFA state has a valid path to an accepting state.
     pub fn is_dead_state_free(&self) -> bool {
@@ -3422,6 +3591,8 @@ mod tests {
                 category: "test".to_string(),
             },
             exec: abi_contract::PluginExecSpec::CoreInProcess,
+            iterable_source: None,
+            iterable_bind: None,
         }
     }
 
@@ -3576,6 +3747,8 @@ mod tests {
                 snapshot_files: vec![],
                 probe_service: None,
             },
+            iterable_source: None,
+            iterable_bind: None,
         };
 
         let specs = [get_mem, gpio_read, kill_proc, upsert_svc, write_file, kv_put];

@@ -5,15 +5,16 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use abi_contract::{
+    builtin_core_bind, execute_foreach_on_executor, snapshot_foreach_on_executor,
     BleAdapterStatus, BleAddrType, BleBondSummary, BleDeviceSummary, BleGattCharSummary,
     BleGattInspectReport, BleGattReadData, BleGattServiceSummary, BleIoCapability, BleScMode,
-    BleSecurityLevel, BleSensorTelemetry, MAX_BLE_SCAN_ROWS,
-    ChaosKind, CommandExecOutput, DiskStats, GpioChipSummary, GpioLineValue, HardwareTelemetry,
-    I2cRegData, I2cScanReport, KmsgEntry, ManagedFileContent, MemoryStats, NetInterfaceInfo,
-    NoShellProof, PackageSummary, ProcessSummary, PsiMetricWindow, PsiReport, RebootMode,
+    BleSecurityLevel, BleSensorTelemetry, ChaosKind, CommandExecOutput, DiskStats,
+    GpioChipSummary, GpioLineValue, HardwareTelemetry, I2cRegData, I2cScanReport, IterableItem,
+    KmsgEntry, ManagedFileContent, MemoryStats, NetInterfaceInfo, NoShellProof, PackageSummary,
+    PluginCall, PluginSpec, PluginValue, ProcessSummary, PsiMetricWindow, PsiReport, RebootMode,
     ScriptRunReport, ScriptSummary, ServiceAction, ServiceLogOutput, ServiceSummary, StateSnapshot,
     SysAdminTool, SyscallExecutor, SystemControl, ToolOutput, ToolResult, ToolSafetyClass,
-    WifiNetworkInfo, WifiStatusInfo, MAX_PROCESS_ROWS,
+    WifiNetworkInfo, WifiStatusInfo, MAX_BLE_SCAN_ROWS, MAX_PROCESS_ROWS,
 };
 
 #[derive(Debug, Clone)]
@@ -39,6 +40,9 @@ struct SimState {
     wifi_scan: Vec<WifiNetworkInfo>,
     shutdown_requested: Option<RebootMode>,
     ble: BleSimState,
+    scripts: Vec<ScriptSummary>,
+    external_plugins: Vec<PluginSpec>,
+    iterable_items: BTreeMap<String, Vec<IterableItem>>,
 }
 
 /// Deterministic in-memory BLE controller state (`hci0`) for the 10 `SysAdminTool::Ble*` tools.
@@ -510,6 +514,18 @@ impl Default for SimState {
             wifi_scan,
             shutdown_requested: None,
             ble: BleSimState::default(),
+            scripts: vec![ScriptSummary {
+                name: "fan-ctl".into(),
+                path: "/data/scripts/fan-ctl.svc0".into(),
+                description: "Thermal PWM fan control".into(),
+                params: Vec::new(),
+                trigger: None,
+                enabled: true,
+                locked: true,
+                bytes: 128,
+            }],
+            external_plugins: Vec::new(),
+            iterable_items: BTreeMap::new(),
         }
     }
 }
@@ -522,6 +538,12 @@ pub struct WorldSeedOverride {
     pub extra_packages: Vec<PackageSummary>,
     #[serde(default)]
     pub extra_services: Vec<ServiceSummary>,
+    #[serde(default)]
+    pub extra_links: Vec<NetInterfaceInfo>,
+    #[serde(default)]
+    pub extra_scripts: Vec<ScriptSummary>,
+    #[serde(default)]
+    pub iterable_items: BTreeMap<String, Vec<IterableItem>>,
     #[serde(default)]
     pub service_logs: BTreeMap<String, Vec<String>>,
     #[serde(default)]
@@ -566,6 +588,10 @@ impl ScenarioMockExecutor {
         self.records.lock().unwrap().clear();
     }
 
+    pub fn set_external_plugins(&self, specs: &[PluginSpec]) {
+        self.state.lock().unwrap().external_plugins = specs.to_vec();
+    }
+
     pub fn apply_world_seed(&self, seed: &WorldSeedOverride) {
         let mut st = self.state.lock().unwrap();
         for proc_row in &seed.extra_processes {
@@ -587,6 +613,23 @@ impl ScenarioMockExecutor {
             } else {
                 st.services.push(svc.clone());
             }
+        }
+        for lnk in &seed.extra_links {
+            if let Some(ex) = st.links.iter_mut().find(|l| l.name == lnk.name) {
+                *ex = lnk.clone();
+            } else {
+                st.links.push(lnk.clone());
+            }
+        }
+        for scr in &seed.extra_scripts {
+            if let Some(ex) = st.scripts.iter_mut().find(|s| s.name == scr.name) {
+                *ex = scr.clone();
+            } else {
+                st.scripts.push(scr.clone());
+            }
+        }
+        for (src_id, items) in &seed.iterable_items {
+            st.iterable_items.insert(src_id.clone(), items.clone());
         }
         for (svc_name, lines) in &seed.service_logs {
             st.service_logs.insert(svc_name.clone(), lines.clone());
@@ -649,6 +692,23 @@ impl SyscallExecutor for ScenarioMockExecutor {
                 safety_class: tool.safety_class(),
                 ok: false,
                 summary: res.concise_summary(),
+            });
+            return res;
+        }
+
+        if let SysAdminTool::ForEach(spec) = tool {
+            let res = match execute_foreach_on_executor(self, spec) {
+                Ok(out) => ToolResult::success(tool, 35, out),
+                Err(err) => ToolResult::failure(tool, 10, err),
+            };
+            let summary = res.concise_summary();
+            let ok = res.ok;
+            self.records.lock().unwrap().push(ExecutedCallRecord {
+                tool: tool.clone(),
+                tool_name: tool.name().into(),
+                safety_class: tool.safety_class(),
+                ok,
+                summary,
             });
             return res;
         }
@@ -1164,20 +1224,9 @@ impl SyscallExecutor for ScenarioMockExecutor {
                     ),
                 },
             ),
-            SysAdminTool::ListScripts => ToolResult::success(
-                tool,
-                16,
-                ToolOutput::Scripts(vec![ScriptSummary {
-                    name: "fan-ctl".into(),
-                    path: "/data/scripts/fan-ctl.svc0".into(),
-                    description: "Thermal PWM fan control".into(),
-                    params: Vec::new(),
-                    trigger: None,
-                    enabled: true,
-                    locked: true,
-                    bytes: 128,
-                }]),
-            ),
+            SysAdminTool::ListScripts => {
+                ToolResult::success(tool, 16, ToolOutput::Scripts(st.scripts.clone()))
+            }
             SysAdminTool::RunScript { script, .. } => ToolResult::success(
                 tool,
                 50,
@@ -1405,6 +1454,7 @@ impl SyscallExecutor for ScenarioMockExecutor {
                     },
                 )
             }
+            SysAdminTool::ForEach(_) => unreachable!("handled prior to state lock"),
         };
 
         let summary = res.concise_summary();
@@ -1421,6 +1471,9 @@ impl SyscallExecutor for ScenarioMockExecutor {
     }
 
     fn snapshot_before(&self, tool: &SysAdminTool) -> Result<Option<StateSnapshot>, String> {
+        if let SysAdminTool::ForEach(spec) = tool {
+            return snapshot_foreach_on_executor(self, spec);
+        }
         let st = self.state.lock().unwrap();
         let snap = match tool {
             SysAdminTool::SetLinkState { iface, .. } => st
@@ -1521,6 +1574,13 @@ impl SyscallExecutor for ScenarioMockExecutor {
     }
 
     fn restore_snapshot(&self, snapshot: &StateSnapshot) -> Result<String, String> {
+        if let StateSnapshot::Batch { snapshots } = snapshot {
+            let mut restored = Vec::with_capacity(snapshots.len());
+            for snap in snapshots.iter().rev() {
+                restored.push(self.restore_snapshot(snap)?);
+            }
+            return Ok(restored.join("; "));
+        }
         let mut st = self.state.lock().unwrap();
         match snapshot {
             StateSnapshot::BleAdvertising {
@@ -1584,6 +1644,213 @@ impl SyscallExecutor for ScenarioMockExecutor {
             .iter()
             .find(|p| p.pid == pid)
             .cloned()
+    }
+
+    fn collect_iterable_items(&self, source: &str) -> Result<Vec<IterableItem>, String> {
+        let st = self.state.lock().unwrap();
+        if let Some(seeded) = st.iterable_items.get(source) {
+            return Ok(seeded.clone());
+        }
+        match source {
+            "processes" => {
+                let mut procs = st.processes.clone();
+                procs.sort_by(|a, b| b.rss_kib.cmp(&a.rss_kib));
+                Ok(procs
+                    .into_iter()
+                    .map(|p| {
+                        let protected =
+                            p.pid <= 1 || p.name == "init" || p.name == "gemma-worker";
+                        IterableItem {
+                            id: p.pid.to_string(),
+                            id_is_int: true,
+                            label: format!("{}(pid={})", p.name, p.pid),
+                            fields: BTreeMap::from([
+                                ("name".into(), PluginValue::Str(p.name)),
+                                ("pid".into(), PluginValue::Uint(u64::from(p.pid))),
+                                ("ppid".into(), PluginValue::Uint(u64::from(p.ppid))),
+                                ("rss_kib".into(), PluginValue::Uint(p.rss_kib)),
+                                ("state".into(), PluginValue::Str(p.state.to_string())),
+                            ]),
+                            protected_from_mutation: protected,
+                        }
+                    })
+                    .collect())
+            }
+            "services" => Ok(st
+                .services
+                .iter()
+                .map(|s| IterableItem {
+                    id: s.name.clone(),
+                    id_is_int: false,
+                    label: format!("{}({})", s.name, s.state),
+                    fields: BTreeMap::from([
+                        ("binary".into(), PluginValue::Str(s.binary.clone())),
+                        ("name".into(), PluginValue::Str(s.name.clone())),
+                        (
+                            "port".into(),
+                            PluginValue::Uint(u64::from(s.port.unwrap_or(0))),
+                        ),
+                        (
+                            "restart_count".into(),
+                            PluginValue::Uint(u64::from(s.restart_count)),
+                        ),
+                        ("state".into(), PluginValue::Str(s.state.clone())),
+                    ]),
+                    protected_from_mutation: false,
+                })
+                .collect()),
+            "packages" => Ok(st
+                .packages
+                .iter()
+                .filter(|p| p.installed)
+                .map(|p| IterableItem {
+                    id: p.name.clone(),
+                    id_is_int: false,
+                    label: format!("{}-{}", p.name, p.version),
+                    fields: BTreeMap::from([
+                        (
+                            "installed_bytes".into(),
+                            PluginValue::Uint(p.installed_bytes),
+                        ),
+                        ("name".into(), PluginValue::Str(p.name.clone())),
+                        ("version".into(), PluginValue::Str(p.version.clone())),
+                    ]),
+                    protected_from_mutation: p.name == "musl",
+                })
+                .collect()),
+            "net_interfaces" => Ok(st
+                .links
+                .iter()
+                .map(|l| IterableItem {
+                    id: l.name.clone(),
+                    id_is_int: false,
+                    label: format!("{}({})", l.name, if l.is_up { "UP" } else { "DOWN" }),
+                    fields: BTreeMap::from([
+                        ("mtu".into(), PluginValue::Uint(u64::from(l.mtu))),
+                        ("name".into(), PluginValue::Str(l.name.clone())),
+                        ("up".into(), PluginValue::Bool(l.is_up)),
+                    ]),
+                    protected_from_mutation: false,
+                })
+                .collect()),
+            "ble_bonds" => Ok(st
+                .ble
+                .bonds
+                .iter()
+                .map(|(addr, (addr_type, security))| {
+                    let at_s = match addr_type {
+                        BleAddrType::Public => "public",
+                        BleAddrType::Random => "random",
+                    };
+                    let sec_s = match security {
+                        BleSecurityLevel::Low => "low",
+                        BleSecurityLevel::Medium => "medium",
+                        BleSecurityLevel::High => "high",
+                        BleSecurityLevel::Fips => "fips",
+                    };
+                    IterableItem {
+                        id: addr.clone(),
+                        id_is_int: false,
+                        label: addr.clone(),
+                        fields: BTreeMap::from([
+                            ("addr_type".into(), PluginValue::Str(at_s.into())),
+                            ("bdaddr".into(), PluginValue::Str(addr.clone())),
+                            ("security".into(), PluginValue::Str(sec_s.into())),
+                        ]),
+                        protected_from_mutation: false,
+                    }
+                })
+                .collect()),
+            "scripts" => Ok(st
+                .scripts
+                .iter()
+                .map(|sc| IterableItem {
+                    id: sc.name.clone(),
+                    id_is_int: false,
+                    label: sc.name.clone(),
+                    fields: BTreeMap::from([
+                        ("enabled".into(), PluginValue::Bool(sc.enabled)),
+                        ("name".into(), PluginValue::Str(sc.name.clone())),
+                        (
+                            "trigger".into(),
+                            PluginValue::Str(
+                                sc.trigger.clone().unwrap_or_else(|| "manual".into()),
+                            ),
+                        ),
+                    ]),
+                    protected_from_mutation: false,
+                })
+                .collect()),
+            other => {
+                if st
+                    .external_plugins
+                    .iter()
+                    .any(|p| p.iterable_source.as_ref().is_some_and(|s| s.source_id == other))
+                {
+                    Ok(Vec::new())
+                } else {
+                    Err(format!("unknown iterable source '{other}'"))
+                }
+            }
+        }
+    }
+
+    fn bind_foreach_call(
+        &self,
+        source: &str,
+        plugin: &str,
+        unbound_args: &BTreeMap<String, PluginValue>,
+        item_id: PluginValue,
+    ) -> Result<SysAdminTool, String> {
+        if let Some(bind) = builtin_core_bind(plugin) {
+            if bind.source != source {
+                return Err(format!(
+                    "core tool '{plugin}' binds '{}', not '{source}'",
+                    bind.source
+                ));
+            }
+            let mut full_args = unbound_args.clone();
+            full_args.insert(bind.param, item_id);
+            return SysAdminTool::from_plugin_call(
+                &PluginCall {
+                    name: plugin.to_string(),
+                    args: full_args,
+                },
+                None,
+            );
+        }
+
+        let st = self.state.lock().unwrap();
+        let ext_spec = st
+            .external_plugins
+            .iter()
+            .find(|p| p.name == plugin)
+            .ok_or_else(|| format!("unknown plugin '{plugin}' in for_each"))?;
+        if !ext_spec.enabled {
+            return Err(format!("plugin '{plugin}' is disabled"));
+        }
+        let bind = ext_spec
+            .iterable_bind
+            .as_ref()
+            .ok_or_else(|| format!("plugin '{plugin}' does not declare iterable_bind"))?;
+        if bind.source != source {
+            return Err(format!(
+                "plugin '{plugin}' binds '{}', not '{source}'",
+                bind.source
+            ));
+        }
+        let mut full_args = unbound_args.clone();
+        full_args.insert(bind.param.clone(), item_id);
+        let call = PluginCall {
+            name: plugin.to_string(),
+            args: full_args.clone(),
+        };
+        ext_spec.validate_call(&call)?;
+        Ok(SysAdminTool::InvokePlugin {
+            plugin: plugin.to_string(),
+            args: full_args,
+            safety: ext_spec.safety,
+        })
     }
 }
 

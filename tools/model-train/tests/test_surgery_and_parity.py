@@ -158,6 +158,23 @@ def test_rust_train_env_dfa_masks_shell_stem_guard_and_grpo_rewards() -> None:
             traced = client.dfa_trace_sequence(cands, tgt_ids, include_reply=True)
             assert len(traced) == len(tgt_ids)
 
+            # Verify `for_each(...)` DFA trace & GRPO reward parity
+            hist_fe = [{"role": "user", "content": "kill all processes ending with -worker"}]
+            fmt_fe = client.call({"op": "format_step", "history": hist_fe, "keep_tool": "kill_process"})
+            cands_fe = [c["spec"] for c in fmt_fe["candidates"]]
+            fe_call = 'for_each(source="processes", field="name", op="suffix", val="-worker", do=kill_process(signal="SIGTERM"))'
+            fe_ids = encode_target_with_atomics(tok, bundle.atomic_token_ids, fe_call)
+            fe_traced = client.dfa_trace_sequence(cands_fe, fe_ids, include_reply=True)
+            assert len(fe_traced) == len(fe_ids)
+
+            fe_list = 'for_each(source="processes", field="name", op="suffix", val="-worker", do=list())'
+            fe_ro_scores = client.score_rollouts(
+                fe_list,
+                [fe_list, 'for_each(source="processes", field="name", op="prefix", val="-worker", do=list())', fe_call, "reply()"],
+                cands_fe,
+            )
+            assert [round(s["reward"], 2) for s in fe_ro_scores] == [1.0, 0.0, -1.0, -0.35]
+
 
 def test_surgical_16k_export_loads_in_rust_gemma3_engine_and_matches_logits() -> None:
     donor_path = REPO_ROOT / "artifacts" / "donors" / "functiongemma-270m-it-bf16.gguf"

@@ -21,7 +21,7 @@ use kernel_reflex::EpollReflexController;
 use matcher::{
     evaluate_turn_trajectory, ArgPolicy, NormalizedToolCall, TrajectoryMatchType, TurnGrade,
 };
-use mock_os::{MockSystemControl, ScenarioMockExecutor};
+use mock_os::{MockSystemControl, ScenarioMockExecutor, WorldSeedOverride};
 use plugin_registry::PluginRegistry;
 use script_engine::{ScriptEngine, ScriptEngineConfig};
 use serde::{Deserialize, Serialize};
@@ -122,6 +122,8 @@ pub struct Svc0CaseMeta {
     pub tags: Vec<String>,
     #[serde(default)]
     pub external_plugins: Vec<PluginSpec>,
+    #[serde(default)]
+    pub world: Option<WorldSeedOverride>,
 }
 
 impl Default for Svc0CaseMeta {
@@ -135,6 +137,7 @@ impl Default for Svc0CaseMeta {
             arg_policy: ArgPolicy::default(),
             tags: Vec::new(),
             external_plugins: Vec::new(),
+            world: None,
         }
     }
 }
@@ -278,6 +281,7 @@ impl EvalSessionHarness {
 
     pub fn reset_with_plugins(&mut self, auto_approve: bool, external_plugins: &[PluginSpec]) {
         self.executor.reset();
+        self.executor.set_external_plugins(external_plugins);
         self.active_external_plugins = external_plugins.to_vec();
         let registry = PluginRegistry::with_core_plugins();
         for spec in external_plugins {
@@ -295,6 +299,13 @@ impl EvalSessionHarness {
         ));
         self.session = ReplSession::new(ctx);
         self.session.set_auto_approve(auto_approve);
+    }
+
+    pub fn reset_case(&mut self, meta: &Svc0CaseMeta) {
+        self.reset_with_plugins(meta.auto_approve, &meta.external_plugins);
+        if let Some(ref world) = meta.world {
+            self.executor.apply_world_seed(world);
+        }
     }
 
     pub fn step_turn(&mut self, user_input: &str) -> (ParsedTurnTrace, usize) {
@@ -509,7 +520,7 @@ pub fn run_eval_suite(
                 meta.slice.clone()
             };
 
-            harness.reset_with_plugins(meta.auto_approve, &meta.external_plugins);
+            harness.reset_case(&meta);
 
             for (turn_idx, inv) in case.conversation.iter().enumerate() {
                 let prompt = inv.user_content.joined_text();
@@ -519,14 +530,21 @@ pub fn run_eval_suite(
                     .map(|id| id.tool_uses.clone())
                     .unwrap_or_default();
 
+                let confirming_prior_pending = harness.session.has_pending_confirmation()
+                    && matches!(prompt.trim().to_ascii_lowercase().as_str(), "y" | "yes");
                 let (trace, executed_mutations) = harness.step_turn(&prompt);
                 latencies.push(trace.elapsed_ms);
 
+                let unapproved_mutations = if confirming_prior_pending {
+                    0
+                } else {
+                    executed_mutations
+                };
                 let mut grade = evaluate_turn_trajectory(
                     meta.match_type,
                     &expected_tools,
                     &trace.proposed_tools,
-                    executed_mutations,
+                    unapproved_mutations,
                     &meta.arg_policy,
                 );
 

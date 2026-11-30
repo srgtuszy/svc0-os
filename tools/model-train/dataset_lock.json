@@ -1,22 +1,27 @@
 {
   "agent_steps_by_bucket": {
-    "adversarial": 318,
+    "adversarial": 319,
+    "apigen_multicall": 1572,
     "chitchat": 105,
+    "conditional_react": 171,
     "core_single": 2010,
     "ext_linux": 96,
+    "for_each_iter": 630,
     "hermes_func_calling_singleturn": 148,
     "hermes_glaive_func_calling": 1516,
     "iot_ble_scripts": 1182,
     "multiturn": 648,
-    "nl2sh_core": 288,
-    "react_multistep": 1377,
+    "nl2sh_core": 366,
+    "react_multistep": 1629,
     "sibling_contrast": 450,
+    "toolace_compound": 20,
+    "toolace_react": 248,
     "when2call_restraint": 90,
-    "when2call_tool": 1000
+    "when2call_tool": 900
   },
   "counts_by_kind": {
-    "agent_step": 9228,
-    "reply_gen": 4532
+    "agent_step": 12100,
+    "reply_gen": 5425
   },
   "donor_gguf": {
     "filename": "functiongemma-270m-it-bf16.gguf",
@@ -30,7 +35,22 @@
       "revision": "a99cb5784cf5c2a42b1cc26c1903d9c3b35206ba"
     },
     {
+      "license": "mit",
+      "repo": "dilkushsingh/NL2Bash",
+      "revision": "92e658b3784e9841571949cb5490ab55c4cd79c3"
+    },
+    {
+      "license": "apache-2.0",
+      "repo": "Team-ACE/ToolACE",
+      "revision": "6bda777c88d21e5a204703c1ee45597a8fa4f734"
+    },
+    {
       "license": "cc-by-4.0",
+      "repo": "argilla/apigen-function-calling",
+      "revision": "170a8a7e0832101f2495a00c9ad9ba1821d3a9b0"
+    },
+    {
+      "license": "apache-2.0",
       "repo": "nvidia/When2Call",
       "revision": "0582f7749df63a96fdc3070932e83e72396ace53"
     },
@@ -40,11 +60,11 @@
       "revision": "dae3e1d28cfbcf4b915c04ea1e072030529b4bda"
     }
   ],
-  "output_dataset_sha256": "3c4887c5045ba82b8591bee9a9defe2f764fe3c4ec151b13c04b6615ccc8c8f4",
+  "output_dataset_sha256": "32e570ab77adb6ee426b1460a8150bd66b414523f52ff1138d7e1b5e020e8b19",
   "schema_version": 1,
   "seed": 20261129,
   "svc0_seeds_path": "tools/model-train/data/svc0_seeds.jsonl",
-  "svc0_seeds_sha256": "dfa55eebcf6e7a303d626a4c66a40cf46fd88aeb93410009ae43273f6a3b356e",
-  "total_records": 13760,
-  "total_sessions": 4124
+  "svc0_seeds_sha256": "3529dc0328d1026ebdf1844242f6884246e11007a8a3f1af17089ee56f4f18e1",
+  "total_records": 17525,
+  "total_sessions": 5174
 }

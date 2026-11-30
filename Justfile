@@ -96,7 +96,7 @@ train-svc0:
     uv run --project tools/model-train python tools/model-train/train_pipeline.py
     ./scripts/podman-run.sh ./scripts/mk-model-disk.sh svc0
 
-# Run parallel 9-slice prompt-to-syscall trajectory evaluation (svc0 | tiny | gemma3-1b | gemma4 | mock)
+# Run parallel 10-slice prompt-to-syscall trajectory evaluation (svc0 | tiny | gemma3-1b | gemma4 | mock)
 eval-prompts profile="svc0": (models profile)
     CARGO_TARGET_DIR=./target-prompt-eval ./scripts/podman-run.sh cargo build --release --manifest-path tests/prompt-eval/Cargo.toml
     SVC0_PROMPT_EVAL_BIN=./target-prompt-eval/release/svc0-prompt-eval \

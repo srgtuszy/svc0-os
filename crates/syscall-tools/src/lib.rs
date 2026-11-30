@@ -181,6 +181,7 @@ impl KernelSyscallExecutor {
             | SysAdminTool::BleGattRead { .. }
             | SysAdminTool::BleGattWrite { .. }
             | SysAdminTool::BleConfigureGattServer { .. } => ble::execute_ble_tool(&self.root, tool),
+            SysAdminTool::ForEach(spec) => abi_contract::execute_foreach_on_executor(self, spec),
         }
     }
 }
@@ -236,6 +237,7 @@ impl SyscallExecutor for KernelSyscallExecutor {
             | SysAdminTool::BleConfigureGattServer { .. } => {
                 ble::snapshot_ble_before(&self.root, tool)
             }
+            SysAdminTool::ForEach(spec) => abi_contract::snapshot_foreach_on_executor(self, spec),
             _ => Ok(None),
         }
     }
@@ -279,6 +281,13 @@ impl SyscallExecutor for KernelSyscallExecutor {
             | StateSnapshot::BleLocalGattTable { .. } => {
                 ble::restore_ble_snapshot(&self.root, snapshot)
             }
+            StateSnapshot::Batch { snapshots } => {
+                let mut summaries = Vec::with_capacity(snapshots.len());
+                for snap in snapshots.iter().rev() {
+                    summaries.push(self.restore_snapshot(snap)?);
+                }
+                Ok(format!("batch LIFO rollback ({}): {}", summaries.len(), summaries.join("; ")))
+            }
         }
     }
 
@@ -305,11 +314,69 @@ impl SyscallExecutor for KernelSyscallExecutor {
             | StateSnapshot::BleLocalGattTable { .. } => {
                 ble::probe_ble_snapshot(&self.root, snapshot)
             }
+            StateSnapshot::Batch { snapshots } => {
+                for snap in snapshots {
+                    self.health_probe(snap)?;
+                }
+                Ok(())
+            }
         }
     }
 
     fn describe_pid(&self, pid: u32) -> Option<ProcessSummary> {
         process::describe_pid(pid)
+    }
+
+    fn collect_iterable_items(
+        &self,
+        source: &str,
+    ) -> Result<Vec<abi_contract::IterableItem>, String> {
+        use abi_contract::{IterableItem, PluginValue, ToolOutput};
+        use std::collections::BTreeMap;
+
+        match source {
+            "processes" => process::collect_process_iterable_items(),
+            "net_interfaces" => {
+                let links = net::list_net_interfaces()?;
+                Ok(links
+                    .into_iter()
+                    .map(|n| IterableItem {
+                        id: n.name.clone(),
+                        id_is_int: false,
+                        label: format!("{}(up={},mtu={})", n.name, n.is_up, n.mtu),
+                        fields: BTreeMap::from([
+                            ("mtu".into(), PluginValue::Int(n.mtu as i64)),
+                            ("name".into(), PluginValue::Str(n.name)),
+                            ("up".into(), PluginValue::Bool(n.is_up)),
+                        ]),
+                        protected_from_mutation: false,
+                    })
+                    .collect())
+            }
+            "ble_bonds" => match ble::execute_ble_tool(&self.root, &SysAdminTool::BleStatus)? {
+                ToolOutput::BleAdapter(st) => Ok(st
+                    .bonds
+                    .into_iter()
+                    .map(|b| {
+                        let at = format!("{:?}", b.addr_type).to_ascii_lowercase();
+                        let sec = format!("{:?}", b.security).to_ascii_lowercase();
+                        IterableItem {
+                            id: b.bdaddr.clone(),
+                            id_is_int: false,
+                            label: format!("{}({},{})", b.bdaddr, at, sec),
+                            fields: BTreeMap::from([
+                                ("addr_type".into(), PluginValue::Str(at)),
+                                ("bdaddr".into(), PluginValue::Str(b.bdaddr)),
+                                ("security".into(), PluginValue::Str(sec)),
+                            ]),
+                            protected_from_mutation: false,
+                        }
+                    })
+                    .collect()),
+                _ => Ok(Vec::new()),
+            },
+            other => Err(format!("unknown or unsupported kernel iterable source '{other}'")),
+        }
     }
 }
 

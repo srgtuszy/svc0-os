@@ -3,9 +3,10 @@
 use std::collections::BTreeMap;
 
 use abi_contract::{
-    decode_valid_hex, is_valid_ble_uuid, BenchOptions, BenchScope, BleAddrType, BleAdvPreset,
-    BleGattPermission, BleIoCapability, BleScMode, BleSecurityLevel, ChaosKind, CpuGovernor,
-    PluginCall, PluginSpec, PluginValue, RebootMode, ServiceAction, SignalKind, SysAdminTool,
+    builtin_core_bind_safety, decode_valid_hex, is_valid_ble_uuid, BenchOptions, BenchScope,
+    BleAddrType, BleAdvPreset, BleGattPermission, BleIoCapability, BleScMode, BleSecurityLevel,
+    ChaosKind, CpuGovernor, FilterOp, ForEachAction, ForEachSpec, PluginCall, PluginSpec,
+    PluginValue, RebootMode, ServiceAction, SignalKind, SysAdminTool, ToolSafetyClass,
     MAX_BINARY_ARGS, MAX_BLE_GATT_HEX_CHARS, MAX_PROCESS_ROWS,
 };
 
@@ -1280,6 +1281,7 @@ pub fn parse_script_tier0_line(line: &str) -> Result<ScriptTier0Action, String> 
         "!gpio" => parse_gpio_cli(rest).map(ScriptTier0Action::Tool),
         "!i2c" => parse_i2c_cli(rest).map(ScriptTier0Action::Tool),
         "!ble" => parse_ble_cli(rest).map(ScriptTier0Action::Tool),
+        "!each" => parse_each_cli(rest).map(ScriptTier0Action::Tool),
         "!plugin" => parse_plugin_script_cli(rest).map(ScriptTier0Action::PluginCall),
         "!prove-noshell" => Ok(ScriptTier0Action::ProveNoShell),
         "!chaos" => {
@@ -1607,4 +1609,103 @@ fn parse_quoted_str(src: &str, start_quote: usize) -> Result<(String, usize), St
         }
     }
     Err("unterminated string literal".to_string())
+}
+
+fn next_each_token(src: &str, mut pos: usize) -> Result<Option<(String, usize)>, String> {
+    let bytes = src.as_bytes();
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    if pos >= bytes.len() {
+        return Ok(None);
+    }
+    if bytes[pos] == b'"' {
+        let (s, next) = parse_quoted_str(src, pos)?;
+        if next < bytes.len() && !bytes[next].is_ascii_whitespace() {
+            return Err(format!(
+                "unexpected trailing characters near '{}'",
+                &src[next..]
+            ));
+        }
+        return Ok(Some((s, next)));
+    }
+    if bytes[pos] == b'\'' {
+        let mut out = String::new();
+        let mut i = pos + 1;
+        while i < bytes.len() {
+            let ch = src[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+            if ch == '\'' {
+                if i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    return Err(format!(
+                        "unexpected trailing characters near '{}'",
+                        &src[i..]
+                    ));
+                }
+                return Ok(Some((out, i)));
+            }
+            out.push(ch);
+        }
+        return Err("unterminated single-quoted literal".to_string());
+    }
+    let start = pos;
+    while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    Ok(Some((src[start..pos].to_string(), pos)))
+}
+
+/// Parse `!each <source> <field> <op> <val> <list|plugin> [key=val ...]` into [`SysAdminTool::ForEach`].
+pub fn parse_each_cli(rest: &str) -> Result<SysAdminTool, String> {
+    const USAGE: &str = "usage: !each <source> <field> <op> <val> <list|plugin> [key=val ...]";
+    let pos = 0usize;
+    let Some((source, pos)) = next_each_token(rest, pos)? else {
+        return Err(USAGE.to_string());
+    };
+    let Some((field, pos)) = next_each_token(rest, pos)? else {
+        return Err(USAGE.to_string());
+    };
+    let Some((op_raw, pos)) = next_each_token(rest, pos)? else {
+        return Err(USAGE.to_string());
+    };
+    let op = FilterOp::from_str_name(&op_raw)?;
+    let Some((val, pos)) = next_each_token(rest, pos)? else {
+        return Err(USAGE.to_string());
+    };
+    let Some((action_raw, pos)) = next_each_token(rest, pos)? else {
+        return Err(USAGE.to_string());
+    };
+    let tail = rest[pos..].trim();
+    let action_clean = action_raw.strip_suffix("()").unwrap_or(&action_raw);
+
+    let spec = if action_clean.eq_ignore_ascii_case("list") {
+        if !tail.is_empty() {
+            return Err("usage: !each <source> <field> <op> <val> list".to_string());
+        }
+        ForEachSpec {
+            source,
+            field,
+            op,
+            val,
+            action: ForEachAction::List,
+            safety: ToolSafetyClass::ReadOnly,
+        }
+    } else {
+        let args = parse_plugin_kv_args(tail)?;
+        let safety = builtin_core_bind_safety(action_clean).unwrap_or(ToolSafetyClass::ReadOnly);
+        ForEachSpec {
+            source,
+            field,
+            op,
+            val,
+            action: ForEachAction::Call {
+                plugin: action_clean.to_string(),
+                args,
+            },
+            safety,
+        }
+    };
+
+    spec.validate().map_err(|e| e.to_string())?;
+    Ok(SysAdminTool::ForEach(spec))
 }

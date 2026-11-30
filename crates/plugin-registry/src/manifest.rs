@@ -1,10 +1,11 @@
 //! Line-oriented `.plugin` manifest parser and hostile-input validator.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use abi_contract::{
-    ParamType, PluginExecSpec, PluginParamSpec, PluginSource, PluginSpec, StringConstraint,
-    ToolSafetyClass, FORBIDDEN_SHELL_BINARIES, MAX_BINARY_ARGS,
+    IterableBindSpec, IterableFieldKind, IterableSourceSpec, ParamType, PluginExecSpec,
+    PluginParamSpec, PluginSource, PluginSpec, StringConstraint, ToolSafetyClass,
+    FORBIDDEN_SHELL_BINARIES, MAX_BINARY_ARGS,
 };
 
 use crate::core_plugins::is_core_plugin_name;
@@ -47,6 +48,7 @@ pub const RESERVED_TIER0_COMMANDS: &[&str] = &[
     "!clear",
     "!reboot",
     "!poweroff",
+    "!each",
 ];
 
 #[derive(Debug, Clone)]
@@ -105,6 +107,8 @@ pub fn parse_plugin_manifest(
     let mut snapshot_files: Vec<String> = Vec::new();
     let mut probe_service: Option<String> = None;
     let mut exec_dir: Option<ExecDirective> = None;
+    let mut iterable_source: Option<IterableSourceSpec> = None;
+    let mut iterable_bind: Option<IterableBindSpec> = None;
 
     for (idx, raw_line) in raw.lines().enumerate() {
         let line_no = idx + 1;
@@ -225,6 +229,28 @@ pub fn parse_plugin_manifest(
                 exec_dir =
                     Some(parse_exec_directive(rest).map_err(|e| format!("line {line_no}: {e}"))?);
             }
+            "@iterable_source" => {
+                if iterable_source.is_some() {
+                    return Err(format!(
+                        "line {line_no}: duplicate @iterable_source directive"
+                    ));
+                }
+                iterable_source = Some(
+                    parse_iterable_source_directive(rest)
+                        .map_err(|e| format!("line {line_no}: {e}"))?,
+                );
+            }
+            "@iterable_bind" => {
+                if iterable_bind.is_some() {
+                    return Err(format!(
+                        "line {line_no}: duplicate @iterable_bind directive"
+                    ));
+                }
+                iterable_bind = Some(
+                    parse_iterable_bind_directive(rest)
+                        .map_err(|e| format!("line {line_no}: {e}"))?,
+                );
+            }
             other => {
                 return Err(format!("line {line_no}: unknown directive '{other}'"));
             }
@@ -277,6 +303,8 @@ pub fn parse_plugin_manifest(
             sha256_verified,
         },
         exec,
+        iterable_source,
+        iterable_bind,
     };
 
     validate_external_spec(&spec)?;
@@ -333,7 +361,79 @@ pub(crate) fn validate_external_spec(spec: &PluginSpec) -> Result<(), String> {
             validate_exec_script_path(script_path)?;
         }
     }
+    if let Some(ref src) = spec.iterable_source {
+        if spec.safety != ToolSafetyClass::ReadOnly {
+            return Err("@iterable_source plugin must have read_only safety".to_string());
+        }
+        validate_param_name(&src.source_id)?;
+        validate_param_name(&src.id_field)?;
+        if src.fields.is_empty() || !src.fields.contains_key(&src.id_field) {
+            return Err(format!(
+                "@iterable_source '{}' must include id_field '{}' in fields",
+                src.source_id, src.id_field
+            ));
+        }
+        for fname in src.fields.keys() {
+            validate_param_name(fname)?;
+        }
+    }
+    if let Some(ref bind) = spec.iterable_bind {
+        validate_param_name(&bind.source)?;
+        if !seen.contains(bind.param.as_str()) {
+            return Err(format!(
+                "@iterable_bind parameter '{}' must exist in @param declarations",
+                bind.param
+            ));
+        }
+    }
     Ok(())
+}
+
+fn parse_iterable_source_directive(rest: &str) -> Result<IterableSourceSpec, String> {
+    let toks: Vec<&str> = rest.split_whitespace().collect();
+    if toks.len() < 2 {
+        return Err(
+            "@iterable_source expects: <source_id> <id_field>:<str|int|bool> [field:<str|int|bool> ...]"
+                .to_string(),
+        );
+    }
+    let source_id = toks[0].trim().to_string();
+    validate_param_name(&source_id)?;
+    let (id_field, id_kind) = parse_typed_field(toks[1])?;
+    let mut fields = BTreeMap::new();
+    fields.insert(id_field.clone(), id_kind);
+    for raw_f in &toks[2..] {
+        let (fname, fkind) = parse_typed_field(raw_f)?;
+        fields.insert(fname, fkind);
+    }
+    Ok(IterableSourceSpec {
+        source_id,
+        id_field,
+        id_kind,
+        fields,
+    })
+}
+
+fn parse_typed_field(tok: &str) -> Result<(String, IterableFieldKind), String> {
+    let (fname, fty) = tok
+        .split_once(':')
+        .ok_or_else(|| format!("expected '<field>:<str|int|bool>', got '{tok}'"))?;
+    validate_param_name(fname)?;
+    let kind = IterableFieldKind::from_str_name(fty)?;
+    Ok((fname.to_string(), kind))
+}
+
+fn parse_iterable_bind_directive(rest: &str) -> Result<IterableBindSpec, String> {
+    let toks: Vec<&str> = rest.split_whitespace().collect();
+    if toks.len() != 2 {
+        return Err("@iterable_bind expects: <source_id> <param_name>".to_string());
+    }
+    validate_param_name(toks[0])?;
+    validate_param_name(toks[1])?;
+    Ok(IterableBindSpec {
+        source: toks[0].to_string(),
+        param: toks[1].to_string(),
+    })
 }
 
 fn split_directive(line: &str) -> (&str, &str) {
@@ -359,8 +459,8 @@ fn validate_external_plugin_name(name: &str) -> Result<(), String> {
             "plugin name '{name}' must match [a-z][a-z0-9_]{{1,31}}"
         ));
     }
-    if name == "reply" {
-        return Err("plugin name 'reply' is reserved".to_string());
+    if matches!(name, "reply" | "for_each" | "list") {
+        return Err(format!("plugin name '{name}' is reserved"));
     }
     if FORBIDDEN_SHELL_BINARIES
         .iter()

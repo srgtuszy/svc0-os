@@ -1,7 +1,10 @@
 //! Process enumeration, inspection, and signaling via `/proc` and `rustix`.
 
-use abi_contract::{ProcessSummary, SignalKind, MAX_PROCESS_ROWS};
+use abi_contract::{
+    IterableItem, PluginValue, ProcessSummary, SignalKind, MAX_ITERATOR_ITEMS, MAX_PROCESS_ROWS,
+};
 use procfs::process::{all_processes, Process};
+use std::collections::BTreeMap;
 
 fn build_process_summary(proc: &Process, page_size_bytes: u64) -> Option<ProcessSummary> {
     let stat = proc.stat().ok()?;
@@ -46,6 +49,55 @@ pub fn list_processes(limit: Option<usize>) -> Result<Vec<ProcessSummary>, Strin
     }
     sort_and_cap_processes(&mut rows, limit);
     Ok(rows)
+}
+
+/// Collect up to `MAX_ITERATOR_ITEMS` TGIDs from `/proc` for `for_each(source="processes", ...)`,
+/// marking `PID <= 1`, `/init`, the current process group, and `gemma-worker` as protected.
+pub fn collect_process_iterable_items() -> Result<Vec<IterableItem>, String> {
+    let page_size_bytes = procfs::page_size();
+    let self_pid = std::process::id();
+    let iter = all_processes().map_err(|e| format!("failed to read /proc: {e}"))?;
+    let mut rows = Vec::new();
+    for entry in iter {
+        let Ok(proc) = entry else {
+            continue;
+        };
+        let Ok(status) = proc.status() else {
+            continue;
+        };
+        if let Some(summary) = build_process_summary(&proc, page_size_bytes) {
+            if status.tgid != (summary.pid as i32) {
+                continue;
+            }
+            rows.push((summary, status.tgid <= 1));
+        }
+    }
+    rows.sort_by(|(a, _), (b, _)| b.rss_kib.cmp(&a.rss_kib).then_with(|| a.pid.cmp(&b.pid)));
+    rows.truncate(MAX_ITERATOR_ITEMS);
+
+    Ok(rows
+        .into_iter()
+        .map(|(p, tgid_le_one)| {
+            let protected = p.pid <= 1
+                || tgid_le_one
+                || p.pid == self_pid
+                || p.name == "init"
+                || p.name == "gemma-worker";
+            IterableItem {
+                id: p.pid.to_string(),
+                id_is_int: true,
+                label: format!("{}(pid={},{}KiB)", p.name, p.pid, p.rss_kib),
+                fields: BTreeMap::from([
+                    ("name".into(), PluginValue::Str(p.name)),
+                    ("pid".into(), PluginValue::Int(p.pid as i64)),
+                    ("ppid".into(), PluginValue::Int(p.ppid as i64)),
+                    ("rss_kib".into(), PluginValue::Int(p.rss_kib as i64)),
+                    ("state".into(), PluginValue::Str(p.state.to_string())),
+                ]),
+                protected_from_mutation: protected,
+            }
+        })
+        .collect())
 }
 
 /// Inspect a single process TGID for confirmation prompts or health checks.

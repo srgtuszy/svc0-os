@@ -163,6 +163,18 @@ pub fn fnv1a_plugin_specs_signature(specs: &[PluginSpec]) -> u64 {
             h = fnv1a_update(h, &[p.required as u8]);
             h = fnv1a_hash_param_type(h, &p.ty);
         }
+        if let Some(ref src) = spec.iterable_source {
+            h = fnv1a_hash_str(h, &src.source_id);
+            h = fnv1a_hash_str(h, &src.id_field);
+            for (fk, fv) in &src.fields {
+                h = fnv1a_hash_str(h, fk);
+                h = fnv1a_hash_str(h, fv.as_str());
+            }
+        }
+        if let Some(ref bind) = spec.iterable_bind {
+            h = fnv1a_hash_str(h, &bind.source);
+            h = fnv1a_hash_str(h, &bind.param);
+        }
     }
     h
 }
@@ -898,15 +910,83 @@ fn resolve_candidates(
     }
 }
 
+fn validate_parsed_pythonic_against_candidates(
+    trimmed: &str,
+    candidates: &[PluginSpec],
+) -> Result<(), String> {
+    match parse_pythonic_decision(trimmed) {
+        Ok(ParsedPythonicDecision::Call(call)) => {
+            let spec = candidates
+                .iter()
+                .find(|s| s.name == call.name)
+                .ok_or_else(|| format!("decoded tool `{}` not in candidate plugins", call.name))?;
+            spec.validate_call(&call)?;
+        }
+        Ok(ParsedPythonicDecision::ForEach {
+            source,
+            field,
+            op,
+            val,
+            action,
+        }) => {
+            let active = abi_contract::active_iterable_sources_for_candidates(candidates);
+            let src_spec = active
+                .iter()
+                .find(|s| s.source_id == source)
+                .ok_or_else(|| {
+                    format!("for_each source `{source}` is not active in candidate plugins")
+                })?;
+            let fkind = src_spec.fields.get(&field).copied().ok_or_else(|| {
+                format!("field `{field}` does not exist on iterable source `{source}`")
+            })?;
+            if !op.valid_for_kind(fkind) {
+                return Err(format!(
+                    "filter op `{}` invalid for field `{source}.{field}`",
+                    op.as_str()
+                ));
+            }
+            match fkind {
+                abi_contract::IterableFieldKind::Int => {
+                    val.parse::<i64>().map_err(|_| {
+                        format!("val `{val}` must be an integer for `{source}.{field}`")
+                    })?;
+                }
+                abi_contract::IterableFieldKind::Bool => {
+                    if !matches!(val.as_str(), "true" | "false") {
+                        return Err(format!(
+                            "val `{val}` must be true or false for `{source}.{field}`"
+                        ));
+                    }
+                }
+                abi_contract::IterableFieldKind::Str => {}
+            }
+            if let abi_contract::ForEachAction::Call { plugin, args } = action {
+                let spec = candidates
+                    .iter()
+                    .find(|s| s.name == plugin)
+                    .ok_or_else(|| {
+                        format!("for_each target `{plugin}` not in candidate plugins")
+                    })?;
+                let bind = spec.iterable_bind.as_ref().ok_or_else(|| {
+                    format!("plugin `{plugin}` does not declare an iterable_bind")
+                })?;
+                if bind.source != source {
+                    return Err(format!(
+                        "plugin `{plugin}` binds `{}`, not `{source}`",
+                        bind.source
+                    ));
+                }
+                spec.validate_unbound_call(&args, &bind.param)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn validate_and_parse_tool(raw_call: &str, candidates: &[PluginSpec]) -> Result<SysAdminTool, String> {
     let trimmed = raw_call.trim();
-    if let Ok(ParsedPythonicDecision::Call(call)) = parse_pythonic_decision(trimmed) {
-        let spec = candidates
-            .iter()
-            .find(|s| s.name == call.name)
-            .ok_or_else(|| format!("decoded tool `{}` not in candidate plugins", call.name))?;
-        spec.validate_call(&call)?;
-    }
+    validate_parsed_pythonic_against_candidates(trimmed, candidates)?;
     let tool = parse_any_sysadmin_tool(trimmed, |name| {
         candidates
             .iter()
@@ -923,13 +1003,7 @@ fn validate_and_parse_agent_decision(
     candidates: &[PluginSpec],
 ) -> Result<AgentDecision, String> {
     let trimmed = raw_call.trim();
-    if let Ok(ParsedPythonicDecision::Call(call)) = parse_pythonic_decision(trimmed) {
-        let spec = candidates
-            .iter()
-            .find(|s| s.name == call.name)
-            .ok_or_else(|| format!("decoded tool `{}` not in candidate plugins", call.name))?;
-        spec.validate_call(&call)?;
-    }
+    validate_parsed_pythonic_against_candidates(trimmed, candidates)?;
     let decision = parse_any_agent_decision(trimmed, |name| {
         candidates
             .iter()
@@ -1307,6 +1381,21 @@ fn normalize_tool_call_pythonic(raw: &str) -> String {
         return match dec {
             ParsedPythonicDecision::Reply => "reply()".to_string(),
             ParsedPythonicDecision::Call(call) => call.format_pythonic(),
+            ParsedPythonicDecision::ForEach {
+                source,
+                field,
+                op,
+                val,
+                action,
+            } => abi_contract::ForEachSpec {
+                source,
+                field,
+                op,
+                val,
+                action,
+                safety: abi_contract::ToolSafetyClass::ReadOnly,
+            }
+            .format_pythonic(),
         };
     }
     trimmed.to_string()
@@ -2007,6 +2096,9 @@ fn describe_tool_result_in_english(tool: Option<&SysAdminTool>, raw_result: &str
         }
         Some(SysAdminTool::InvokePlugin { plugin, .. }) => {
             ensure_period(&format!("Plugin '{plugin}': {single_line}"))
+        }
+        Some(SysAdminTool::ForEach(spec)) => {
+            ensure_period(&format!("Batch {} on '{}': {single_line}", spec.action_name(), spec.source))
         }
         Some(SysAdminTool::BleStatus) => {
             let safe = sanitize_ble_text(&single_line);
@@ -3837,6 +3929,8 @@ mod tests {
                 snapshot_files: vec![],
                 probe_service: None,
             },
+            iterable_source: None,
+            iterable_bind: None,
         }
     }
 
@@ -4543,6 +4637,8 @@ mod tests {
                 snapshot_files: vec![],
                 probe_service: None,
             },
+            iterable_source: None,
+            iterable_bind: None,
         };
         cands.push(ext_spec);
 

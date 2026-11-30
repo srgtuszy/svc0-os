@@ -116,16 +116,23 @@ def build_epoch_sft_tensors(
                     "events": [],
                 }
             )
+            tgt_s = str(rec.get("target") or "")
+            keep_t = (
+                rec.get("chosen_tool")
+                if tgt_s.startswith("for_each(")
+                else (
+                    tgt_s.split("(", 1)[0]
+                    if tgt_s and tgt_s != "reply()" and "(" in tgt_s
+                    else rec.get("chosen_tool")
+                )
+            )
             fmt = env.call(
                 {
                     "op": "format_step",
                     "history": rec["history"],
                     "shuffle_seed": epoch_seed * 1_000_003 + idx,
-                    "keep_tool": (
-                        rec["target"].split("(", 1)[0]
-                        if rec.get("target") and rec["target"] != "reply()" and "(" in rec["target"]
-                        else rec.get("chosen_tool")
-                    ),
+                    "keep_tool": keep_t,
+                    "keep_tools": rec.get("required_tools") or [],
                 }
             )
             if fmt.get("ok"):

@@ -430,6 +430,18 @@ fn every_dfa_accepted_random_walk_is_a_contract_valid_spec_valid_tool() {
                     Err(e) => violations.push(format!("walk {walk}: unparsable/contract-rejected {text}: {e}")),
                 }
             }
+            Ok(ParsedPythonicDecision::ForEach { .. }) => match parse_any_sysadmin_tool(&text, |_| None) {
+                Ok(tool) => {
+                    if let Err(e) = tool.validate() {
+                        violations.push(format!("walk {walk}: contract-invalid for_each {text}: {e}"));
+                    } else {
+                        tools_seen.insert(tool.name());
+                    }
+                }
+                Err(e) => {
+                    violations.push(format!("walk {walk}: unparsable/contract-rejected for_each {text}: {e}"))
+                }
+            },
             Err(e) => violations.push(format!("walk {walk}: Pythonic parser rejected DFA output {text:?}: {e}")),
         }
     }
@@ -465,6 +477,8 @@ fn uint_spec(min: u64, max: u64) -> PluginSpec {
         enabled: true,
         source: PluginSource::Core { category: "test".into() },
         exec: PluginExecSpec::CoreInProcess,
+        iterable_source: None,
+        iterable_bind: None,
     }
 }
 
@@ -547,4 +561,50 @@ fn full_and_top_k_subset_dfas_are_dead_state_free_and_closed_over_their_subset()
     let mut evil = uint_spec(0, 1);
     evil.name = "reply".into();
     assert!(SchemaDfa::from_plugin_specs(&[evil], true).is_err());
+}
+
+#[test]
+fn pythonic_dfa_for_each_combinator_enforces_typed_predicates_and_unbound_consumers() {
+    let dfa = full_dfa();
+    let valid_foreach = [
+        r#"for_each(source="processes", field="name", op="suffix", val="-worker", do=kill_process(signal="SIGTERM"))"#,
+        r#"for_each(source="processes", field="rss_kib", op="gt", val="65536", do=kill_process(signal="SIGKILL"))"#,
+        r#"for_each(source="processes", field="name", op="prefix", val="svc", do=list())"#,
+        r#"for_each(source="services", field="state", op="eq", val="crashed", do=control_service(action="restart"))"#,
+        r#"for_each(source="services", field="restart_count", op="gte", val="3", do=read_service_logs())"#,
+        r#"for_each(source="packages", field="name", op="contains", val="temp", do=remove_package())"#,
+        r#"for_each(source="net_interfaces", field="up", op="eq", val="false", do=set_link_state(up=true))"#,
+        r#"for_each(source="ble_bonds", field="security", op="eq", val="low", do=ble_unpair_device())"#,
+        r#"for_each(source="scripts", field="enabled", op="eq", val="true", do=run_script())"#,
+    ];
+    for s in valid_foreach {
+        assert!(accepts(&dfa, s), "DFA rejected valid for_each: {s}");
+        let tool = parse_any_sysadmin_tool(s, |_| None)
+            .unwrap_or_else(|e| panic!("failed parsing {s}: {e}"));
+        tool.validate().unwrap_or_else(|e| panic!("invalid {s}: {e}"));
+        assert_eq!(tool.format_pythonic(), s);
+    }
+
+    let invalid_foreach = [
+        // Wrong field for source
+        r#"for_each(source="processes", field="port", op="eq", val="80", do=list())"#,
+        // Numeric op on string field / string op on integer or boolean field
+        r#"for_each(source="processes", field="name", op="gt", val="10", do=list())"#,
+        r#"for_each(source="processes", field="rss_kib", op="prefix", val="10", do=list())"#,
+        r#"for_each(source="net_interfaces", field="up", op="gt", val="true", do=list())"#,
+        // Non-integer value for integer field / non-bool value for bool field
+        r#"for_each(source="processes", field="rss_kib", op="gt", val="abc", do=list())"#,
+        r#"for_each(source="net_interfaces", field="up", op="eq", val="yes", do=list())"#,
+        // Bound parameter supplied inside do=<consumer>(...)
+        r#"for_each(source="processes", field="name", op="suffix", val="-worker", do=kill_process(pid=42, signal="SIGTERM"))"#,
+        // Missing required unbound parameter inside do=<consumer>(...)
+        r#"for_each(source="processes", field="name", op="suffix", val="-worker", do=kill_process())"#,
+        // Cross-source consumer mismatch (control_service binds services, not processes)
+        r#"for_each(source="processes", field="name", op="suffix", val="-worker", do=control_service(action="stop"))"#,
+        // Recursive for_each
+        r#"for_each(source="processes", field="name", op="eq", val="x", do=for_each(source="processes", field="name", op="eq", val="x", do=list()))"#,
+    ];
+    for bad in invalid_foreach {
+        assert!(!accepts(&dfa, bad), "DFA accepted invalid for_each: {bad}");
+    }
 }

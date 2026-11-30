@@ -1265,6 +1265,35 @@ fn execute_single_guarded_tool<F: FnMut(&str)>(
                 args: args.clone(),
             })?)
         }
+        SysAdminTool::ForEach(spec) => {
+            if let abi_contract::ForEachAction::Call { ref plugin, ref args } = spec.action {
+                if abi_contract::builtin_core_bind(plugin).is_none() {
+                    let ext_spec = plugin_host
+                        .get_plugin(plugin)
+                        .ok_or_else(|| format!("unknown external plugin '{plugin}' in for_each"))?;
+                    if !ext_spec.enabled {
+                        return Err(format!("plugin '{plugin}' is disabled"));
+                    }
+                    let bind = ext_spec.iterable_bind.as_ref().ok_or_else(|| {
+                        format!("plugin '{plugin}' does not declare @iterable_bind")
+                    })?;
+                    if bind.source != spec.source {
+                        return Err(format!(
+                            "plugin '{plugin}' binds source '{}', not '{}'",
+                            bind.source, spec.source
+                        ));
+                    }
+                    ext_spec.validate_unbound_call(args, &bind.param)?;
+                    let mut updated = spec.clone();
+                    updated.safety = ext_spec.safety;
+                    Some(SysAdminTool::ForEach(updated))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
         _ => None,
     };
     let tool = revalidated_plugin.as_ref().unwrap_or(raw_tool);

@@ -82,13 +82,13 @@ impl LlmConstrainedEngine for ScriptedAgentEngine {
 
 #[test]
 fn golden_adk_evalsets_cover_all_44_core_tools_and_9_slices() {
-    let sets = load_evalsets(None).expect("all 9 ADK .evalset.json files must parse");
-    assert_eq!(sets.len(), 9, "expected 9 golden slice evalset files");
+    let sets = load_evalsets(None).expect("all 10 ADK .evalset.json files must parse");
+    assert_eq!(sets.len(), 10, "expected 10 golden slice evalset files");
 
     let total_cases: usize = sets.iter().map(|s| s.eval_cases.len()).sum();
     assert!(
-        total_cases >= 250,
-        "expected >= 250 golden prompt cases across 9 slices, got {total_cases}"
+        total_cases >= 280,
+        "expected >= 280 golden prompt cases across 10 slices, got {total_cases}"
     );
 
     let core = sets
@@ -354,6 +354,7 @@ fn repl_harness_executes_multiturn_destructive_confirmation_and_stateful_mock() 
                 signal: SignalKind::SIGTERM,
             },
         },
+        AgentDecision::Reply,
         AgentDecision::Tool {
             tool: SysAdminTool::ListProcesses { limit: Some(5) },
         },

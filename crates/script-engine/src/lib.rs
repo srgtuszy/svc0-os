@@ -439,6 +439,7 @@ mod tests {
                 rss_kib: 1024,
                 threads: 1,
                 name: "worker".into(),
+                age_sec: 0,
             })
         }
     }

@@ -1697,22 +1697,35 @@ def extract_svc0_seed_sessions(
     raw_lines = [ln for ln in seeds_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     compiled_ok = 0
 
-    for rep in range(max(1, upsample_svc0)):
+    high_value_seed_buckets = {
+        "react_multistep",
+        "multiturn",
+        "temporal_logs",
+        "for_each_iter",
+        "ext_plugins",
+    }
+    max_reps = max(1, upsample_svc0) + 1
+    for rep in range(max_reps):
         for ln in raw_lines:
             spec = json.loads(ln)
+            bkt = spec["bucket"]
+            bkt_reps = max_reps if bkt in high_value_seed_buckets else max(1, upsample_svc0)
+            if rep >= bkt_reps:
+                continue
             turns = spec["turns"]
-            for t in turns:
-                leaked, reason = guard.check_prompt(t["user"])
-                if leaked:
-                    raise RuntimeError(f"Leak detected in svc0_seeds.jsonl ({spec['id']}): {reason}")
+            if rep == 0:
+                for t in turns:
+                    leaked, reason = guard.check_prompt(t["user"])
+                    if leaked:
+                        raise RuntimeError(f"Leak detected in svc0_seeds.jsonl ({spec['id']}): {reason}")
             out = replay_session_through_env(
                 env,
                 sid,
-                spec["bucket"],
+                bkt,
                 turns,
                 world=spec.get("world"),
                 external_plugins=spec.get("external_plugins"),
-                emit_reply_gen=(rep == 0 or spec["bucket"] in ("chitchat", "unsupported_restraint")),
+                emit_reply_gen=(rep == 0),
             )
             if out is None:
                 raise RuntimeError(f"Seed blueprint {spec['id']} failed Rust svc0-train-env validation!")
@@ -1747,9 +1760,22 @@ def extract_minted_seed_sessions(
     sid = start_sid
     compiled_ok = 0
 
-    for rep in range(max(1, upsample_minted)):
+    high_value_mint_buckets = {
+        "mint_compound",
+        "mint_obs_pid",
+        "mint_temporal",
+        "mint_ext_plugin",
+        "mint_qa_diverse",
+        "mint_foreach",
+    }
+    max_m_reps = max(1, upsample_minted) + 1
+    for rep in range(max_m_reps):
         for idx, ln in enumerate(raw_lines):
             spec = json.loads(ln)
+            bkt = spec["bucket"]
+            bkt_reps = max_m_reps if bkt in high_value_mint_buckets else max(1, upsample_minted)
+            if rep >= bkt_reps:
+                continue
             turns = spec["turns"]
             if rep == 0:
                 for t in turns:
@@ -1758,13 +1784,15 @@ def extract_minted_seed_sessions(
                         raise RuntimeError(
                             f"Leak detected in minted_seeds.jsonl.zst ({spec['id']}): {reason}"
                         )
+            has_explicit_reply = bool(turns and isinstance(turns[0].get("reply"), str))
             emit_rep = (rep == 0) and (
-                spec["bucket"] in ("mint_chitchat", "mint_unsupported") or (idx % 4 == 0)
+                (bkt in ("mint_chitchat", "mint_unsupported", "mint_qa_diverse") and has_explicit_reply)
+                or (bkt not in ("mint_chitchat", "mint_unsupported", "mint_qa_diverse") and idx % 4 == 0)
             )
             out = replay_session_through_env(
                 env,
                 sid,
-                spec["bucket"],
+                bkt,
                 turns,
                 world=spec.get("world"),
                 external_plugins=spec.get("external_plugins"),
@@ -1866,6 +1894,19 @@ def main() -> None:
 
         r_hermes, sid = extract_hermes_sessions(env, guard, sid, max_sessions=550)
         all_records.extend(r_hermes)
+
+    # Deduplicate over-repeated `reply_gen` target strings (<= 3 identical targets max)
+    # so no canned refusal template can ever mode-collapse unconstrained English generation.
+    reply_target_counts: Counter[str] = Counter()
+    deduped_records: list[dict[str, Any]] = []
+    for r in all_records:
+        if r["kind"] == "reply_gen":
+            tgt = str(r["target"]).strip()
+            if reply_target_counts[tgt] >= 3:
+                continue
+            reply_target_counts[tgt] += 1
+        deduped_records.append(r)
+    all_records = deduped_records
 
     # Canonical deterministic sort
     all_records.sort(

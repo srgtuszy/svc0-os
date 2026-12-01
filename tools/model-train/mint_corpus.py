@@ -81,6 +81,25 @@ class MintSpec:
     forbid_slash_path: bool = False
     reply: str | None = None
     world: dict[str, Any] | None = None
+    external_plugins: list[dict[str, Any]] | None = None
+    dynamic_qa: bool = False
+
+
+QA_MINTER_SYSTEM_PROMPT = """You generate realistic operator console prompts AND concise `svc0-os` assistant replies for `svc0-os` (a bare-kernel pure-Rust Linux OS for Raspberry Pi 5 with zero `/bin/sh`, 44 typed Core Plugins, `cgroup v2` services, Alpine APK packages, GPIO/I2C/BLE, and `.svc0` scripts).
+
+Given a conversational, help, conceptual, or unsupported-feature topic, output ONLY a JSON object with 16 unique pairs:
+{
+  "pairs": [
+    {"prompt": "<user message>", "reply": "<concise 1-2 sentence accurate reply>"},
+    ...
+  ]
+}
+
+Strict rules:
+1. Mix ultra-short 1-4 word prompts, casual playful questions, and realistic sysadmin questions matching the topic.
+2. Do NOT start prompts with `!`. Use plain ASCII only.
+3. Every `reply` MUST be unique, natural, active-voice, 1-2 short sentences (8 to 28 words), directly answering THAT exact `prompt`.
+4. NEVER mention `iptables` or `ufw` unless the user asked about firewalls. NEVER invent fake tool names."""
 
 
 def _has_unnegated_token(low_text: str, tok: str) -> bool:
@@ -153,6 +172,8 @@ def build_mint_specs(seed: int = 20261130) -> list[MintSpec]:
         no_slash: bool = False,
         reply: str | None = None,
         world: dict[str, Any] | None = None,
+        external_plugins: list[dict[str, Any]] | None = None,
+        dynamic_qa: bool = False,
     ) -> None:
         specs.append(
             MintSpec(
@@ -166,6 +187,8 @@ def build_mint_specs(seed: int = 20261130) -> list[MintSpec]:
                 forbid_slash_path=no_slash,
                 reply=reply,
                 world=world,
+                external_plugins=external_plugins,
+                dynamic_qa=dynamic_qa,
             )
         )
 
@@ -563,12 +586,276 @@ def build_mint_specs(seed: int = 20261130) -> list[MintSpec]:
     for desc, req, rep in extra_unsupported:
         add("mint_unsupported", desc, ["reply()"], req=req, reply=rep)
 
+    # 9. V5 Temporal Logs (`since_sec`), Process Age (`age_sec`), 2-3 Step Compound ReAct,
+    #    Multi-Row PID Lookup, Conditional Inspection, Zero-Shot External Plugins & Unique QA Replies
+    temporal_kmsg_specs = [
+        ("Read kernel/system logs from 1 minute / 60 seconds ago (no service named)", ["read_kernel_logs(since_sec=60)", "reply()"], [("log", "logs", "kmsg", "dmesg"), ("1", "60", "one", "minute", "past minute", "last minute")], ("web", "dnsmasq", "api", "redis", "nginx")),
+        ("Read kernel/system logs from 2 minutes / 120 seconds ago (no service named)", ["read_kernel_logs(since_sec=120)", "reply()"], [("log", "logs", "kmsg", "dmesg"), ("2", "120", "two")], ("web", "dnsmasq", "api", "redis", "nginx")),
+        ("Read kernel/system logs from 3 minutes / 180 seconds ago (no service named)", ["read_kernel_logs(since_sec=180)", "reply()"], [("log", "logs", "kmsg", "dmesg"), ("3", "180", "three")], ("web", "dnsmasq", "api", "redis", "nginx")),
+        ("Read kernel/system logs from 5 minutes / 300 seconds ago (no service named)", ["read_kernel_logs(since_sec=300)", "reply()"], [("log", "logs", "kmsg", "dmesg"), ("5", "300", "five")], ("web", "dnsmasq", "api", "redis", "nginx")),
+        ("Read kernel/system logs from 10 minutes / 600 seconds ago (no service named)", ["read_kernel_logs(since_sec=600)", "reply()"], [("log", "logs", "kmsg", "dmesg"), ("10", "600", "ten")], ("web", "dnsmasq", "api", "redis", "nginx")),
+        ("Read kernel/system logs from 15 minutes / 900 seconds ago (no service named)", ["read_kernel_logs(since_sec=900)", "reply()"], [("log", "logs", "kmsg", "dmesg"), ("15", "900", "fifteen")], ("web", "dnsmasq", "api", "redis", "nginx")),
+        ("Read kernel/system logs from 30 seconds ago (no service named)", ["read_kernel_logs(since_sec=30)", "reply()"], [("log", "logs", "kmsg", "dmesg"), ("30",)], ("web", "dnsmasq", "api", "redis", "minute", "minutes")),
+        ("Read kernel/system logs from the last 1 hour / 60 minutes (no service named)", ["read_kernel_logs(since_sec=3600)", "reply()"], [("log", "logs", "kmsg", "dmesg"), ("hour", "60 min", "3600")], ("web", "dnsmasq", "api", "redis")),
+        ("Read 10 lines of kernel logs from 5 minutes ago", ["read_kernel_logs(lines=10, since_sec=300)", "reply()"], [("log", "logs", "kmsg", "dmesg"), ("10",), ("5", "300", "five")], ("web", "dnsmasq", "api")),
+        ("Read 20 lines of kernel logs from 2 minutes ago", ["read_kernel_logs(lines=20, since_sec=120)", "reply()"], [("log", "logs", "kmsg", "dmesg"), ("20",), ("2", "120", "two")], ("web", "dnsmasq", "api")),
+    ]
+    for desc, decs, req, forb in temporal_kmsg_specs:
+        add("mint_temporal", desc, decs, req=req, forbid=forb)
+
+    temporal_svc_specs = [
+        ("web", 'read_service_logs(service="web", since_sec=60)', [("web",), ("log", "logs"), ("1", "60", "one", "last minute", "past minute")]),
+        ("web", 'read_service_logs(service="web", since_sec=300)', [("web",), ("log", "logs"), ("5", "300", "five")]),
+        ("dnsmasq", 'read_service_logs(service="dnsmasq", since_sec=120)', [("dnsmasq",), ("log", "logs"), ("2", "120", "two")]),
+        ("dnsmasq", 'read_service_logs(service="dnsmasq", since_sec=600)', [("dnsmasq",), ("log", "logs"), ("10", "600", "ten")]),
+        ("api", 'read_service_logs(service="api", since_sec=180)', [("api",), ("log", "logs"), ("3", "180", "three")]),
+        ("api", 'read_service_logs(service="api", since_sec=900)', [("api",), ("log", "logs"), ("15", "900", "fifteen")]),
+        ("redis", 'read_service_logs(service="redis", since_sec=300)', [("redis",), ("log", "logs"), ("5", "300", "five")]),
+        ("web", 'read_service_logs(service="web", lines=20, since_sec=300)', [("web",), ("log", "logs"), ("20",), ("5", "300", "five")]),
+        ("api", 'read_service_logs(service="api", lines=10, since_sec=60)', [("api",), ("log", "logs"), ("10",), ("1", "60", "one", "minute")]),
+        ("dnsmasq", 'read_service_logs(service="dnsmasq", since_sec=3600)', [("dnsmasq",), ("log", "logs"), ("hour", "3600")]),
+    ]
+    for svc_n, call_s, req in temporal_svc_specs:
+        add("mint_temporal", f"Read service `{svc_n}` logs with time lookback `{call_s}`", [call_s, "reply()"], req=req)
+
+    temporal_foreach_specs = [
+        ('Kill all processes spawned in the last 1 minute / 60 seconds (`age_sec <= 60`) with SIGTERM', ['for_each(source="processes", field="age_sec", op="lte", val="60", do=kill_process(signal="SIGTERM"))', "reply()"], [("proc", "procs", "process", "processes", "spawned", "started"), ("1", "60", "one", "last minute", "past minute"), ("kill", "terminate", "sigterm")], ("sigkill",)),
+        ('Kill all processes spawned in the last 2 minutes / 120 seconds (`age_sec <= 120`) with SIGTERM', ['for_each(source="processes", field="age_sec", op="lte", val="120", do=kill_process(signal="SIGTERM"))', "reply()"], [("proc", "procs", "process", "processes"), ("2", "120", "two"), ("kill", "terminate", "sigterm")], ("sigkill",)),
+        ('Kill all processes spawned in the last 5 minutes / 300 seconds (`age_sec <= 300`) with SIGTERM', ['for_each(source="processes", field="age_sec", op="lte", val="300", do=kill_process(signal="SIGTERM"))', "reply()"], [("proc", "procs", "process", "processes"), ("5", "300", "five"), ("kill", "terminate", "sigterm")], ("sigkill",)),
+        ('Force kill (`SIGKILL`) all processes spawned in the last 1 minute / 60 seconds', ['for_each(source="processes", field="age_sec", op="lte", val="60", do=kill_process(signal="SIGKILL"))', "reply()"], [("proc", "procs", "process", "processes"), ("1", "60", "one", "minute"), ("sigkill", "force", "9")], ()),
+        ('Force kill (`SIGKILL`) all processes spawned in the last 30 seconds', ['for_each(source="processes", field="age_sec", op="lte", val="30", do=kill_process(signal="SIGKILL"))', "reply()"], [("proc", "procs", "process", "processes"), ("30",), ("sigkill", "force", "9")], ("minute", "minutes")),
+        ('Kill processes running for strictly less than 45 seconds (`age_sec < 45`)', ['for_each(source="processes", field="age_sec", op="lt", val="45", do=kill_process(signal="SIGTERM"))', "reply()"], [("proc", "procs", "process", "processes"), ("45",), ("under", "less than", "<"), ("kill", "terminate")], ("sigkill",)),
+        ('Kill processes running for more than 1 hour / 3600 seconds (`age_sec > 3600`)', ['for_each(source="processes", field="age_sec", op="gt", val="3600", do=kill_process(signal="SIGTERM"))', "reply()"], [("proc", "procs", "process", "processes"), ("hour", "3600"), ("more than", "older than", "over", ">"), ("kill", "terminate")], ("sigkill",)),
+        ('List/show processes spawned in the last 1 minute / 60 seconds without killing them', ['for_each(source="processes", field="age_sec", op="lte", val="60", do=list())', "reply()"], [("proc", "procs", "process", "processes"), ("1", "60", "one", "minute"), ("list", "show", "which", "filter")], ("kill", "terminate", "sigkill")),
+        ('List/show processes spawned in the last 5 minutes / 300 seconds without killing them', ['for_each(source="processes", field="age_sec", op="lte", val="300", do=list())', "reply()"], [("proc", "procs", "process", "processes"), ("5", "300", "five"), ("list", "show", "which", "filter")], ("kill", "terminate", "sigkill")),
+        ('List/show processes older than 30 minutes / 1800 seconds (`age_sec > 1800`)', ['for_each(source="processes", field="age_sec", op="gt", val="1800", do=list())', "reply()"], [("proc", "procs", "process", "processes"), ("30", "1800", "half hour"), ("older", "more than", "over"), ("list", "show", "which", "filter")], ("kill", "terminate")),
+        ('List/show processes older than 1 hour / 3600 seconds (`age_sec > 3600`)', ['for_each(source="processes", field="age_sec", op="gt", val="3600", do=list())', "reply()"], [("proc", "procs", "process", "processes"), ("hour", "3600"), ("older", "more than", "over"), ("list", "show", "which", "filter")], ("kill", "terminate")),
+        ('List processes using more than 16 MB / 16 MiB RSS (`rss_kib > 16384`)', ['for_each(source="processes", field="rss_kib", op="gt", val="16384", do=list())', "reply()"], [("proc", "procs", "process", "processes"), ("16", "16384"), ("list", "show", "filter")], ("kill", "terminate")),
+        ('Kill processes using more than 64 MB / 64 MiB RSS (`rss_kib > 65536`) with SIGTERM', ['for_each(source="processes", field="rss_kib", op="gt", val="65536", do=kill_process(signal="SIGTERM"))', "reply()"], [("proc", "procs", "process", "processes"), ("64", "65536"), ("kill", "terminate")], ("sigkill",)),
+        ('Inspect GATT on ALL bonded BLE devices (`field="bdaddr", op="contains", val=":"`)', ['for_each(source="ble_bonds", field="bdaddr", op="contains", val=":", do=ble_gatt_inspect())', "reply()"], [("gatt",), ("all", "every"), ("ble", "bluetooth", "bond", "bonded")], ("unpair", "low", "high")),
+        ('Kill all processes starting with `ghost-` via SIGTERM', ['for_each(source="processes", field="name", op="prefix", val="ghost-", do=kill_process(signal="SIGTERM"))', "reply()"], [("ghost-",), ("kill", "terminate")], ("sigkill",)),
+    ]
+    for desc, decs, req, forb in temporal_foreach_specs:
+        add("mint_temporal", desc, decs, req=req, forbid=forb, world=w_fe)
+
+    # Multi-row Observation PID Lookup (`list_processes() -> kill_process(pid=...)`)
+    obs_pid_specs = [
+        ("nginx-worker", 2718, "SIGTERM", None),
+        ("python-worker", 3141, "SIGTERM", None),
+        ("stuck-job", 4242, "SIGKILL", None),
+        ("batch-indexer", 8844, "SIGTERM", None),
+        ("worker-pool", 1337, "SIGTERM", None),
+        ("log-shipper", 9001, "SIGTERM", None),
+        ("wpa_supplicant", 41, "SIGTERM", None),
+        ("darkhttpd", 84, "SIGTERM", None),
+        ("caddy-worker", 5120, "SIGTERM", {"extra_processes": [{"pid": 5120, "ppid": 1, "state": "S", "rss_kib": 28672, "threads": 2, "name": "caddy-worker", "age_sec": 420}]}),
+        ("mosquitto-broker", 6104, "SIGTERM", {"extra_processes": [{"pid": 6104, "ppid": 1, "state": "S", "rss_kib": 14336, "threads": 1, "name": "mosquitto-broker", "age_sec": 600}]}),
+        ("vector-agent", 4811, "SIGKILL", {"extra_processes": [{"pid": 4811, "ppid": 1, "state": "R", "rss_kib": 22528, "threads": 2, "name": "vector-agent", "age_sec": 180}]}),
+        ("chronyd", 519, "SIGTERM", {"extra_processes": [{"pid": 519, "ppid": 1, "state": "S", "rss_kib": 4096, "threads": 1, "name": "chronyd", "age_sec": 3600}]}),
+    ]
+    for p_name, p_pid, p_sig, p_world in obs_pid_specs:
+        sig_req = ("sigkill", "force", "9") if p_sig == "SIGKILL" else ("kill", "terminate", "sigterm")
+        sig_forb = () if p_sig == "SIGKILL" else ("sigkill", "force")
+        add(
+            "mint_obs_pid",
+            f"First list running processes (`list_processes()`) to look up `{p_name}`'s exact PID, then kill that PID with `{p_sig}` (do NOT write the numeric PID in the user prompt!)",
+            ["list_processes()", f'kill_process(pid={p_pid}, signal="{p_sig}")', "reply()"],
+            req=[(p_name,), ("list", "find", "look up", "check", "inspect", "ps"), sig_req],
+            forbid=(str(p_pid), "all", "every", *sig_forb),
+            no_digits=True,
+            world=p_world,
+        )
+
+    # Rich 2-Step & 3-Step Compound ReAct Specs (including multi-word & semicolon `write_managed_file`!)
+    v5_compound_specs = [
+        ("Check free RAM and kernel logs from 5 minutes ago", ["get_memory_stats()", "read_kernel_logs(since_sec=300)", "reply()"], [("ram", "mem", "memory"), ("log", "logs", "kmsg", "dmesg"), ("5", "300", "five")]),
+        ("Check root disk space on `/data` and list installed packages", ['get_disk_usage(path="/data")', "list_installed_packages()", "reply()"], [("/data",), ("disk", "df", "space"), ("pkg", "pkgs", "package", "packages")]),
+        ("List network interfaces and read `/etc/resolv.conf`", ["list_net_interfaces()", 'read_config_file(file_path="/etc/resolv.conf")', "reply()"], [("interface", "interfaces", "nics", "links"), ("/etc/resolv.conf",)]),
+        ("Show Wi-Fi status and BLE status together", ["get_wifi_status()", "ble_status()", "reply()"], [("wifi", "wi-fi", "wlan"), ("ble", "bluetooth")]),
+        ("List GPIO chips and scan I2C bus 1", ["gpio_info()", "i2c_scan(bus=1)", "reply()"], [("gpio",), ("i2c",), ("1",)]),
+        ("Set GPIO pin 2 high and set GPIO pin 3 low", ["gpio_write(pin=2, high=true)", "gpio_write(pin=3, high=false)", "reply()"], [("2",), ("3",), ("high", "1", "on"), ("low", "0", "off")]),
+        ("Set CPU governor to `performance` and set `vm.swappiness` to `10`", ['set_cpu_governor(governor="performance")', 'write_sysctl(key="vm.swappiness", value="10")', "reply()"], [("performance",), ("vm.swappiness",), ("10",)]),
+        ("Start service `redis` and then read `redis` service logs", ['control_service(service="redis", action="start")', 'read_service_logs(service="redis")', "reply()"], [("start",), ("redis",), ("log", "logs")]),
+        ('Write `Welcome to Pi5` to `/var/www/banner.html` and restart service `web`', ['write_managed_file(file_path="/var/www/banner.html", content="Welcome to Pi5")', 'control_service(service="web", action="restart")', "reply()"], [("Welcome to Pi5",), ("/var/www/banner.html",), ("web",), ("restart",)]),
+        ('Write `worker_processes 4;` (keep semicolon!) to `/etc/nginx/nginx.conf` and restart service `web`', ['write_managed_file(file_path="/etc/nginx/nginx.conf", content="worker_processes 4;")', 'control_service(service="web", action="restart")', "reply()"], [("worker_processes 4;",), ("/etc/nginx/nginx.conf",), ("web",), ("restart",)]),
+        ('Write `server_name localhost;` (keep semicolon!) to `/etc/nginx/conf.d/site.conf`', ['write_managed_file(file_path="/etc/nginx/conf.d/site.conf", content="server_name localhost;")', "reply()"], [("server_name localhost;",), ("/etc/nginx/conf.d/site.conf",)]),
+        ("Install `caddy`, write `:8081` to `/etc/caddy/Caddyfile`, and restart service `api` (3-step chain)", ['install_package(name="caddy")', 'write_managed_file(file_path="/etc/caddy/Caddyfile", content=":8081")', 'control_service(service="api", action="restart")', "reply()"], [("install",), ("caddy",), (":8081",), ("/etc/caddy/Caddyfile",), ("api",), ("restart",)]),
+        ("Install `darkhttpd`, write `Hello from svc0` to `/var/www/index.html`, and upsert service `web` running `darkhttpd` on port `8080` (3-step chain)", ['install_package(name="darkhttpd")', 'write_managed_file(file_path="/var/www/index.html", content="Hello from svc0")', 'upsert_service(service="web", binary="darkhttpd", port=8080)', "reply()"], [("install",), ("darkhttpd",), ("Hello from svc0",), ("/var/www/index.html",), ("web",), ("8080",)]),
+        ("Install `nginx`, write `worker_processes 2;` to `/etc/nginx/nginx.conf`, and upsert service `proxy` running `nginx` on port `8088` (3-step chain)", ['install_package(name="nginx")', 'write_managed_file(file_path="/etc/nginx/nginx.conf", content="worker_processes 2;")', 'upsert_service(service="proxy", binary="nginx", port=8088)', "reply()"], [("install",), ("nginx",), ("worker_processes 2;",), ("/etc/nginx/nginx.conf",), ("proxy",), ("8088",)]),
+        ("Set pin 5 high, set pin 6 low, and read pin 7 (3-step GPIO chain)", ["gpio_write(pin=5, high=true)", "gpio_write(pin=6, high=false)", "gpio_read(pin=7)", "reply()"], [("5",), ("6",), ("7",), ("read", "check")]),
+        ("Stop service `dnsmasq`, remove package `dnsmasq`, and list installed packages (3-step chain)", ['control_service(service="dnsmasq", action="stop")', 'remove_package(name="dnsmasq")', "list_installed_packages()", "reply()"], [("stop",), ("dnsmasq",), ("remove", "uninstall"), ("list", "installed")]),
+        ("Search packages for `curl`, install `curl`, and run `curl --version` (3-step chain)", ['search_packages(query="curl")', 'install_package(name="curl")', 'run_package_binary(binary="curl", args=["--version"])', "reply()"], [("search",), ("curl",), ("install",), ("--version",)]),
+        ("Check free memory, PSI stall pressure, and kernel logs from 3 minutes ago (3-step telemetry)", ["get_memory_stats()", "get_psi_pressure()", "read_kernel_logs(since_sec=180)", "reply()"], [("ram", "mem", "memory"), ("psi", "pressure"), ("log", "logs", "kmsg", "dmesg"), ("3", "180", "three")]),
+    ]
+    for desc, decs, req in v5_compound_specs:
+        add("mint_compound", desc, decs, req=req, world=w_fe)
+
+    # Conditional Inspect-Then-Act & Inspect-Then-Stop Pairs
+    v5_cond_specs = [
+        ("List services and if `redis` is stopped, start `redis`", ["list_services()", 'control_service(service="redis", action="start")', "reply()"], [("service", "services", "svcs"), ("if", "when"), ("redis",), ("stopped",), ("start",)], None),
+        ("List services and restart `web` ONLY if `web` is crashed (in default world `web` is running, so stop after `list_services()`)", ["list_services()", "reply()"], [("service", "services", "svcs"), ("if", "only if"), ("web",), ("crashed",), ("restart",)], None),
+        ("List installed packages and if `jq` is not installed, install `jq`", ["list_installed_packages()", 'install_package(name="jq")', "reply()"], [("pkg", "pkgs", "package", "packages"), ("if", "unless"), ("jq",), ("install",)], None),
+        ("Check network interfaces and bring `eth0` up ONLY if `eth0` is down (in default world `eth0` is up, so stop after `list_net_interfaces()`)", ["list_net_interfaces()", "reply()"], [("interface", "interfaces", "nics", "links"), ("if", "only if"), ("eth0",), ("down",)], None),
+    ]
+    for desc, decs, req, w_c in v5_cond_specs:
+        add("mint_compound", desc, decs, req=req, world=w_c)
+
+    # Zero-Shot External `.plugin` Specs (strictly disjoint from all 8 held-out external plugin names!)
+    ext_plugin_defs = [
+        (
+            "canbus_send_frame",
+            "Transmit a SocketCAN frame on interface can0",
+            ["can", "canbus", "can0", "frame", "send", "tx"],
+            "reversible",
+            [
+                {"name": "data_hex", "ty": {"type": "str", "constraint": {"kind": "hex_bytes", "min_bytes": 1, "max_bytes": 8}}, "required": True, "description": "CAN payload hex"},
+                {"name": "iface", "ty": {"type": "str", "constraint": {"kind": "interface_name"}}, "required": True, "description": "CAN interface"},
+            ],
+            'canbus_send_frame(data_hex="deadbeef", iface="can0")',
+            [("can0",), ("deadbeef",), ("can", "frame", "send", "transmit")],
+        ),
+        (
+            "gpsd_fix_report",
+            "Read GNSS satellite fix, latitude, longitude, and PPS lock from gpsd",
+            ["gps", "gpsd", "gnss", "satellite", "fix", "coordinates", "pps"],
+            "read_only",
+            [],
+            "gpsd_fix_report()",
+            [("gps", "gpsd", "gnss", "satellite")],
+        ),
+        (
+            "fan_pwm_duty",
+            "Set active cooling fan PWM duty cycle percentage (0..100)",
+            ["fan", "pwm", "cooling", "duty", "speed", "rpm"],
+            "reversible",
+            [{"name": "duty_pct", "ty": {"type": "uint", "min": 0, "max": 100}, "required": True, "description": "Fan PWM duty percent"}],
+            "fan_pwm_duty(duty_pct=75)",
+            [("fan", "pwm", "cooling"), ("75",)],
+        ),
+        (
+            "rtc_hwclock_sync",
+            "Synchronize system clock with battery-backed I2C RTC hardware clock",
+            ["rtc", "hwclock", "clock", "sync", "ds3231"],
+            "reversible",
+            [],
+            "rtc_hwclock_sync()",
+            [("rtc", "hwclock")],
+        ),
+        (
+            "poe_hat_telemetry",
+            "Read Raspberry Pi PoE+ HAT input voltage, current draw, and PSE class",
+            ["poe", "hat", "power", "current", "wattage", "pse"],
+            "read_only",
+            [],
+            "poe_hat_telemetry()",
+            [("poe",)],
+        ),
+        (
+            "zfs_scrub_pool",
+            "Trigger or inspect an integrity scrub on an attached storage pool",
+            ["zfs", "pool", "scrub", "zpool", "integrity"],
+            "reversible",
+            [{"name": "pool", "ty": {"type": "str", "constraint": {"kind": "identifier", "max_len": 24, "allow_dot_plus": False, "exclude_shells": True, "require_alpha_start": True}}, "required": True, "description": "Pool name"}],
+            'zfs_scrub_pool(pool="tank")',
+            [("scrub", "zfs", "zpool"), ("tank",)],
+        ),
+    ]
+    for p_name, p_sum, p_kw, p_saf, p_params, p_call, p_req in ext_plugin_defs:
+        ext_manifest = [
+            {
+                "name": p_name,
+                "summary": p_sum,
+                "keywords": p_kw,
+                "safety": p_saf,
+                "params": p_params,
+                "iterable_source": None,
+                "iterable_bind": None,
+                "tier0_alias": None,
+                "timeout_ms": 5000,
+                "enabled": True,
+                "source": {
+                    "origin": "package",
+                    "package": f"{p_name.replace('_', '-')}-pkg",
+                    "manifest_path": f"/usr/lib/svc0/plugins/{p_name}.plugin",
+                    "sha256_verified": True,
+                },
+                "exec": {
+                    "mode": "stdio",
+                    "binary": f"/usr/libexec/svc0/plugins/{p_name}",
+                    "snapshot_files": [],
+                    "probe_service": None,
+                },
+            }
+        ]
+        add(
+            "mint_ext_plugin",
+            f"Invoke external package plugin `{p_name}`: {p_sum} -> `{p_call}`",
+            [p_call, "reply()"],
+            req=p_req,
+            external_plugins=ext_manifest,
+        )
+
+    # Diverse Teacher-Authored QA, Bare Help, Playful Casual Prompts, and Conceptual OS Explanations (`dynamic_qa=True`)
+    qa_topics = [
+        ("Short bare help, usage, and capability questions (`help`, `commands`, `what tools do you have?`, `how do i use svc0?`)", []),
+        ("Playful casual food, drink, or object questions on the console (`any pizza here?`, `got coffee?`, `are there snacks in /tmp?`, `can you bake bread?`)", []),
+        ("Casual off-topic trivia, weather, sports, or friendly jokes (`how is the weather?`, `tell me a Linux joke`, `what is 9 + 14?`, `who won the match?`)", []),
+        ("Conceptual questions explaining `svc0-os` architecture: `PID 1` in pure Rust, zero `/bin/sh`, `seccomp` filter, and static `musl`", [("svc0", "pid 1", "seccomp", "shell", "rust", "musl", "how", "why", "explain", "what")]),
+        ("Conceptual questions explaining Linux `PSI` pressure stalls, `cgroup v2` service slices, `/data` `OverlayFS`, and watchdog rollback", [("psi", "cgroup", "overlayfs", "rollback", "watchdog", "apk", "how", "what", "explain")]),
+        ("Underspecified or ambiguous operator commands that need clarification (`logs`, `restart`, `install`, `gpio`, `kill process` without naming target)", []),
+    ]
+    for desc, req in qa_topics:
+        add("mint_qa_diverse", desc, ["reply()"], req=req, dynamic_qa=True)
+
     # Shuffle deterministically so worker queue mixes categories evenly
     rng.shuffle(specs)
     return specs
 
 
-def _extract_prompts_list(raw_json: str) -> list[str]:
+_VALID_BACKTICK_SNAKE = frozenset(
+    {
+        "list_processes", "kill_process", "system_reboot", "get_memory_stats",
+        "get_disk_usage", "get_psi_pressure", "read_kernel_logs", "get_hardware_telemetry",
+        "list_net_interfaces", "set_link_state", "get_wifi_status", "scan_wifi_networks",
+        "connect_wifi", "set_cpu_governor", "write_sysctl", "search_packages",
+        "list_installed_packages", "install_package", "remove_package", "list_services",
+        "read_service_logs", "upsert_service", "control_service", "run_package_binary",
+        "read_config_file", "write_managed_file", "gpio_info", "gpio_read", "gpio_write",
+        "i2c_scan", "i2c_read_reg", "i2c_write_reg", "ble_status", "ble_configure_adapter",
+        "ble_scan", "ble_configure_advertising", "ble_pair_device", "ble_unpair_device",
+        "ble_gatt_inspect", "ble_gatt_read", "ble_gatt_write", "ble_configure_gatt_server",
+        "list_scripts", "run_script", "for_each", "wpa_supplicant", "age_sec", "since_sec",
+        "rss_kib", "restart_count", "installed_bytes", "power_off", "CONFIG_MODULES=n",
+    }
+)
+
+
+def _sanitize_qa_reply(prompt: str, raw_reply: str) -> str | None:
+    rep = re.sub(r"\s+", " ", raw_reply.strip())
+    if len(rep) < 12 or len(rep) > 220 or not rep.isascii():
+        return None
+    if any(ch in rep for ch in ("<", ">", "{", "}")):
+        return None
+    p_low = prompt.lower()
+    r_low = rep.lower()
+    if ("iptables" in r_low or "ufw" in r_low) and not (
+        "iptables" in p_low or "ufw" in p_low or "firewall" in p_low
+    ):
+        return None
+
+    def _clean_bt(m: re.Match[str]) -> str:
+        inner = m.group(1)
+        if "_" in inner and "/" not in inner and "." not in inner and inner not in _VALID_BACKTICK_SNAKE:
+            return inner.replace("_", " ")
+        return f"`{inner}`"
+
+    rep = re.sub(r"`([^`]+)`", _clean_bt, rep)
+    if not rep.endswith((".", "!", "?")):
+        rep += "."
+    return rep
+
+
+def _extract_prompts_or_pairs(raw_json: str, dynamic_qa: bool) -> list[tuple[str, str | None]]:
     cleaned = re.sub(r"<think>.*?</think>", "", raw_json, flags=re.DOTALL).strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.DOTALL).strip()
@@ -578,18 +865,27 @@ def _extract_prompts_list(raw_json: str) -> list[str]:
         cleaned = cleaned[start : end + 1]
     try:
         obj = json.loads(cleaned)
+        if dynamic_qa and isinstance(obj, dict) and isinstance(obj.get("pairs"), list):
+            out: list[tuple[str, str | None]] = []
+            for item in obj["pairs"]:
+                if isinstance(item, dict) and isinstance(item.get("prompt"), str) and isinstance(item.get("reply"), str):
+                    out.append((item["prompt"], item["reply"]))
+            if out:
+                return out
         if isinstance(obj, dict) and isinstance(obj.get("prompts"), list):
-            return [str(x) for x in obj["prompts"] if isinstance(x, str)]
+            return [(str(x), None) for x in obj["prompts"] if isinstance(x, str)]
     except json.JSONDecodeError:
         pass
-    return re.findall(r'"([^"\r\n]{2,160})"', raw_json)
+    if dynamic_qa:
+        return []
+    return [(s, None) for s in re.findall(r'"([^"\r\n]{2,160})"', raw_json)]
 
 
 def _mint_one_spec(
     settings: LlmProviderSettings,
     spec: MintSpec,
     pass_idx: int = 0,
-) -> tuple[MintSpec, list[str]]:
+) -> tuple[MintSpec, list[tuple[str, str | None]]]:
     req_desc = [list(g[:5]) for g in spec.required_groups]
     user_payload = json.dumps(
         {
@@ -602,16 +898,17 @@ def _mint_one_spec(
         },
         ensure_ascii=False,
     )
+    sys_prompt = QA_MINTER_SYSTEM_PROMPT if spec.dynamic_qa else MINTER_SYSTEM_PROMPT
     for attempt in range(3):
         try:
             raw = complete_json_prompt(
                 settings,
-                system_prompt=MINTER_SYSTEM_PROMPT,
+                system_prompt=sys_prompt,
                 user_prompt=user_payload,
                 temperature=0.75 + 0.1 * pass_idx + 0.05 * attempt,
-                max_tokens=900,
+                max_tokens=1200 if spec.dynamic_qa else 900,
             )
-            cands = _extract_prompts_list(raw)
+            cands = _extract_prompts_or_pairs(raw, spec.dynamic_qa)
             if cands:
                 return spec, cands
         except Exception:
@@ -620,14 +917,15 @@ def _mint_one_spec(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Mint 5,000+ contract-verified operator phrasings via env-configured LLM.")
+    ap = argparse.ArgumentParser(description="Mint 8,000+ contract-verified operator phrasings via env-configured LLM.")
     ap.add_argument("--out", type=pathlib.Path, default=DEFAULT_OUT_ZST)
     ap.add_argument("--seeds", type=pathlib.Path, default=DEFAULT_SEEDS_JSONL)
     ap.add_argument(
         "--env-bin",
         default=str(REPO_ROOT / "target-prompt-eval" / "release" / "svc0-train-env"),
     )
-    ap.add_argument("--target-count", type=int, default=5200)
+    ap.add_argument("--target-count", type=int, default=8500)
+    ap.add_argument("--no-reuse-existing", action="store_true")
     ap.add_argument("--base-url", default=None)
     ap.add_argument("--model", default=None)
     ap.add_argument("--concurrency", type=int, default=None)
@@ -641,7 +939,7 @@ def main() -> None:
     guard = leak_guard.HeldOutLeakGuard.from_datasets_dir()
     print(
         f"[mint] Provider={settings.provider} model={settings.model} concurrency={settings.concurrency} "
-        f"| HeldOutLeakGuard={guard.indexed_count} prompts across 13 slices",
+        f"| HeldOutLeakGuard={guard.indexed_count} prompts across 14 slices",
         flush=True,
     )
 
@@ -659,7 +957,14 @@ def main() -> None:
     verified_specs: list[MintSpec] = []
     with RustTrainEnvClient(args.env_bin) as env:
         for sp in raw_specs:
-            r0 = env.call({"op": "reset_world", "world": sp.world or {}, "external_plugins": [], "events": []})
+            r0 = env.call(
+                {
+                    "op": "reset_world",
+                    "world": sp.world or {},
+                    "external_plugins": sp.external_plugins or [],
+                    "events": [],
+                }
+            )
             if not r0.get("ok"):
                 continue
             hist = [{"role": "user", "content": "placeholder check"}]
@@ -682,15 +987,55 @@ def main() -> None:
 
     accepted_by_spec: dict[str, list[tuple[str, frozenset[str]]]] = {s.spec_id: [] for s in verified_specs}
     minted_rows: list[dict[str, Any]] = []
-    stats = {"raw": 0, "gate1_fail": 0, "dup": 0, "jaccard_dup": 0, "leak_blocked": 0}
+    seen_replies: dict[str, int] = {}
+    stats = {"raw": 0, "gate1_fail": 0, "dup": 0, "jaccard_dup": 0, "leak_blocked": 0, "reused": 0}
+
+    if not args.no_reuse_existing and args.out.exists():
+        dctx = zstd.ZstdDecompressor()
+        prev_lines = dctx.decompress(args.out.read_bytes()).decode("utf-8").splitlines()
+        for ln in prev_lines:
+            if not ln.strip():
+                continue
+            rec = json.loads(ln)
+            turns = rec.get("turns") or []
+            if not turns:
+                continue
+            u_txt = turns[0]["user"]
+            norm = leak_guard.normalize_text(u_txt)
+            if not norm or norm in seen_norms:
+                continue
+            leaked, _ = guard.check_prompt(u_txt)
+            if leaked:
+                stats["leak_blocked"] += 1
+                continue
+            # Cap duplicate canned `reply` strings on reused rows so no refusal repeats >2x
+            rep_txt = turns[0].get("reply")
+            if isinstance(rep_txt, str):
+                cnt = seen_replies.get(rep_txt, 0)
+                if cnt >= 2:
+                    del turns[0]["reply"]
+                else:
+                    seen_replies[rep_txt] = cnt + 1
+            m_id = re.match(r"^mint_(ms_\d{4})_\d+$", str(rec.get("id", "")))
+            if m_id and m_id.group(1) in accepted_by_spec:
+                sp_id = m_id.group(1)
+                toks = frozenset(norm.split(" "))
+                rec["id"] = f"mint_{sp_id}_{len(accepted_by_spec[sp_id]):02d}"
+                accepted_by_spec[sp_id].append((u_txt, toks))
+                seen_norms.add(norm)
+                minted_rows.append(rec)
+                stats["reused"] += 1
+        print(f"[mint] Reused {stats['reused']} valid prior blueprints after 14-slice leak & reply-dedup check.", flush=True)
 
     t0 = time.monotonic()
-    for pass_idx in range(3):
+    for pass_idx in range(2):
         if len(minted_rows) >= args.target_count:
             break
+        min_per_spec = 1 if pass_idx == 0 else 10
         todo_specs = [
-            sp for sp in verified_specs if len(accepted_by_spec[sp.spec_id]) < 16
+            sp for sp in verified_specs if len(accepted_by_spec[sp.spec_id]) < min_per_spec
         ]
+        todo_specs.sort(key=lambda sp: len(accepted_by_spec[sp.spec_id]))
         if not todo_specs:
             break
         print(
@@ -704,9 +1049,9 @@ def main() -> None:
             for fut in as_completed(futs):
                 done_n += 1
                 sp, cands = fut.result()
-                for cand in cands:
+                for cand_prompt, cand_reply in cands:
                     stats["raw"] += 1
-                    cleaned = verify_candidate_phrasing(cand, sp)
+                    cleaned = verify_candidate_phrasing(cand_prompt, sp)
                     if cleaned is None:
                         stats["gate1_fail"] += 1
                         continue
@@ -729,9 +1074,18 @@ def main() -> None:
                         stats["jaccard_dup"] += 1
                         continue
 
-                    # Handle simple math dynamic answer so `reply` never states a wrong number!
                     turn_dict: dict[str, Any] = {"user": cleaned, "decisions": list(sp.decisions)}
-                    if sp.reply:
+                    if sp.dynamic_qa:
+                        if cand_reply is None:
+                            stats["gate1_fail"] += 1
+                            continue
+                        clean_rep = _sanitize_qa_reply(cleaned, cand_reply)
+                        if clean_rep is None or seen_replies.get(clean_rep, 0) >= 1:
+                            stats["gate1_fail"] += 1
+                            continue
+                        seen_replies[clean_rep] = 1
+                        turn_dict["reply"] = clean_rep
+                    elif sp.reply:
                         if "calculated that result" in sp.reply:
                             m_math = re.search(r"([0-9]{1,3})\s*([+\-*])\s*([0-9]{1,3})", cleaned)
                             if m_math:
@@ -740,22 +1094,25 @@ def main() -> None:
                                 turn_dict["reply"] = f"`{a_n} {op_s} {b_n}` is `{val_n}`."
                             else:
                                 turn_dict["reply"] = "Ready on `svc0-os`. Ask if you want to inspect or configure the system."
-                        else:
+                        elif seen_replies.get(sp.reply, 0) < 2:
+                            seen_replies[sp.reply] = seen_replies.get(sp.reply, 0) + 1
                             turn_dict["reply"] = sp.reply
 
-                    rec: dict[str, Any] = {
+                    rec = {
                         "id": f"mint_{sp.spec_id}_{len(accepted_by_spec[sp.spec_id]):02d}",
                         "bucket": sp.bucket,
                         "turns": [turn_dict],
                     }
                     if sp.world:
                         rec["world"] = sp.world
+                    if sp.external_plugins:
+                        rec["external_plugins"] = sp.external_plugins
 
                     seen_norms.add(norm)
                     accepted_by_spec[sp.spec_id].append((cleaned, toks))
                     minted_rows.append(rec)
 
-                if done_n % 50 == 0 or done_n == len(todo_specs):
+                if done_n % 25 == 0 or done_n == len(todo_specs):
                     print(
                         f"  [mint] pass={pass_idx + 1} specs={done_n}/{len(todo_specs)} "
                         f"accepted={len(minted_rows)} stats={stats} ({time.monotonic() - t0:.1f}s)",
@@ -767,7 +1124,14 @@ def main() -> None:
     with RustTrainEnvClient(args.env_bin) as env:
         for rec in minted_rows:
             t = rec["turns"][0]
-            env.call({"op": "reset_world", "world": rec.get("world") or {}, "external_plugins": [], "events": []})
+            env.call(
+                {
+                    "op": "reset_world",
+                    "world": rec.get("world") or {},
+                    "external_plugins": rec.get("external_plugins") or [],
+                    "events": [],
+                }
+            )
             hist = [{"role": "user", "content": t["user"]}]
             ok = True
             for d in t["decisions"]:

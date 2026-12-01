@@ -1,5 +1,5 @@
 use abi_contract::{
-    ParamType, PluginSpec, StringConstraint, ToolSafetyClass, MAX_BINARY_ARGS,
+    ParamType, PluginSpec, StringConstraint, ToolSafetyClass, MAX_BINARY_ARGS, MAX_LOG_SINCE_SEC,
     MAX_SERVICE_LOG_LINES,
 };
 
@@ -26,7 +26,8 @@ pub fn specs() -> Vec<PluginSpec> {
             "Read ring-buffered stdout and stderr lines for a supervised service",
             &[
                 "logs", "log", "svc", "service", "stdout", "stderr", "output", "tail",
-                "journal", "debug", "error",
+                "journal", "debug", "error", "since", "ago", "minute", "minutes", "recent",
+                "seconds",
             ],
             ToolSafetyClass::ReadOnly,
             vec![
@@ -37,6 +38,7 @@ pub fn specs() -> Vec<PluginSpec> {
                             max_len: 32,
                             allow_dot_plus: false,
                             exclude_shells: false,
+                            require_alpha_start: true,
                         },
                     },
                     true,
@@ -50,6 +52,15 @@ pub fn specs() -> Vec<PluginSpec> {
                     },
                     false,
                     "Max log lines to return (1..=40)",
+                ),
+                param(
+                    "since_sec",
+                    ParamType::Uint {
+                        min: 1,
+                        max: u64::from(MAX_LOG_SINCE_SEC),
+                    },
+                    false,
+                    "Optional lookback window in seconds (1..=86400)",
                 ),
             ],
             Some("!logs"),
@@ -72,6 +83,7 @@ pub fn specs() -> Vec<PluginSpec> {
                             max_len: 32,
                             allow_dot_plus: false,
                             exclude_shells: false,
+                            require_alpha_start: true,
                         },
                     },
                     true,
@@ -84,6 +96,7 @@ pub fn specs() -> Vec<PluginSpec> {
                             max_len: 32,
                             allow_dot_plus: true,
                             exclude_shells: true,
+                            require_alpha_start: false,
                         },
                     },
                     true,
@@ -128,6 +141,7 @@ pub fn specs() -> Vec<PluginSpec> {
                             max_len: 32,
                             allow_dot_plus: false,
                             exclude_shells: false,
+                            require_alpha_start: true,
                         },
                     },
                     true,
@@ -162,6 +176,7 @@ pub fn specs() -> Vec<PluginSpec> {
                             max_len: 32,
                             allow_dot_plus: true,
                             exclude_shells: true,
+                            require_alpha_start: false,
                         },
                     },
                     true,

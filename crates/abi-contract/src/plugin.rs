@@ -27,14 +27,16 @@ pub const MAX_PLUGIN_STATE_BYTES: usize = 64 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StringConstraint {
-    /// Identifier `[a-zA-Z0-9_+][a-zA-Z0-9._+-]*` up to `max_len`, optionally allowing `.`/`+`
-    /// and optionally excluding `FORBIDDEN_SHELL_BINARIES`.
+    /// Identifier `[a-zA-Z0-9_+][a-zA-Z0-9._+-]*` up to `max_len`, optionally allowing `.`/`+`,
+    /// optionally excluding `FORBIDDEN_SHELL_BINARIES`, and optionally requiring `[a-zA-Z]` at byte 0.
     Identifier {
         max_len: u8,
         #[serde(default)]
         allow_dot_plus: bool,
         #[serde(default)]
         exclude_shells: bool,
+        #[serde(default)]
+        require_alpha_start: bool,
     },
     /// Network interface name (`1..=15` chars, no `/` or `..`).
     InterfaceName,
@@ -108,10 +110,16 @@ impl StringConstraint {
                 max_len,
                 allow_dot_plus,
                 exclude_shells,
+                require_alpha_start,
             } => {
                 if s.is_empty() || s.len() > (*max_len as usize) {
                     return Err(format!(
                         "identifier '{s}' must be 1..={max_len} characters"
+                    ));
+                }
+                if *require_alpha_start && !s.as_bytes()[0].is_ascii_alphabetic() {
+                    return Err(format!(
+                        "identifier '{s}' must start with an ASCII letter"
                     ));
                 }
                 if *exclude_shells && (s.starts_with('.') || s.starts_with('-')) {
@@ -794,7 +802,7 @@ fn canonical_arg_keys_for<'a>(
     let preferred: &[&str] = match tool_name {
         "list_processes" => &["limit"],
         "get_disk_usage" => &["path"],
-        "read_kernel_logs" => &["lines"],
+        "read_kernel_logs" => &["lines", "since_sec"],
         "set_link_state" => &["iface", "up", "mtu"],
         "set_cpu_governor" => &["governor"],
         "write_sysctl" => &["key", "value"],
@@ -802,7 +810,7 @@ fn canonical_arg_keys_for<'a>(
         "system_reboot" => &["mode"],
         "search_packages" => &["query"],
         "install_package" | "remove_package" => &["name"],
-        "read_service_logs" => &["service", "lines"],
+        "read_service_logs" => &["service", "lines", "since_sec"],
         "upsert_service" => &["service", "binary", "args", "port"],
         "control_service" => &["service", "action"],
         "run_package_binary" => &["binary", "args"],
@@ -944,9 +952,12 @@ impl SysAdminTool {
                 name: "get_psi_pressure".into(),
                 args,
             },
-            Self::ReadKernelLogs { lines } => {
+            Self::ReadKernelLogs { lines, since_sec } => {
                 if let Some(n) = lines {
                     args.insert("lines".into(), PluginValue::Uint(*n as u64));
+                }
+                if let Some(s) = since_sec {
+                    args.insert("since_sec".into(), PluginValue::Uint(u64::from(*s)));
                 }
                 PluginCall {
                     name: "read_kernel_logs".into(),
@@ -1038,10 +1049,17 @@ impl SysAdminTool {
                 name: "list_services".into(),
                 args,
             },
-            Self::ReadServiceLogs { service, lines } => {
+            Self::ReadServiceLogs {
+                service,
+                lines,
+                since_sec,
+            } => {
                 args.insert("service".into(), PluginValue::Str(service.clone()));
                 if let Some(n) = lines {
                     args.insert("lines".into(), PluginValue::Uint(*n as u64));
+                }
+                if let Some(s) = since_sec {
+                    args.insert("since_sec".into(), PluginValue::Uint(u64::from(*s)));
                 }
                 PluginCall {
                     name: "read_service_logs".into(),
@@ -1575,9 +1593,16 @@ impl SysAdminTool {
                 Self::GetPsiPressure
             }
             "read_kernel_logs" => {
-                check_only_keys(&["lines"])?;
+                check_only_keys(&["lines", "since_sec"])?;
+                let since_sec = match opt_u64("since_sec")? {
+                    Some(s) => {
+                        Some(u32::try_from(s).map_err(|_| format!("since_sec {s} overflows u32"))?)
+                    }
+                    None => None,
+                };
                 Self::ReadKernelLogs {
                     lines: opt_u64("lines")?.map(|n| n as usize),
+                    since_sec,
                 }
             }
             "get_hardware_telemetry" => {
@@ -1664,10 +1689,17 @@ impl SysAdminTool {
                 Self::ListServices
             }
             "read_service_logs" => {
-                check_only_keys(&["service", "lines"])?;
+                check_only_keys(&["service", "lines", "since_sec"])?;
+                let since_sec = match opt_u64("since_sec")? {
+                    Some(s) => {
+                        Some(u32::try_from(s).map_err(|_| format!("since_sec {s} overflows u32"))?)
+                    }
+                    None => None,
+                };
                 Self::ReadServiceLogs {
                     service: req_str("service")?,
                     lines: opt_u64("lines")?.map(|n| n as usize),
+                    since_sec,
                 }
             }
             "upsert_service" => {

@@ -519,6 +519,7 @@ pub fn builtin_iterable_sources() -> Vec<IterableSourceSpec> {
             id_field: "pid".to_string(),
             id_kind: IterableFieldKind::Int,
             fields: BTreeMap::from([
+                ("age_sec".to_string(), IterableFieldKind::Int),
                 ("name".to_string(), IterableFieldKind::Str),
                 ("pid".to_string(), IterableFieldKind::Int),
                 ("ppid".to_string(), IterableFieldKind::Int),

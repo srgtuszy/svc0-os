@@ -378,9 +378,13 @@ impl CompositeSyscallExecutor {
             SysAdminTool::ListServices => {
                 Some(self.supervisor.list_services().map(ToolOutput::Services))
             }
-            SysAdminTool::ReadServiceLogs { service, lines } => Some(
+            SysAdminTool::ReadServiceLogs {
+                service,
+                lines,
+                since_sec,
+            } => Some(
                 self.supervisor
-                    .read_logs(service, *lines)
+                    .read_logs(service, *lines, *since_sec)
                     .map(ToolOutput::ServiceLogs),
             ),
             SysAdminTool::UpsertService {
@@ -1451,6 +1455,7 @@ mod tests {
                             max_len: 32,
                             allow_dot_plus: false,
                             exclude_shells: true,
+                            require_alpha_start: false,
                         },
                     },
                     required: true,

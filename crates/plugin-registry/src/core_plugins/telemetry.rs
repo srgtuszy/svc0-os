@@ -1,4 +1,6 @@
-use abi_contract::{ParamType, PluginSpec, StringConstraint, ToolSafetyClass, MAX_KMSG_LINES};
+use abi_contract::{
+    ParamType, PluginSpec, StringConstraint, ToolSafetyClass, MAX_KMSG_LINES, MAX_LOG_SINCE_SEC,
+};
 
 use super::{core_spec, param};
 
@@ -56,18 +58,30 @@ pub fn specs() -> Vec<PluginSpec> {
             "Read recent Linux kernel ring-buffer messages from /dev/kmsg",
             &[
                 "dmesg", "kmsg", "kernel", "log", "logs", "ring", "oom", "panic", "warn",
-                "driver", "error", "boot",
+                "driver", "error", "boot", "since", "ago", "minute", "minutes", "recent",
+                "seconds",
             ],
             ToolSafetyClass::ReadOnly,
-            vec![param(
-                "lines",
-                ParamType::Uint {
-                    min: 1,
-                    max: MAX_KMSG_LINES as u64,
-                },
-                false,
-                "Max kmsg entries to return (1..=25)",
-            )],
+            vec![
+                param(
+                    "lines",
+                    ParamType::Uint {
+                        min: 1,
+                        max: MAX_KMSG_LINES as u64,
+                    },
+                    false,
+                    "Max kmsg entries to return (1..=25)",
+                ),
+                param(
+                    "since_sec",
+                    ParamType::Uint {
+                        min: 1,
+                        max: u64::from(MAX_LOG_SINCE_SEC),
+                    },
+                    false,
+                    "Optional lookback window in seconds (1..=86400)",
+                ),
+            ],
             Some("!kmsg"),
             2_000,
         ),

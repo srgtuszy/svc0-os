@@ -394,6 +394,7 @@ pub fn specs() -> Vec<PluginSpec> {
                             max_len: 32,
                             allow_dot_plus: false,
                             exclude_shells: false,
+                            require_alpha_start: false,
                         },
                     },
                     false,

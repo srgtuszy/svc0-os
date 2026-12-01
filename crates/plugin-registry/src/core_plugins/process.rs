@@ -10,7 +10,8 @@ pub fn specs() -> Vec<PluginSpec> {
             "List top processes sorted descending by RSS memory",
             &[
                 "ps", "top", "htop", "proc", "procs", "process", "processes", "running", "list",
-                "jobs", "pid", "rss", "oom", "hog", "task", "tasks", "cpu", "memory",
+                "jobs", "pid", "rss", "oom", "hog", "task", "tasks", "cpu", "memory", "age",
+                "spawned", "recent", "young", "minute", "minutes", "ago",
             ],
             ToolSafetyClass::ReadOnly,
             vec![param(
@@ -31,7 +32,8 @@ pub fn specs() -> Vec<PluginSpec> {
             "Send SIGTERM or SIGKILL to a process (PID <= 1 blocked)",
             &[
                 "kill", "pkill", "signal", "sigterm", "sigkill", "terminate", "stop", "pid",
-                "process", "oom", "hog", "hang",
+                "process", "oom", "hog", "hang", "age", "spawned", "recent", "young", "minute",
+                "minutes", "ago",
             ],
             ToolSafetyClass::Destructive,
             vec![

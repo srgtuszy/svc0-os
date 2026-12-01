@@ -33,7 +33,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const STOP_GRACE_PERIOD: Duration = Duration::from_millis(250);
 const PROBE_TCP_ATTEMPTS: usize = 12;
@@ -52,7 +52,7 @@ struct ManagedService {
     running: Option<RunningInstance>,
     last_exit_code: Option<i32>,
     restart_count: u32,
-    logs: Arc<Mutex<VecDeque<String>>>,
+    logs: Arc<Mutex<VecDeque<(Instant, String)>>>,
 }
 
 impl ManagedService {
@@ -247,6 +247,7 @@ impl ServiceSupervisor {
         &self,
         service: &str,
         lines: Option<usize>,
+        since_sec: Option<u32>,
     ) -> Result<ServiceLogOutput, String> {
         validate_service_name(service)?;
         let logs_arc = {
@@ -264,11 +265,17 @@ impl ServiceSupervisor {
         let limit = lines
             .unwrap_or(MAX_SERVICE_LOG_LINES)
             .min(MAX_SERVICE_LOG_LINES);
+        let max_age = since_sec.map(|sec| Duration::from_secs(u64::from(sec)));
         let ring = logs_arc
             .lock()
             .map_err(|_| "service log ring mutex poisoned".to_string())?;
-        let skip = ring.len().saturating_sub(limit);
-        let collected = ring.iter().skip(skip).cloned().collect();
+        let filtered: Vec<String> = ring
+            .iter()
+            .filter(|(ts, _)| max_age.is_none_or(|win| ts.elapsed() <= win))
+            .map(|(_, line)| line.clone())
+            .collect();
+        let skip = filtered.len().saturating_sub(limit);
+        let collected = filtered.into_iter().skip(skip).collect();
 
         Ok(ServiceLogOutput {
             service: service.to_string(),
@@ -514,7 +521,7 @@ impl ServiceSupervisor {
     fn inspect_probe_target(
         &self,
         service: &str,
-    ) -> Result<(bool, Option<u16>, Arc<Mutex<VecDeque<String>>>), String> {
+    ) -> Result<(bool, Option<u16>, Arc<Mutex<VecDeque<(Instant, String)>>>), String> {
         let mut guard = self
             .services
             .lock()
@@ -661,7 +668,7 @@ impl ServiceSupervisor {
     }
 }
 
-fn format_last_three_logs(logs: &Arc<Mutex<VecDeque<String>>>) -> String {
+fn format_last_three_logs(logs: &Arc<Mutex<VecDeque<(Instant, String)>>>) -> String {
     let Ok(guard) = logs.lock() else {
         return "<log mutex poisoned>".to_string();
     };
@@ -672,7 +679,7 @@ fn format_last_three_logs(logs: &Arc<Mutex<VecDeque<String>>>) -> String {
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
-        .map(String::as_str)
+        .map(|(_, s)| s.as_str())
         .collect();
     if tail.is_empty() {
         "<no logs captured>".to_string()

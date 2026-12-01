@@ -87,12 +87,11 @@ pub(crate) fn is_forbidden_shell_name(name: &str) -> bool {
         .any(|sh| name.eq_ignore_ascii_case(sh))
 }
 
-/// Validate a supervised service identifier (`1..=32` chars `[a-zA-Z0-9_-]`, no leading `.`/`-`).
+/// Validate a supervised service identifier (`1..=32` chars `[a-zA-Z][a-zA-Z0-9_-]*`).
 pub(crate) fn validate_service_name(service: &str) -> Result<(), String> {
     if service.is_empty()
         || service.len() > 32
-        || service.starts_with('.')
-        || service.starts_with('-')
+        || !service.as_bytes()[0].is_ascii_alphabetic()
         || !service
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')

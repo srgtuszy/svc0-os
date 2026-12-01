@@ -24,6 +24,8 @@ pub const MAX_KMSG_LINES: usize = 25;
 pub const MAX_PACKAGE_ROWS: usize = 20;
 /// Hard ceiling on service log lines returned per call.
 pub const MAX_SERVICE_LOG_LINES: usize = 40;
+/// Hard ceiling on log lookback window in seconds (`86,400` s = 24 hours).
+pub const MAX_LOG_SINCE_SEC: u32 = 86_400;
 /// Hard ceiling on CLI arguments passed to a supervised or one-shot binary.
 pub const MAX_BINARY_ARGS: usize = 8;
 /// Hard ceiling on managed file content written via `WriteManagedFile` (16 KiB).
@@ -283,6 +285,8 @@ pub enum SysAdminTool {
     ReadKernelLogs {
         #[serde(default)]
         lines: Option<usize>,
+        #[serde(default)]
+        since_sec: Option<u32>,
     },
     /// Read CPU governor, online core count, thermal zones, and optional Stage-2 rail sensors.
     #[serde(deserialize_with = "deserialize_strict_unit")]
@@ -335,6 +339,8 @@ pub enum SysAdminTool {
         service: String,
         #[serde(default)]
         lines: Option<usize>,
+        #[serde(default)]
+        since_sec: Option<u32>,
     },
     /// Register or update a supervised daemon in a dedicated cgroup v2 slice and start it.
     UpsertService {
@@ -575,6 +581,10 @@ fn is_valid_identifier(s: &str, max_len: usize, allow_dot_plus: bool) -> bool {
     })
 }
 
+fn is_valid_service_identifier(s: &str) -> bool {
+    is_valid_identifier(s, 32, false) && s.as_bytes()[0].is_ascii_alphabetic()
+}
+
 pub(crate) fn is_valid_managed_file_path(p: &str) -> bool {
     if p.is_empty()
         || p.len() > 512
@@ -802,8 +812,29 @@ impl SysAdminTool {
                 }
                 Ok(())
             }
-            Self::ReadServiceLogs { service, .. } | Self::ControlService { service, .. } => {
-                if !is_valid_identifier(service, 32, false) {
+            Self::ReadKernelLogs { since_sec, .. } => {
+                if let Some(s) = since_sec {
+                    if *s == 0 || *s > MAX_LOG_SINCE_SEC {
+                        return Err(ContractValidationError::InvalidLogWindow(*s));
+                    }
+                }
+                Ok(())
+            }
+            Self::ReadServiceLogs {
+                service, since_sec, ..
+            } => {
+                if !is_valid_service_identifier(service) {
+                    return Err(ContractValidationError::InvalidServiceName(service.clone()));
+                }
+                if let Some(s) = since_sec {
+                    if *s == 0 || *s > MAX_LOG_SINCE_SEC {
+                        return Err(ContractValidationError::InvalidLogWindow(*s));
+                    }
+                }
+                Ok(())
+            }
+            Self::ControlService { service, .. } => {
+                if !is_valid_service_identifier(service) {
                     return Err(ContractValidationError::InvalidServiceName(service.clone()));
                 }
                 Ok(())
@@ -814,7 +845,7 @@ impl SysAdminTool {
                 args,
                 port,
             } => {
-                if !is_valid_identifier(service, 32, false) {
+                if !is_valid_service_identifier(service) {
                     return Err(ContractValidationError::InvalidServiceName(service.clone()));
                 }
                 validate_binary_and_args(binary, args)?;
@@ -1279,6 +1310,8 @@ pub enum ContractValidationError {
     InvalidPackageName(String),
     #[error("invalid service identifier '{0}'")]
     InvalidServiceName(String),
+    #[error("log lookback window {0}s out of bounds (1..={MAX_LOG_SINCE_SEC})")]
+    InvalidLogWindow(u32),
     #[error("forbidden or invalid binary '{0}' (shells and path traversal are banned)")]
     ForbiddenBinary(String),
     #[error("too many binary arguments ({0} > {MAX_BINARY_ARGS})")]
@@ -1451,6 +1484,8 @@ pub struct ProcessSummary {
     pub rss_kib: u64,
     pub threads: u32,
     pub name: String,
+    #[serde(default)]
+    pub age_sec: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1823,7 +1858,13 @@ impl ToolResult {
                 let top: Vec<String> = rows
                     .iter()
                     .take(MAX_PROCESS_ROWS)
-                    .map(|p| format!("{}(pid={},{}KiB)", p.name, p.pid, p.rss_kib))
+                    .map(|p| {
+                        if p.age_sec > 0 {
+                            format!("{}(pid={},{}KiB,age={}s)", p.name, p.pid, p.rss_kib, p.age_sec)
+                        } else {
+                            format!("{}(pid={},{}KiB)", p.name, p.pid, p.rss_kib)
+                        }
+                    })
                     .collect();
                 format!("{} processes; top RSS: {}", rows.len(), top.join(", "))
             }

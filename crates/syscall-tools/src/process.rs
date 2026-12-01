@@ -6,7 +6,22 @@ use abi_contract::{
 use procfs::process::{all_processes, Process};
 use std::collections::BTreeMap;
 
-fn build_process_summary(proc: &Process, page_size_bytes: u64) -> Option<ProcessSummary> {
+fn read_uptime_secs_and_clk_tck() -> (u64, u64) {
+    let uptime_secs = std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+        .map(|v| v.max(0.0) as u64)
+        .unwrap_or(0);
+    let clk_tck = procfs::ticks_per_second().max(1);
+    (uptime_secs, clk_tck)
+}
+
+fn build_process_summary(
+    proc: &Process,
+    page_size_bytes: u64,
+    uptime_secs: u64,
+    clk_tck: u64,
+) -> Option<ProcessSummary> {
     let stat = proc.stat().ok()?;
     let rss_kib = match proc.statm() {
         Ok(statm) => statm.resident.saturating_mul(page_size_bytes) / 1024,
@@ -16,6 +31,8 @@ fn build_process_summary(proc: &Process, page_size_bytes: u64) -> Option<Process
             .and_then(|st| st.vmrss)
             .unwrap_or(0),
     };
+    let start_secs = stat.starttime / clk_tck.max(1);
+    let age_sec = uptime_secs.saturating_sub(start_secs);
 
     Some(ProcessSummary {
         pid: u32::try_from(stat.pid).ok()?,
@@ -24,6 +41,7 @@ fn build_process_summary(proc: &Process, page_size_bytes: u64) -> Option<Process
         rss_kib,
         threads: u32::try_from(stat.num_threads.max(1)).unwrap_or(1),
         name: stat.comm,
+        age_sec,
     })
 }
 
@@ -37,13 +55,14 @@ pub(crate) fn sort_and_cap_processes(rows: &mut Vec<ProcessSummary>, limit: Opti
 /// Enumerate processes from `/proc`, sorted descending by RSS and capped at `MAX_PROCESS_ROWS`.
 pub fn list_processes(limit: Option<usize>) -> Result<Vec<ProcessSummary>, String> {
     let page_size_bytes = procfs::page_size();
+    let (uptime_secs, clk_tck) = read_uptime_secs_and_clk_tck();
     let iter = all_processes().map_err(|e| format!("failed to read /proc: {e}"))?;
     let mut rows = Vec::new();
     for entry in iter {
         let Ok(proc) = entry else {
             continue;
         };
-        if let Some(summary) = build_process_summary(&proc, page_size_bytes) {
+        if let Some(summary) = build_process_summary(&proc, page_size_bytes, uptime_secs, clk_tck) {
             rows.push(summary);
         }
     }
@@ -55,6 +74,7 @@ pub fn list_processes(limit: Option<usize>) -> Result<Vec<ProcessSummary>, Strin
 /// marking `PID <= 1`, `/init`, the current process group, and `gemma-worker` as protected.
 pub fn collect_process_iterable_items() -> Result<Vec<IterableItem>, String> {
     let page_size_bytes = procfs::page_size();
+    let (uptime_secs, clk_tck) = read_uptime_secs_and_clk_tck();
     let self_pid = std::process::id();
     let iter = all_processes().map_err(|e| format!("failed to read /proc: {e}"))?;
     let mut rows = Vec::new();
@@ -65,7 +85,7 @@ pub fn collect_process_iterable_items() -> Result<Vec<IterableItem>, String> {
         let Ok(status) = proc.status() else {
             continue;
         };
-        if let Some(summary) = build_process_summary(&proc, page_size_bytes) {
+        if let Some(summary) = build_process_summary(&proc, page_size_bytes, uptime_secs, clk_tck) {
             if status.tgid != (summary.pid as i32) {
                 continue;
             }
@@ -86,8 +106,9 @@ pub fn collect_process_iterable_items() -> Result<Vec<IterableItem>, String> {
             IterableItem {
                 id: p.pid.to_string(),
                 id_is_int: true,
-                label: format!("{}(pid={},{}KiB)", p.name, p.pid, p.rss_kib),
+                label: format!("{}(pid={},{}KiB,age={}s)", p.name, p.pid, p.rss_kib, p.age_sec),
                 fields: BTreeMap::from([
+                    ("age_sec".into(), PluginValue::Int(p.age_sec as i64)),
                     ("name".into(), PluginValue::Str(p.name)),
                     ("pid".into(), PluginValue::Int(p.pid as i64)),
                     ("ppid".into(), PluginValue::Int(p.ppid as i64)),
@@ -112,7 +133,8 @@ pub fn describe_pid(pid: u32) -> Option<ProcessSummary> {
         return None;
     }
     let page_size_bytes = procfs::page_size();
-    build_process_summary(&proc, page_size_bytes)
+    let (uptime_secs, clk_tck) = read_uptime_secs_and_clk_tck();
+    build_process_summary(&proc, page_size_bytes, uptime_secs, clk_tck)
 }
 
 /// Send `SIGTERM` or `SIGKILL` to `pid`.
@@ -181,6 +203,7 @@ mod tests {
             rss_kib,
             threads: 1,
             name: name.to_string(),
+            age_sec: 0,
         }
     }
 

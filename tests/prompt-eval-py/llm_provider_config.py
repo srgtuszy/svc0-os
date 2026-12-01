@@ -231,6 +231,24 @@ def build_antigravity_agent_config(
     return LocalAgentConfig(**kwargs)
 
 
+import threading
+
+_OPENAI_TLS = threading.local()
+
+
+def _get_thread_openai_client(base_url: str | None, api_key: str) -> Any:
+    from openai import OpenAI
+
+    cache: dict[tuple[str | None, str], Any] = getattr(_OPENAI_TLS, "clients", {})
+    key = (base_url, api_key)
+    client = cache.get(key)
+    if client is None:
+        client = OpenAI(base_url=base_url, api_key=api_key)
+        cache[key] = client
+        _OPENAI_TLS.clients = cache
+    return client
+
+
 def complete_json_prompt(
     settings: LlmProviderSettings,
     *,
@@ -241,11 +259,9 @@ def complete_json_prompt(
 ) -> str:
     """Run one single-turn JSON completion across `openai`, `gemini`, or `vertex` providers."""
     if settings.provider == "openai":
-        from openai import OpenAI
-
-        client = OpenAI(
-            base_url=settings.base_url,
-            api_key=settings.api_key or "local-no-key",
+        client = _get_thread_openai_client(
+            settings.base_url,
+            settings.api_key or "local-no-key",
         )
         assert settings.model is not None
         resp = client.chat.completions.create(

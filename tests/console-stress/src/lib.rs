@@ -28,7 +28,7 @@ impl SyscallExecutor for RecExec {
         Ok(())
     }
     fn describe_pid(&self, pid: u32) -> Option<ProcessSummary> {
-        Some(ProcessSummary { pid, ppid: 1, state: 'S', rss_kib: 1, threads: 1, name: "victim".into() })
+        Some(ProcessSummary { pid, ppid: 1, state: 'S', rss_kib: 1, threads: 1, name: "victim".into(), age_sec: 0 })
     }
 }
 

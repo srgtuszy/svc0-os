@@ -1417,6 +1417,7 @@ pub(crate) mod test_support {
                 rss_kib: 65536,
                 threads: 1,
                 name: "chaos-memhog".into(),
+                age_sec: 0,
             })
         }
     }
@@ -2378,6 +2379,7 @@ mod tests {
                         max_len: 16,
                         allow_dot_plus: false,
                         exclude_shells: true,
+                        require_alpha_start: false,
                     },
                 },
                 required: true,

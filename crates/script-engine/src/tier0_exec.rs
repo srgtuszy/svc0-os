@@ -1050,6 +1050,7 @@ pub fn parse_script_tier0_line(line: &str) -> Result<ScriptTier0Action, String> 
             };
             Ok(ScriptTier0Action::Tool(SysAdminTool::ReadKernelLogs {
                 lines,
+                since_sec: None,
             }))
         }
         "!hw" => Ok(ScriptTier0Action::Tool(SysAdminTool::GetHardwareTelemetry)),
@@ -1221,6 +1222,7 @@ pub fn parse_script_tier0_line(line: &str) -> Result<ScriptTier0Action, String> 
             Ok(ScriptTier0Action::Tool(SysAdminTool::ReadServiceLogs {
                 service: parts[0].to_string(),
                 lines,
+                since_sec: None,
             }))
         }
         "!run" => {

@@ -255,11 +255,19 @@ pub fn parse_kmsg_record(record: &str) -> Result<KmsgEntry, String> {
     })
 }
 
-pub fn read_kernel_logs(lines: Option<usize>) -> Result<Vec<KmsgEntry>, String> {
+pub fn read_kernel_logs(
+    lines: Option<usize>,
+    since_sec: Option<u32>,
+) -> Result<Vec<KmsgEntry>, String> {
     let cap = lines.unwrap_or(DEFAULT_KMSG_LINES).min(MAX_KMSG_LINES);
     if cap == 0 {
         return Ok(Vec::new());
     }
+
+    let now_us = fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+        .map(|sec| (sec.max(0.0) * 1_000_000.0) as u64);
 
     let fd = open(
         "/dev/kmsg",
@@ -268,7 +276,8 @@ pub fn read_kernel_logs(lines: Option<usize>) -> Result<Vec<KmsgEntry>, String> 
     )
     .map_err(|e| format!("failed to open /dev/kmsg: {e}"))?;
 
-    let mut ring: VecDeque<KmsgEntry> = VecDeque::with_capacity(cap);
+    let mut all_recent: VecDeque<KmsgEntry> = VecDeque::with_capacity(256);
+    let mut max_seen_us = 0_u64;
     let mut buf = [0u8; 8192];
 
     loop {
@@ -277,10 +286,11 @@ pub fn read_kernel_logs(lines: Option<usize>) -> Result<Vec<KmsgEntry>, String> 
             Ok(n) => {
                 let raw = String::from_utf8_lossy(&buf[..n]);
                 if let Ok(entry) = parse_kmsg_record(&raw) {
-                    if ring.len() == cap {
-                        ring.pop_front();
+                    max_seen_us = max_seen_us.max(entry.timestamp_us);
+                    if all_recent.len() == 512 {
+                        all_recent.pop_front();
                     }
-                    ring.push_back(entry);
+                    all_recent.push_back(entry);
                 }
             }
             Err(Errno::AGAIN) => break,
@@ -291,7 +301,20 @@ pub fn read_kernel_logs(lines: Option<usize>) -> Result<Vec<KmsgEntry>, String> 
         }
     }
 
-    Ok(ring.into_iter().collect())
+    let min_ts_us = since_sec.map(|sec| {
+        let ref_us = now_us.unwrap_or(max_seen_us).max(max_seen_us);
+        ref_us.saturating_sub(u64::from(sec).saturating_mul(1_000_000))
+    });
+
+    let mut filtered: Vec<KmsgEntry> = all_recent
+        .into_iter()
+        .filter(|e| min_ts_us.is_none_or(|min_u| e.timestamp_us >= min_u))
+        .collect();
+    if filtered.len() > cap {
+        let skip = filtered.len() - cap;
+        filtered.drain(0..skip);
+    }
+    Ok(filtered)
 }
 
 // ---------------------------------------------------------------------------

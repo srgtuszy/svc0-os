@@ -70,7 +70,10 @@ fn random_tool(rng: &mut Rng) -> SysAdminTool {
         },
         3 => SysAdminTool::ListNetInterfaces,
         4 => SysAdminTool::GetPsiPressure,
-        5 => SysAdminTool::ReadKernelLogs { lines: opt_usize(rng) },
+        5 => SysAdminTool::ReadKernelLogs {
+            lines: opt_usize(rng),
+            since_sec: (rng.below(2) == 0).then(|| [1u32, 60, 300, 3600, 86_400][rng.below(5)]),
+        },
         6 => SysAdminTool::GetHardwareTelemetry,
         7 => SysAdminTool::SetLinkState {
             iface: IFACES[rng.below(5)].into(),

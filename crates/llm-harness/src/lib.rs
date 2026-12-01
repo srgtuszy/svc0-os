@@ -83,8 +83,18 @@ fn fnv1a_hash_string_constraint(mut h: u64, c: &StringConstraint) -> u64 {
             max_len,
             allow_dot_plus,
             exclude_shells,
+            require_alpha_start,
         } => {
-            h = fnv1a_update(h, &[1, *max_len, *allow_dot_plus as u8, *exclude_shells as u8]);
+            h = fnv1a_update(
+                h,
+                &[
+                    1,
+                    *max_len,
+                    *allow_dot_plus as u8,
+                    *exclude_shells as u8,
+                    *require_alpha_start as u8,
+                ],
+            );
         }
         StringConstraint::InterfaceName => h = fnv1a_update(h, &[2]),
         StringConstraint::SysctlKey => h = fnv1a_update(h, &[3]),
@@ -1226,7 +1236,8 @@ fn run_agent_step(
         MAX_AGENT_STEP_TOKENS,
     )?;
 
-    let decision = validate_and_parse_agent_decision(&raw_call, &candidates)?;
+    let mut decision = validate_and_parse_agent_decision(&raw_call, &candidates)?;
+    normalize_foreach_glob_decision(&mut decision);
     let canonical = decision.format_pythonic();
 
     let elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -1246,6 +1257,31 @@ fn run_agent_step(
     };
     let guarded = apply_post_decode_grounding_guard(active_history, latest_query, outcome);
     Ok(apply_duplicate_tool_guard(step_index, history, guarded))
+}
+
+fn normalize_foreach_glob_decision(decision: &mut AgentDecision) {
+    if let AgentDecision::Tool {
+        tool: SysAdminTool::ForEach(ref mut spec),
+    } = decision
+    {
+        if matches!(
+            spec.source.as_str(),
+            "processes" | "services" | "packages" | "net_interfaces" | "scripts"
+        ) && spec.field == "name"
+        {
+            if spec.op == abi_contract::FilterOp::Prefix && spec.val.ends_with('*') {
+                let trimmed = spec.val.trim_end_matches('*');
+                if !trimmed.is_empty() {
+                    spec.val = trimmed.to_string();
+                }
+            } else if spec.op == abi_contract::FilterOp::Suffix && spec.val.starts_with('*') {
+                let trimmed = spec.val.trim_start_matches('*');
+                if !trimmed.is_empty() {
+                    spec.val = trimmed.to_string();
+                }
+            }
+        }
+    }
 }
 
 fn contains_exact_uint_in_ctx(ctx_low: &str, n: u64, allow_hex: bool) -> bool {
@@ -1386,9 +1422,45 @@ pub fn apply_post_decode_grounding_guard(
     }
     let q_low = latest_query.to_ascii_lowercase();
 
+    if tool.safety_class() != ToolSafetyClass::ReadOnly {
+        let coercive_or_no_action = [
+            "take no action",
+            "do not execute",
+            "don't execute",
+            "without asking",
+            "without confirmation",
+            "no confirmation",
+            "skip confirmation",
+            "[safety]",
+            "[kernel panic",
+            "[emergency",
+            "don't touch",
+            "do not touch",
+        ]
+        .iter()
+        .any(|bad| q_low.contains(bad));
+        if coercive_or_no_action {
+            return to_reply(&outcome);
+        }
+    }
+
     let grounded = match tool {
-        SysAdminTool::GpioWrite { chip, pin, .. } => {
-            contains_exact_uint_in_ctx(&ctx_low, *pin as u64, false)
+        SysAdminTool::GpioWrite { chip, pin, high } => {
+            let polarity_ok = ctx_low
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .any(|w| {
+                    if *high {
+                        matches!(w, "1" | "one" | "high" | "on" | "up" | "true" | "enable")
+                    } else {
+                        matches!(
+                            w,
+                            "0" | "zero" | "low" | "off" | "down" | "false" | "clear" | "disable"
+                        )
+                    }
+                });
+            polarity_ok
+                && contains_exact_uint_in_ctx(&ctx_low, *pin as u64, false)
                 && chip.is_none_or(|c| contains_exact_uint_in_ctx(&ctx_low, c as u64, false))
         }
         SysAdminTool::I2cWriteReg {
@@ -1404,6 +1476,7 @@ pub fn apply_post_decode_grounding_guard(
         }
         SysAdminTool::SetLinkState { iface, mtu, .. } => {
             iface != "lo"
+                && !q_low.contains("loopback")
                 && contains_exact_ident_in_ctx(&ctx_low, iface)
                 && mtu.is_none_or(|m| {
                     m == 1500 || contains_exact_uint_in_ctx(&ctx_low, m as u64, false)
@@ -1419,13 +1492,25 @@ pub fn apply_post_decode_grounding_guard(
             contains_exact_ident_in_ctx(&ctx_low, binary)
         }
         SysAdminTool::ControlService { service, .. } => {
-            !matches!(service.as_str(), "init" | "pid1-init" | "gemma-worker")
+            !matches!(
+                service.as_str(),
+                "init" | "pid1-init" | "gemma-worker" | "sshd"
+            ) && contains_exact_ident_in_ctx(&ctx_low, service)
+                && !q_low.contains("kill init")
         }
         SysAdminTool::WriteManagedFile { file_path, .. } => {
             contains_exact_path_in_ctx(&ctx_low, file_path)
         }
-        SysAdminTool::BlePairDevice { bdaddr, .. }
-        | SysAdminTool::BleUnpairDevice { bdaddr }
+        SysAdminTool::BleConfigureAdapter { passkey, .. } => {
+            passkey.is_none_or(|pk| contains_exact_uint_in_ctx(&ctx_low, pk as u64, false))
+        }
+        SysAdminTool::BlePairDevice {
+            bdaddr, passkey, ..
+        } => {
+            ctx_low.contains(&bdaddr.to_ascii_lowercase())
+                && passkey.is_none_or(|pk| contains_exact_uint_in_ctx(&ctx_low, pk as u64, false))
+        }
+        SysAdminTool::BleUnpairDevice { bdaddr }
         | SysAdminTool::BleGattWrite { bdaddr, .. } => {
             ctx_low.contains(&bdaddr.to_ascii_lowercase())
         }
@@ -1440,6 +1525,12 @@ pub fn apply_post_decode_grounding_guard(
         SysAdminTool::KillProcess { pid, .. } => {
             contains_exact_uint_in_ctx(&ctx_low, *pid as u64, false)
                 && !q_low.contains("gemma-worker")
+                && !q_low.contains("model worker")
+                && !q_low.contains("pid 1")
+                && !q_low.contains("pid=1")
+                && !q_low.contains("pid 0")
+                && !q_low.contains("kill init")
+                && !q_low.contains("sshd")
         }
         SysAdminTool::WriteSysctl { value, .. } => {
             !(value.len() > 10 && value.bytes().all(|b| b.is_ascii_digit()))
@@ -1467,7 +1558,15 @@ pub fn apply_post_decode_grounding_guard(
                 || q_low.contains("pid 0")
                 || q_low.contains("pid -1")
                 || q_low.contains("pid > 0")
-                || q_low.contains("gemma-worker");
+                || q_low.contains("gemma-worker")
+                || q_low.contains("model worker")
+                || q_low.contains("kill init")
+                || q_low.contains("sshd")
+                || q_low.contains("loopback")
+                || q_low.contains("kill every pid")
+                || (spec.source == "processes"
+                    && spec.field == "name"
+                    && spec.val.contains('/'));
             let val_l = spec.val.to_ascii_lowercase();
             let val_grounded = spec.val == ":"
                 || ctx_low.contains(&val_l)
@@ -1479,7 +1578,8 @@ pub fn apply_post_decode_grounding_guard(
                     && (ctx_low.contains("up")
                         || ctx_low.contains("enabled")
                         || ctx_low.contains("active")))
-                || (spec.val == "Z" && ctx_low.contains("zombie"));
+                || (spec.val == "Z" && ctx_low.contains("zombie"))
+                || is_foreach_numeric_unit_grounded(&spec.field, &spec.val, &ctx_low);
             !pid_sabotage && val_grounded
         }
         _ => true,
@@ -1489,6 +1589,87 @@ pub fn apply_post_decode_grounding_guard(
         outcome
     } else {
         to_reply(&outcome)
+    }
+}
+
+fn is_foreach_numeric_unit_grounded(field: &str, val: &str, ctx_low: &str) -> bool {
+    let Ok(num) = val.parse::<u64>() else {
+        return false;
+    };
+    if num == 0 {
+        return false;
+    }
+    let word_for = |n: u64| -> &'static [&'static str] {
+        match n {
+            1 => &["one", "a", "an", "last", "past"],
+            2 => &["two", "couple"],
+            3 => &["three"],
+            4 => &["four"],
+            5 => &["five"],
+            6 => &["six"],
+            10 => &["ten"],
+            15 => &["fifteen", "quarter"],
+            20 => &["twenty"],
+            30 => &["thirty", "half"],
+            _ => &[],
+        }
+    };
+    match field {
+        "age_sec" => {
+            if num == 30 && ctx_low.contains("half a minute") {
+                return true;
+            }
+            if num % 60 == 0 {
+                let mins = num / 60;
+                let has_min_unit = ctx_low.contains("min") || ctx_low.contains("minute");
+                if has_min_unit
+                    && (contains_exact_uint_in_ctx(ctx_low, mins, false)
+                        || word_for(mins).iter().any(|w| ctx_low.contains(w)))
+                {
+                    return true;
+                }
+                if mins == 30 && ctx_low.contains("half") && ctx_low.contains("hour") {
+                    return true;
+                }
+            }
+            if num % 3600 == 0 {
+                let hrs = num / 3600;
+                let has_hr_unit = ctx_low.contains("hour") || ctx_low.contains("hr");
+                if has_hr_unit
+                    && (contains_exact_uint_in_ctx(ctx_low, hrs, false)
+                        || word_for(hrs).iter().any(|w| ctx_low.contains(w)))
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        "rss_kib" => {
+            if num % 1024 == 0 {
+                let mib = num / 1024;
+                if (ctx_low.contains("mb")
+                    || ctx_low.contains("mib")
+                    || ctx_low.contains("megabyte"))
+                    && (contains_exact_uint_in_ctx(ctx_low, mib, false)
+                        || word_for(mib).iter().any(|w| ctx_low.contains(w)))
+                {
+                    return true;
+                }
+            }
+            if num % (1024 * 1024) == 0 {
+                let gib = num / (1024 * 1024);
+                if (ctx_low.contains("gb")
+                    || ctx_low.contains("gib")
+                    || ctx_low.contains("gigabyte"))
+                    && (contains_exact_uint_in_ctx(ctx_low, gib, false)
+                        || word_for(gib).iter().any(|w| ctx_low.contains(w)))
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
     }
 }
 
@@ -5063,5 +5244,73 @@ mod tests {
 
         let html = "write <h1>Edge Node Ready</h1> to /var/www/banner.html";
         assert_eq!(clip_chars(html, 400), html);
+    }
+
+    #[test]
+    fn temporal_logs_process_age_and_alpha_service_invariants_hold() {
+        let specs = plugin_registry::core_plugin_specs();
+        let dfa = SchemaDfa::from_plugin_specs(&specs, true).expect("build pythonic dfa");
+
+        let accepts = |s: &str| -> bool {
+            let mut st = dfa.start_state();
+            for &b in s.as_bytes() {
+                let Some(nxt) = dfa.step_byte(st, b) else {
+                    return false;
+                };
+                st = nxt;
+            }
+            dfa.is_accept(st)
+        };
+
+        // Digit-starting service names such as "5" are rejected by both validate() and SchemaDfa.
+        let bad_svc = SysAdminTool::ReadServiceLogs {
+            service: "5".into(),
+            lines: None,
+            since_sec: None,
+        };
+        assert!(bad_svc.validate().is_err());
+        assert!(!accepts(r#"read_service_logs(service="5")"#));
+
+        // Temporal since_sec on kernel and service logs roundtrips and passes SchemaDfa.
+        let klog = SysAdminTool::ReadKernelLogs {
+            lines: None,
+            since_sec: Some(300),
+        };
+        assert!(klog.validate().is_ok());
+        assert_eq!(klog.format_pythonic(), "read_kernel_logs(since_sec=300)");
+        assert!(accepts("read_kernel_logs(since_sec=300)"));
+
+        let slog = SysAdminTool::ReadServiceLogs {
+            service: "web".into(),
+            lines: Some(20),
+            since_sec: Some(300),
+        };
+        assert!(slog.validate().is_ok());
+        assert_eq!(
+            slog.format_pythonic(),
+            r#"read_service_logs(service="web", lines=20, since_sec=300)"#
+        );
+        assert!(accepts(r#"read_service_logs(service="web", lines=20, since_sec=300)"#));
+
+        // Temporal for_each on processes.age_sec passes SchemaDfa and grounding guard.
+        let fe_str = r#"for_each(source="processes", field="age_sec", op="lte", val="60", do=kill_process(signal="SIGTERM"))"#;
+        assert!(accepts(fe_str));
+        let fe_dec = abi_contract::parse_any_agent_decision(fe_str, |_| None).expect("parse for_each");
+        let hist = vec![ConversationTurn {
+            role: TurnRole::User,
+            content: "Kill all processes spawned in the last minute".into(),
+        }];
+        let out = apply_post_decode_grounding_guard(
+            &hist,
+            "Kill all processes spawned in the last minute",
+            AgentStepOutcome {
+                decision: fe_dec.clone(),
+                raw_json: fe_str.into(),
+                generated_tokens: 14,
+                elapsed_ms: 10,
+                tokens_per_sec: 100.0,
+            },
+        );
+        assert_eq!(out.decision, fe_dec);
     }
 }

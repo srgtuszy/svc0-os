@@ -82,13 +82,13 @@ impl LlmConstrainedEngine for ScriptedAgentEngine {
 
 #[test]
 fn golden_adk_evalsets_cover_all_44_core_tools_and_9_slices() {
-    let sets = load_evalsets(None).expect("all 13 ADK .evalset.json files must parse");
-    assert_eq!(sets.len(), 13, "expected 13 golden slice evalset files");
+    let sets = load_evalsets(None).expect("all 14 ADK .evalset.json files must parse");
+    assert_eq!(sets.len(), 14, "expected 14 golden slice evalset files");
 
     let total_cases: usize = sets.iter().map(|s| s.eval_cases.len()).sum();
     assert!(
-        total_cases >= 540,
-        "expected >= 540 golden prompt cases across 13 slices, got {total_cases}"
+        total_cases >= 650,
+        "expected >= 650 golden prompt cases across 14 slices, got {total_cases}"
     );
 
     let core = sets

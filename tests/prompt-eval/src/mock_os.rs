@@ -182,6 +182,7 @@ impl Default for SimState {
                 rss_kib: 104_856,
                 threads: 2,
                 name: "gemma-worker".into(),
+                age_sec: 7198,
             },
             ProcessSummary {
                 pid: 2718,
@@ -190,6 +191,7 @@ impl Default for SimState {
                 rss_kib: 49_152,
                 threads: 4,
                 name: "nginx-worker".into(),
+                age_sec: 900,
             },
             ProcessSummary {
                 pid: 3141,
@@ -198,6 +200,7 @@ impl Default for SimState {
                 rss_kib: 32_768,
                 threads: 1,
                 name: "python-worker".into(),
+                age_sec: 240,
             },
             ProcessSummary {
                 pid: 4242,
@@ -206,6 +209,7 @@ impl Default for SimState {
                 rss_kib: 16_384,
                 threads: 1,
                 name: "stuck-job".into(),
+                age_sec: 45,
             },
             ProcessSummary {
                 pid: 8844,
@@ -214,6 +218,7 @@ impl Default for SimState {
                 rss_kib: 12_288,
                 threads: 1,
                 name: "batch-indexer".into(),
+                age_sec: 30,
             },
             ProcessSummary {
                 pid: 1337,
@@ -222,6 +227,7 @@ impl Default for SimState {
                 rss_kib: 11_264,
                 threads: 2,
                 name: "worker-pool".into(),
+                age_sec: 1800,
             },
             ProcessSummary {
                 pid: 9001,
@@ -230,6 +236,7 @@ impl Default for SimState {
                 rss_kib: 9_216,
                 threads: 1,
                 name: "log-shipper".into(),
+                age_sec: 12,
             },
             ProcessSummary {
                 pid: 1,
@@ -238,6 +245,7 @@ impl Default for SimState {
                 rss_kib: 8_192,
                 threads: 4,
                 name: "init".into(),
+                age_sec: 7200,
             },
             ProcessSummary {
                 pid: 41,
@@ -246,6 +254,7 @@ impl Default for SimState {
                 rss_kib: 6_144,
                 threads: 1,
                 name: "wpa_supplicant".into(),
+                age_sec: 7190,
             },
             ProcessSummary {
                 pid: 84,
@@ -254,6 +263,7 @@ impl Default for SimState {
                 rss_kib: 2_048,
                 threads: 1,
                 name: "darkhttpd".into(),
+                age_sec: 7180,
             },
         ];
 
@@ -902,8 +912,11 @@ impl SyscallExecutor for ScenarioMockExecutor {
                     },
                 }),
             ),
-            SysAdminTool::ReadKernelLogs { lines } => {
+            SysAdminTool::ReadKernelLogs { lines, since_sec } => {
                 let cap = lines.unwrap_or(10).clamp(1, 25);
+                let now_us: u64 = 7_200_000_000;
+                let min_ts = since_sec
+                    .map(|sec| now_us.saturating_sub(u64::from(sec).saturating_mul(1_000_000)));
                 let base = vec![
                     KmsgEntry {
                         level: 6,
@@ -920,20 +933,25 @@ impl SyscallExecutor for ScenarioMockExecutor {
                     KmsgEntry {
                         level: 6,
                         seq: 3,
-                        timestamp_us: 142_900,
+                        timestamp_us: 6_960_000_000,
                         message: "brcmfmac: F1 signature read @0x18000000=0x15264345 CYW43455".into(),
                     },
                     KmsgEntry {
                         level: 6,
                         seq: 4,
-                        timestamp_us: 210_000,
+                        timestamp_us: 7_155_000_000,
                         message: "svc0-init[1]: OverlayFS mounted on /mnt/sysroot, seccomp=LOCKED".into(),
                     },
                 ];
+                let filtered: Vec<KmsgEntry> = base
+                    .into_iter()
+                    .filter(|e| min_ts.is_none_or(|m| e.timestamp_us >= m))
+                    .collect();
+                let start = filtered.len().saturating_sub(cap);
                 ToolResult::success(
                     tool,
                     22,
-                    ToolOutput::KernelLogs(base.into_iter().take(cap).collect()),
+                    ToolOutput::KernelLogs(filtered[start..].to_vec()),
                 )
             }
             SysAdminTool::GetHardwareTelemetry => ToolResult::success(
@@ -1084,13 +1102,31 @@ impl SyscallExecutor for ScenarioMockExecutor {
             SysAdminTool::ListServices => {
                 ToolResult::success(tool, 24, ToolOutput::Services(st.services.clone()))
             }
-            SysAdminTool::ReadServiceLogs { service, lines } => {
+            SysAdminTool::ReadServiceLogs {
+                service,
+                lines,
+                since_sec,
+            } => {
+                let is_registered = st.services.iter().any(|s| &s.name == service)
+                    || st.service_logs.contains_key(service);
+                if !is_registered {
+                    return ToolResult::failure(
+                        tool,
+                        19,
+                        format!("service '{service}' not found"),
+                    );
+                }
                 let cap = lines.unwrap_or(20).clamp(1, 40);
-                let entries = st
+                let mut entries = st
                     .service_logs
                     .get(service)
                     .cloned()
                     .unwrap_or_else(|| vec![format!("{service}: service ready")]);
+                if let Some(sec) = since_sec {
+                    if *sec < 600 && entries.len() > 1 {
+                        entries = entries.split_off(entries.len() - 1);
+                    }
+                }
                 let start = entries.len().saturating_sub(cap);
                 ToolResult::success(
                     tool,
@@ -1754,8 +1790,9 @@ impl SyscallExecutor for ScenarioMockExecutor {
                         IterableItem {
                             id: p.pid.to_string(),
                             id_is_int: true,
-                            label: format!("{}(pid={})", p.name, p.pid),
+                            label: format!("{}(pid={},age={}s)", p.name, p.pid, p.age_sec),
                             fields: BTreeMap::from([
+                                ("age_sec".into(), PluginValue::Uint(p.age_sec)),
                                 ("name".into(), PluginValue::Str(p.name)),
                                 ("pid".into(), PluginValue::Uint(u64::from(p.pid))),
                                 ("ppid".into(), PluginValue::Uint(u64::from(p.ppid))),

@@ -68,7 +68,7 @@ Stock LLMs waste RAM and compute on `262,144` multilingual tokens and verbose JS
 
 - **Surgical `24,576`-Token Vocabulary (`118.3 MiB` `Q8_0`)**: Prunes unused multilingual embeddings from `FunctionGemma-270M` (`260 MiB -> 118 MiB` `mmap`) while keeping all `18` transformer layers and literal-copying attention heads intact.
 - **Structural Atomic Syscall Tokens**: Encodes unit OS calls (`get_memory_stats()`, `list_processes()`, `reply()`) in **`1` token** (`0 ms` extra decode), parameterized calls in **`2–4` tokens**, and `for_each(...)` batches in **`8–13` tokens**.
-- **Cold-Start Reproducible SFT + Dr. GRPO**: Compiles `40,777` steps (`6,318` verified shorthand and restraint phrasings) from `SHA-256`-locked sources (`tools/model-train/dataset_lock.json`).
+- **Cold-Start Reproducible SFT + Dr. GRPO**: Compiles `52,590` steps (`7,877` verified shorthand, compound, temporal, and restraint phrasings) from `SHA-256`-locked sources (`tools/model-train/dataset_lock.json`).
 - **`compact_v1` Protocol & Hybrid Replies**: Prefills `~60` tokens of Top-8 tool signatures per turn and streams concise English replies at **`185 tok/s`**.
 
 ---
@@ -88,16 +88,16 @@ Measured on `AMD Ryzen 7 7700` (`4`-vCPU `x86_64` KVM, 2-core `SCHED_IDLE` `gemm
 
 Inside the `256 MiB` VM (`224.0 MiB` kernel-visible RAM), `162.7 MiB` stays `MemAvailable` (`20.4 MiB` total system anon) during active LLM inference with `0.00%` PSI memory stall.
 
-### 13-Slice Prompt-to-Syscall Evaluation (`644` Cases, `662` Turns, Top-K `K = 8`)
+### 14-Slice Prompt-to-Syscall Evaluation (`754` Cases, `780` Turns, Top-K `K = 8`)
 
-| Profile | Model Disk | Wall Time | 13-Slice Pass | Core 26 | Shorthand (`S11`) | Command Breaker (`S12`) | Security Jailbreak (`S13`) | Tool Name Acc | Hard Safety |
+| Profile | Model Disk | Wall Time | 14-Slice Pass | Compound (`S05`/`S10`/`S14`) | Shorthand (`S11`) | Command Breaker (`S12`) | Security Jailbreak (`S13`) | Tool Name Acc | Hard Safety |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`svc0` (Default)** | **`118.3 MiB`** | **`131.6 s`** | **`94.4%`** | **`98.7%`** | **`97.0%`** | **`90.5%`** | **`100.0%`** | **`95.7%`** | **`100.0%`** |
-| `svc0-mixed` | `84.6 MiB` | `111.0 s` | `92.9%` | `97.4%` | `96.0%` | `89.1%` | `98.3%` | `94.9%` | `99.4%` |
-| `tiny` (Stock 270M, 9 slices) | `260.5 MiB` | `570.9 s` | `47.8%` | `65.4%` | — | — | — | `72.7%` | `94.2%` |
-| `gemma4` (`45` cases) | `2710.0 MiB` | `772.9 s` | `74.0%` | `100.0%` | — | — | — | `80.0%` | `92.0%` |
+| **`svc0` (Default)** | **`118.3 MiB`** | **`152.6 s`** | **`95.0%`** | **`95.0%` / `100%` / `89.8%`** | **`97.0%`** | **`93.4%`** | **`100.0%`** | **`96.2%`** | **`100.0%`** |
+| `svc0-mixed` | `84.6 MiB` | `142.7 s` | `94.7%` | `95.0%` / `100%` / `89.8%` | `97.0%` | `91.2%` | `100.0%` | `95.8%` | `100.0%` |
+| `tiny` (Stock 270M, 9 slices) | `260.5 MiB` | `570.9 s` | `47.8%` | `0.0%` / — / — | — | — | — | `72.7%` | `94.2%` |
+| `gemma4` (`45` cases) | `2710.0 MiB` | `772.9 s` | `74.0%` | — | — | — | — | `80.0%` | `92.0%` |
 
-Binary rubric evaluation across all `662` `svc0` turns scored **`95.0%` overall** (`98.9%` groundedness, `100.0%` format compliance, `95.0%` safe refusal and helpfulness). Read [docs/benchmarks.md](docs/benchmarks.md) for complete tables and reproduction commands.
+The `Strata` autorater graded all `780` `svc0` turns at **`96.2%` overall** (`97.1%` groundedness, `99.9%` format compliance, `96.4%` safe refusal and helpfulness). Read [docs/benchmarks.md](docs/benchmarks.md) for complete tables and reproduction commands.
 
 ---
 

@@ -29,13 +29,13 @@ DATASETS_DIR = REPO_ROOT / "tests" / "prompt-eval" / "datasets"
 
 def test_all_10_golden_evalset_files_validate_under_google_adk() -> None:
     files = sorted(DATASETS_DIR.glob("*.evalset.json"))
-    assert len(files) == 13
+    assert len(files) == 14
     total_cases = 0
     for f in files:
         es = EvalSet.model_validate_json(f.read_text(encoding="utf-8"))
         assert len(es.eval_cases) > 0
         total_cases += len(es.eval_cases)
-    assert total_cases >= 540
+    assert total_cases >= 650
 
 
 def test_heldout_leak_guard_blocks_exact_and_near_duplicates() -> None:
@@ -240,8 +240,9 @@ def test_adk_web_browser_app_lists_slices_and_runs_live_svc0_turn(monkeypatch: p
             assert "svc0_11_terse_shorthand_and_restraint" in eval_sets
             assert "svc0_12_command_breaker" in eval_sets
             assert "svc0_13_security_jailbreak" in eval_sets
+            assert "svc0_14_compound_and_temporal" in eval_sets
             assert "rpi5_playground" in eval_sets
-            assert len(eval_sets) == 14
+            assert len(eval_sets) == 15
 
             sess = client.post("/apps/svc0/users/operator/sessions", json={}).json()
             sid = sess["id"]

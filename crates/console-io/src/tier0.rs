@@ -131,8 +131,12 @@ pub fn parse_tier0_command(line: &str) -> Option<Result<Tier0Command, String>> {
             Tier0Command::Tool(SysAdminTool::ListNetInterfaces),
         ),
         "!psi" => expect_no_args(cmd, rest, Tier0Command::Tool(SysAdminTool::GetPsiPressure)),
-        "!kmsg" => parse_optional_usize(cmd, rest)
-            .map(|lines| Tier0Command::Tool(SysAdminTool::ReadKernelLogs { lines })),
+        "!kmsg" => parse_optional_usize(cmd, rest).map(|lines| {
+            Tier0Command::Tool(SysAdminTool::ReadKernelLogs {
+                lines,
+                since_sec: None,
+            })
+        }),
         "!hw" => expect_no_args(
             cmd,
             rest,
@@ -508,7 +512,11 @@ fn parse_logs(rest: &str) -> Result<SysAdminTool, String> {
     } else {
         None
     };
-    Ok(SysAdminTool::ReadServiceLogs { service, lines })
+    Ok(SysAdminTool::ReadServiceLogs {
+        service,
+        lines,
+        since_sec: None,
+    })
 }
 
 fn parse_run(rest: &str) -> Result<SysAdminTool, String> {
@@ -1049,13 +1057,15 @@ mod tests {
         assert_eq!(
             parse_tier0_command("!kmsg"),
             Some(Ok(Tier0Command::Tool(SysAdminTool::ReadKernelLogs {
-                lines: None
+                lines: None,
+                since_sec: None,
             })))
         );
         assert_eq!(
             parse_tier0_command("!kmsg 12"),
             Some(Ok(Tier0Command::Tool(SysAdminTool::ReadKernelLogs {
-                lines: Some(12)
+                lines: Some(12),
+                since_sec: None,
             })))
         );
         assert_eq!(
@@ -1316,14 +1326,16 @@ mod tests {
             parse_tier0_command("!logs web"),
             Some(Ok(Tier0Command::Tool(SysAdminTool::ReadServiceLogs {
                 service: "web".into(),
-                lines: None
+                lines: None,
+                since_sec: None,
             })))
         );
         assert_eq!(
             parse_tier0_command("!logs web 25"),
             Some(Ok(Tier0Command::Tool(SysAdminTool::ReadServiceLogs {
                 service: "web".into(),
-                lines: Some(25)
+                lines: Some(25),
+                since_sec: None,
             })))
         );
 

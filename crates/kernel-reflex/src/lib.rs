@@ -408,6 +408,7 @@ mod tests {
                     rss_kib: 65536,
                     threads: 1,
                     name: "chaos-memhog".into(),
+                    age_sec: 0,
                 })
             } else {
                 None

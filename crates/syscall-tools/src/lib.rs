@@ -93,9 +93,9 @@ impl KernelSyscallExecutor {
             SysAdminTool::GetPsiPressure => {
                 Ok(ToolOutput::Psi(system_stats::get_psi_pressure()?))
             }
-            SysAdminTool::ReadKernelLogs { lines } => {
-                Ok(ToolOutput::KernelLogs(system_stats::read_kernel_logs(*lines)?))
-            }
+            SysAdminTool::ReadKernelLogs { lines, since_sec } => Ok(ToolOutput::KernelLogs(
+                system_stats::read_kernel_logs(*lines, *since_sec)?,
+            )),
             SysAdminTool::GetHardwareTelemetry => {
                 Ok(ToolOutput::Hardware(system_stats::get_hardware_telemetry()?))
             }

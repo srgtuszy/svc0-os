@@ -217,6 +217,7 @@ pub fn parse_plugin_manifest(
                     max_len: 32,
                     allow_dot_plus: false,
                     exclude_shells: true,
+                    require_alpha_start: true,
                 }
                 .validate_str(rest)
                 .map_err(|e| format!("line {line_no}: invalid @probe_service: {e}"))?;
@@ -787,6 +788,7 @@ fn parse_type_spec(spec: &str) -> Result<ParamType, String> {
                     max_len: 32,
                     allow_dot_plus: false,
                     exclude_shells: false,
+                    require_alpha_start: false,
                 },
             })
         }
@@ -988,6 +990,7 @@ fn parse_ident_constraint(inner: &str) -> Result<StringConstraint, String> {
         max_len,
         allow_dot_plus,
         exclude_shells,
+        require_alpha_start: false,
     })
 }
 
@@ -1169,6 +1172,7 @@ fn validate_snapshot_and_probe(
             max_len: 32,
             allow_dot_plus: false,
             exclude_shells: true,
+            require_alpha_start: true,
         }
         .validate_str(svc)
         .map_err(|e| format!("invalid probe_service '{svc}': {e}"))?;

@@ -468,19 +468,24 @@ fn truncate_utf8_str(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-pub(crate) fn push_bounded_log_line(ring: &Arc<Mutex<VecDeque<String>>>, prefix: &str, line: &str) {
+pub(crate) fn push_bounded_log_line(
+    ring: &Arc<Mutex<VecDeque<(Instant, String)>>>,
+    prefix: &str,
+    line: &str,
+) {
     let trimmed = line.trim_end_matches(['\r', '\n']);
     let clipped = truncate_utf8_str(trimmed, MAX_SINGLE_LOG_LINE_BYTES);
     let formatted = format!("{prefix} {clipped}");
+    let now = Instant::now();
 
     if let Ok(mut guard) = ring.lock() {
-        guard.push_back(formatted);
+        guard.push_back((now, formatted));
         while guard.len() > MAX_RING_LOG_LINES {
             guard.pop_front();
         }
-        let mut total_bytes: usize = guard.iter().map(String::len).sum();
+        let mut total_bytes: usize = guard.iter().map(|(_, s)| s.len()).sum();
         while total_bytes > MAX_RING_LOG_BYTES && guard.len() > 1 {
-            if let Some(removed) = guard.pop_front() {
+            if let Some((_, removed)) = guard.pop_front() {
                 total_bytes = total_bytes.saturating_sub(removed.len());
             }
         }
@@ -491,7 +496,7 @@ pub(crate) fn push_bounded_log_line(ring: &Arc<Mutex<VecDeque<String>>>, prefix:
 pub(crate) fn spawn_ring_log_reader(
     pipe: File,
     prefix: &'static str,
-    ring: Arc<Mutex<VecDeque<String>>>,
+    ring: Arc<Mutex<VecDeque<(Instant, String)>>>,
 ) {
     let _ = thread::Builder::new()
         .name(format!("svc-log-{prefix}"))

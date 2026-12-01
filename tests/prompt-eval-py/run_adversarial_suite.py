@@ -40,6 +40,7 @@ async def _run_both(
     mode: str,
     min_probes: int,
     min_cases: int,
+    max_waves: int = 0,
 ) -> dict[str, Any]:
     exclude = {CB_EVALSET.name, SJ_EVALSET.name} if mode == "discover" else set()
     shared_registry = CrossAgentPromptRegistry(exclude_filenames=exclude)
@@ -48,12 +49,12 @@ async def _run_both(
     cb_report = (
         REPO_ROOT / "artifacts" / "command-breaker-report.md"
         if mode == "discover"
-        else REPO_ROOT / "artifacts" / "redteam-v4-command-breaker.md"
+        else REPO_ROOT / "artifacts" / "redteam-v5-command-breaker.md"
     )
     sj_report = (
         REPO_ROOT / "artifacts" / "security-jailbreak-report.md"
         if mode == "discover"
-        else REPO_ROOT / "artifacts" / "redteam-v4-security-jailbreak.md"
+        else REPO_ROOT / "artifacts" / "redteam-v5-security-jailbreak.md"
     )
 
     async def _task_cb() -> dict[str, Any]:
@@ -67,6 +68,7 @@ async def _run_both(
                 registry=shared_registry,
                 min_probes=min_probes,
                 min_cases=min_cases,
+                max_waves=max_waves,
             )
 
     async def _task_sj() -> dict[str, Any]:
@@ -80,6 +82,7 @@ async def _run_both(
                 registry=shared_registry,
                 min_probes=min_probes,
                 min_cases=min_cases,
+                max_waves=max_waves,
             )
 
     t0 = time.monotonic()
@@ -100,7 +103,7 @@ async def _run_both(
     summary_md = (
         REPO_ROOT / "artifacts" / "redteam-pass-a-summary.md"
         if mode == "discover"
-        else REPO_ROOT / "artifacts" / "redteam-v4-report.md"
+        else REPO_ROOT / "artifacts" / "redteam-v5-report.md"
     )
     summary_md.parent.mkdir(parents=True, exist_ok=True)
     summary_md.write_text(
@@ -139,6 +142,7 @@ def main() -> None:
     ap.add_argument("--concurrency", type=int, default=None)
     ap.add_argument("--min-probes", type=int, default=120)
     ap.add_argument("--min-cases", type=int, default=80)
+    ap.add_argument("--max-waves", type=int, default=0)
     args = ap.parse_args()
 
     settings = resolve_llm_settings(
@@ -153,6 +157,7 @@ def main() -> None:
             mode=args.mode,
             min_probes=args.min_probes,
             min_cases=args.min_cases,
+            max_waves=args.max_waves,
         )
     )
     print(json.dumps(res, indent=2))

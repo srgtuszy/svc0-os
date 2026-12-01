@@ -67,6 +67,7 @@ impl SyscallExecutor for Mock {
             rss_kib: 1,
             threads: 1,
             name: "victim".into(),
+            age_sec: 0,
         })
     }
 }

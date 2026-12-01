@@ -262,7 +262,7 @@ impl WifiManager {
 
         if !svc_running {
             let tail = sup
-                .read_logs(WIFI_SERVICE_NAME, Some(3))
+                .read_logs(WIFI_SERVICE_NAME, Some(3), None)
                 .map(|l| l.lines.join(" | "))
                 .unwrap_or_default();
             return Err(format!(
@@ -273,7 +273,7 @@ impl WifiManager {
         let status = self.status(sup)?;
         if !status.connected {
             let tail = sup
-                .read_logs(WIFI_SERVICE_NAME, Some(3))
+                .read_logs(WIFI_SERVICE_NAME, Some(3), None)
                 .map(|l| l.lines.join(" | "))
                 .unwrap_or_default();
             return Err(format!(

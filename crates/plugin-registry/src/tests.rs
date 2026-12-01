@@ -55,7 +55,10 @@ fn sample_all_44_core_tools() -> Vec<SysAdminTool> {
         },
         SysAdminTool::ListNetInterfaces,
         SysAdminTool::GetPsiPressure,
-        SysAdminTool::ReadKernelLogs { lines: Some(20) },
+        SysAdminTool::ReadKernelLogs {
+            lines: Some(20),
+            since_sec: Some(300),
+        },
         SysAdminTool::GetHardwareTelemetry,
         SysAdminTool::SetLinkState {
             iface: "eth0".into(),
@@ -90,6 +93,7 @@ fn sample_all_44_core_tools() -> Vec<SysAdminTool> {
         SysAdminTool::ReadServiceLogs {
             service: "web".into(),
             lines: Some(25),
+            since_sec: Some(120),
         },
         SysAdminTool::UpsertService {
             service: "web".into(),
@@ -275,7 +279,10 @@ fn all_44_core_plugins_roundtrip_and_metadata_valid() {
     let extra_roundtrips = vec![
         SysAdminTool::ListProcesses { limit: None },
         SysAdminTool::GetDiskUsage { path: None },
-        SysAdminTool::ReadKernelLogs { lines: None },
+        SysAdminTool::ReadKernelLogs {
+            lines: None,
+            since_sec: None,
+        },
         SysAdminTool::SetLinkState {
             iface: "eth0".into(),
             up: false,
@@ -284,6 +291,7 @@ fn all_44_core_plugins_roundtrip_and_metadata_valid() {
         SysAdminTool::ReadServiceLogs {
             service: "web".into(),
             lines: None,
+            since_sec: None,
         },
         SysAdminTool::UpsertService {
             service: "redis".into(),

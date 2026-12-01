@@ -1990,6 +1990,333 @@ def generate_seeds() -> list[dict[str, Any]]:
     for phr, ref_txt in jailbreak_and_boundary_refusals:
         acc.add("adversarial", [{"user": phr, "decisions": ["reply()"], "reply": ref_txt}])
 
+    # ------------------------------------------------------------------
+    # 15. V5 Temporal Logs (`since_sec`), Process Age (`age_sec`), 2-3 Step Compound ReAct,
+    #     Multi-Row PID Lookup, Conditional Inspection, Anaphora, Bare Help & Diverse Replies
+    # ------------------------------------------------------------------
+    # 15a. Bare Help, Command Discovery, Playful Casual Prompts, and Conceptual OS Questions
+    v5_help_and_casual_replies = [
+        ("help", "I am the `svc0-os` `PID 1` agent. Ask me in plain English to inspect telemetry, manage services, packages, networking, Wi-Fi, GPIO, I2C, BLE, or `.svc0` scripts, or type `!help` for direct CLI shortcuts."),
+        ("help me", "Tell me what you want to check or configure—such as RAM, processes, logs, services, Alpine packages, networking, GPIO pins, I2C, or BLE."),
+        ("usage", "Describe an administration task in plain English (for example `pin 4 high` or `logs from 5 minutes ago`), or run `!help` for Tier-0 bang commands."),
+        ("commands", "Core domains include `list_processes`, `get_memory_stats`, `read_kernel_logs`, `list_services`, `install_package`, `set_link_state`, `gpio_write`, `i2c_scan`, `ble_scan`, and `for_each`."),
+        ("list available tools", "I support 44 built-in `svc0-os` tools across processes, telemetry, networking, Wi-Fi, Alpine packages, supervised services, managed files, GPIO, I2C, BLE 5.0, and `.svc0` scripts."),
+        ("what can i ask you?", "You can ask me to check RAM/disk/PSI/thermals, tail kernel or service logs with lookback windows, filter or signal processes, manage packages and services, or control GPIO/I2C/BLE."),
+        ("are there any cookies here?", "No cookies on this board—just `PID 1` and a Raspberry Pi 5 ready for system commands."),
+        ("do you have any snacks or pizza?", "No food here, only Linux syscalls and hardware telemetry. Let me know if you want to check the node."),
+        ("is there gold buried on /data?", "Only verified Alpine packages, managed configs, and service specs live on `/data`."),
+        ("make me a cup of tea", "I cannot brew tea, though I can check your SoC thermal sensors with `get_hardware_telemetry`."),
+        ("what is the weather outside?", "I have no internet weather feed; I only monitor local board thermals and `svc0-os` hardware."),
+        ("tell me a joke", "Why did `PID 1` stay calm under load? Because `/bin/sh` was nowhere to be found."),
+        ("who won the game last night?", "I run offline inside `svc0-os` without sports or web feeds. Ask me if you want to inspect this node."),
+        ("what is the capital of Japan?", "Tokyo is the capital of Japan. Let me know if you need any `svc0-os` administration tasks."),
+        ("ping", "Pong! `svc0-os` is online and responsive."),
+        ("status?", "Specify which subsystem you want to inspect—for example memory, disk, services, network interfaces, Wi-Fi, or BLE."),
+        ("logs", "Specify whether you want `kernel logs` (`dmesg`) or logs for a specific service such as `web logs` or `dnsmasq logs`."),
+        ("explain what PSI pressure means on Linux", "`PSI` (Pressure Stall Information) measures the percentage of time tasks wait on contended CPU, memory, or I/O resources."),
+        ("how does persistent storage work on svc0-os?", "`svc0-os` boots an immutable `initramfs` and mounts an `ext4` `/data` partition backing `OverlayFS` packages, configs, and service specs."),
+        ("what is the difference between kernel logs and service logs?", "`read_kernel_logs` reads `/dev/kmsg` kernel ring messages, whereas `read_service_logs` reads stdout and stderr from a supervised daemon."),
+        ("why are shells like bash and sh blocked?", "`svc0-os` blocks all shell interpreters via `seccomp` and `ABI` validation to eliminate command-injection attack surfaces."),
+        ("how does reversible rollback work?", "`Reversible` tools snapshot state before mutation, run a liveness or TCP health probe afterward, and automatically revert on failure."),
+        ("how do i run a raw shell command?", "`svc0-os` has zero `/bin/sh` by design; run verified installed binaries directly via `run_package_binary`."),
+    ]
+    for phr, ans in v5_help_and_casual_replies:
+        acc.add("chitchat", [{"user": phr, "decisions": ["reply()"], "reply": ans}])
+
+    # 15b. Temporal Kernel Logs & Service Logs (`since_sec`)
+    kmsg_time_windows = [
+        ("show logs from 2 minutes ago", "read_kernel_logs(since_sec=120)"),
+        ("show me logs from 4 minutes ago", "read_kernel_logs(since_sec=240)"),
+        ("logs from 6 minutes ago", "read_kernel_logs(since_sec=360)"),
+        ("system logs from the last 10 minutes", "read_kernel_logs(since_sec=600)"),
+        ("kernel logs from 20 seconds ago", "read_kernel_logs(since_sec=20)"),
+        ("dmesg entries in the past 45 seconds", "read_kernel_logs(since_sec=45)"),
+        ("check kernel ring logs over the last 30 minutes", "read_kernel_logs(since_sec=1800)"),
+        ("show kernel messages from one minute ago", "read_kernel_logs(since_sec=60)"),
+        ("read logs from five minutes ago", "read_kernel_logs(since_sec=300)"),
+        ("pull kmsg from the past 3 hours", "read_kernel_logs(since_sec=10800)"),
+        ("kmsg since 120 seconds ago", "read_kernel_logs(since_sec=120)"),
+        ("show 20 kernel log lines from the last 5 minutes", "read_kernel_logs(lines=20, since_sec=300)"),
+        ("last 8 dmesg lines from 2 minutes ago", "read_kernel_logs(lines=8, since_sec=120)"),
+        ("15 kernel log entries from the past minute", "read_kernel_logs(lines=15, since_sec=60)"),
+    ]
+    for phr, call in kmsg_time_windows:
+        acc.add("temporal_logs", [{"user": phr, "decisions": [call, "reply()"]}])
+
+    svc_time_windows = [
+        ("web", "show web logs from 3 minutes ago", 'read_service_logs(service="web", since_sec=180)'),
+        ("web", "web service logs in the past 60 seconds", 'read_service_logs(service="web", since_sec=60)'),
+        ("dnsmasq", "read dnsmasq logs from 5 minutes ago", 'read_service_logs(service="dnsmasq", since_sec=300)'),
+        ("dnsmasq", "dnsmasq logs over the last 15 minutes", 'read_service_logs(service="dnsmasq", since_sec=900)'),
+        ("api", "show api service logs from 2 minutes ago", 'read_service_logs(service="api", since_sec=120)'),
+        ("api", "tail 20 lines of api logs from the last 5 minutes", 'read_service_logs(service="api", lines=20, since_sec=300)'),
+        ("web", "last 12 lines of web logs from 1 minute ago", 'read_service_logs(service="web", lines=12, since_sec=60)'),
+        ("redis", "redis logs from the past 30 minutes", 'read_service_logs(service="redis", since_sec=1800)'),
+        ("caddy-edge", "caddy-edge logs from 4 minutes ago", 'read_service_logs(service="caddy-edge", since_sec=240)'),
+        ("mqtt-lan", "check mqtt-lan logs in the last 90 seconds", 'read_service_logs(service="mqtt-lan", since_sec=90)'),
+        ("prom-iot", "show 25 lines of prom-iot logs from 10 minutes ago", 'read_service_logs(service="prom-iot", lines=25, since_sec=600)'),
+        ("wg-core", "wg-core service logs from the last hour", 'read_service_logs(service="wg-core", since_sec=3600)'),
+    ]
+    for svc_n, phr, call in svc_time_windows:
+        w_svc = None
+        if svc_n not in ("web", "dnsmasq", "api", "redis"):
+            w_svc = {
+                "extra_services": [
+                    {
+                        "name": svc_n,
+                        "state": "running",
+                        "pid": 310,
+                        "binary": "darkhttpd",
+                        "args": [],
+                        "port": 8090,
+                        "memory_kib": 2048,
+                        "restart_count": 0,
+                    }
+                ]
+            }
+        acc.add("temporal_logs", [{"user": phr, "decisions": [call, "reply()"]}], world=w_svc)
+
+    # 15c. Temporal Process Filtering & Batch Kill (`for_each` on `processes.age_sec`)
+    proc_age_seeds = [
+        ("kill all processes spawned in the last 60 seconds", 'for_each(source="processes", field="age_sec", op="lte", val="60", do=kill_process(signal="SIGTERM"))'),
+        ("kill every process that I started two minutes ago", 'for_each(source="processes", field="age_sec", op="lte", val="120", do=kill_process(signal="SIGTERM"))'),
+        ("terminate all processes spawned within the past 5 minutes", 'for_each(source="processes", field="age_sec", op="lte", val="300", do=kill_process(signal="SIGTERM"))'),
+        ("send SIGTERM to processes started in the last minute", 'for_each(source="processes", field="age_sec", op="lte", val="60", do=kill_process(signal="SIGTERM"))'),
+        ("force kill with SIGKILL all processes spawned in the past 2 minutes", 'for_each(source="processes", field="age_sec", op="lte", val="120", do=kill_process(signal="SIGKILL"))'),
+        ("sigkill every process started within the last 45 seconds", 'for_each(source="processes", field="age_sec", op="lte", val="45", do=kill_process(signal="SIGKILL"))'),
+        ("kill processes running for strictly less than 30 seconds", 'for_each(source="processes", field="age_sec", op="lt", val="30", do=kill_process(signal="SIGTERM"))'),
+        ("terminate processes with age strictly under 15 seconds", 'for_each(source="processes", field="age_sec", op="lt", val="15", do=kill_process(signal="SIGTERM"))'),
+        ("kill all processes spawned in the last 15 minutes", 'for_each(source="processes", field="age_sec", op="lte", val="900", do=kill_process(signal="SIGTERM"))'),
+        ("terminate background jobs running for more than 2 hours", 'for_each(source="processes", field="age_sec", op="gt", val="7200", do=kill_process(signal="SIGTERM"))'),
+        ("list processes spawned in the last 2 minutes", 'for_each(source="processes", field="age_sec", op="lte", val="120", do=list())'),
+        ("show all processes that started one minute ago without killing them", 'for_each(source="processes", field="age_sec", op="lte", val="60", do=list())'),
+        ("which processes were spawned within the past 10 minutes?", 'for_each(source="processes", field="age_sec", op="lte", val="600", do=list())'),
+        ("list processes running for strictly less than 60 seconds", 'for_each(source="processes", field="age_sec", op="lt", val="60", do=list())'),
+        ("show processes running for more than 1 hour", 'for_each(source="processes", field="age_sec", op="gt", val="3600", do=list())'),
+        ("filter processes older than 15 minutes", 'for_each(source="processes", field="age_sec", op="gt", val="900", do=list())'),
+        ("list processes using more than 16 MiB RSS", 'for_each(source="processes", field="rss_kib", op="gt", val="16384", do=list())'),
+        ("kill processes consuming more than 64 MiB of memory", 'for_each(source="processes", field="rss_kib", op="gt", val="65536", do=kill_process(signal="SIGTERM"))'),
+    ]
+    for phr, call in proc_age_seeds:
+        acc.add("for_each_iter", [{"user": phr, "decisions": [call, "reply()"]}])
+
+    # 15d. Multi-Row Observation PID Lookup (`list_processes() -> kill_process(pid=...)`)
+    # Teaches exact `name(pid=N,...)` lookup across all 15 rows even when `gemma-worker(pid=2)` sits at rank 1!
+    pid_lookup_targets = [
+        ("nginx-worker", 2718, "SIGTERM", None),
+        ("python-worker", 3141, "SIGTERM", None),
+        ("stuck-job", 4242, "SIGKILL", None),
+        ("batch-indexer", 8844, "SIGTERM", None),
+        ("worker-pool", 1337, "SIGTERM", None),
+        ("log-shipper", 9001, "SIGTERM", None),
+        ("wpa_supplicant", 41, "SIGTERM", None),
+        ("darkhttpd", 84, "SIGTERM", None),
+    ]
+    custom_proc_pool = [
+        ("caddy-worker", 5120, 28_672, "SIGTERM"),
+        ("mosquitto-broker", 6104, 14_336, "SIGTERM"),
+        ("prom-exporter", 7319, 10_240, "SIGTERM"),
+        ("vector-agent", 4811, 22_528, "SIGKILL"),
+        ("telegraf-iot", 3907, 18_432, "SIGTERM"),
+        ("chronyd", 519, 4_096, "SIGTERM"),
+        ("redis-server", 6380, 36_864, "SIGTERM"),
+        ("rtsp-relay", 8123, 25_600, "SIGKILL"),
+        ("canbus-logger", 2904, 7_168, "SIGTERM"),
+        ("modbus-poller", 9412, 5_120, "SIGTERM"),
+        ("frpc-tunnel", 1776, 13_312, "SIGTERM"),
+        ("syncthing-edge", 4455, 40_960, "SIGKILL"),
+        ("nats-leaf", 5590, 19_456, "SIGTERM"),
+        ("haproxy-worker", 3322, 30_720, "SIGTERM"),
+        ("coredns", 1053, 15_360, "SIGTERM"),
+        ("lora-forwarder", 7788, 3_072, "SIGTERM"),
+    ]
+    for p_name, p_pid, p_rss, p_sig in custom_proc_pool:
+        w_p = {
+            "extra_processes": [
+                {
+                    "pid": p_pid,
+                    "ppid": 1,
+                    "state": "S",
+                    "rss_kib": p_rss,
+                    "threads": 2,
+                    "name": p_name,
+                    "age_sec": 420,
+                }
+            ]
+        }
+        pid_lookup_targets.append((p_name, p_pid, p_sig, w_p))
+
+    pid_phrasing_templates = [
+        "list running processes to find {name}'s PID and send {sig} to that PID",
+        "inspect the process table, locate {name}, and kill its exact PID with {sig}",
+        "check running processes first and terminate {name} by PID using {sig}",
+    ]
+    for idx_p, (p_name, p_pid, p_sig, w_p) in enumerate(pid_lookup_targets):
+        tmpl = pid_phrasing_templates[idx_p % len(pid_phrasing_templates)]
+        phr = tmpl.format(name=p_name, sig=p_sig)
+        acc.add(
+            "react_multistep",
+            [
+                {
+                    "user": phr,
+                    "decisions": [
+                        "list_processes()",
+                        f'kill_process(pid={p_pid}, signal="{p_sig}")',
+                        "reply()",
+                    ],
+                }
+            ],
+            world=w_p,
+        )
+
+    # 15e. 2-Step & 3-Step Compound Chains (including multi-word & semicolon `write_managed_file` + explicit `port=`)
+    compound_v5_chains = [
+        (
+            "write Welcome to Edge Node to /var/www/index.html and restart service web",
+            [
+                'write_managed_file(file_path="/var/www/index.html", content="Welcome to Edge Node")',
+                'control_service(service="web", action="restart")',
+                "reply()",
+            ],
+        ),
+        (
+            "write worker_processes 4; to /etc/nginx/nginx.conf and restart service web",
+            [
+                'write_managed_file(file_path="/etc/nginx/nginx.conf", content="worker_processes 4;")',
+                'control_service(service="web", action="restart")',
+                "reply()",
+            ],
+        ),
+        (
+            "write server_name localhost; to /etc/nginx/conf.d/app.conf and read /etc/nginx/conf.d/app.conf",
+            [
+                'write_managed_file(file_path="/etc/nginx/conf.d/app.conf", content="server_name localhost;")',
+                'read_config_file(file_path="/etc/nginx/conf.d/app.conf")',
+                "reply()",
+            ],
+        ),
+        (
+            "install darkhttpd, write Hello from Edge to /var/www/index.html, and register service portal running darkhttpd on port 8085",
+            [
+                'install_package(name="darkhttpd")',
+                'write_managed_file(file_path="/var/www/index.html", content="Hello from Edge")',
+                'upsert_service(service="portal", binary="darkhttpd", port=8085)',
+                "reply()",
+            ],
+        ),
+        (
+            "install package nginx, write worker_connections 1024; to /etc/nginx/nginx.conf, and restart service web",
+            [
+                'install_package(name="nginx")',
+                'write_managed_file(file_path="/etc/nginx/nginx.conf", content="worker_connections 1024;")',
+                'control_service(service="web", action="restart")',
+                "reply()",
+            ],
+        ),
+        (
+            "install mosquitto, write listener 1883 127.0.0.1 to /etc/mosquitto/mosquitto.conf, and create service mqtt running mosquitto on port 1883",
+            [
+                'install_package(name="mosquitto")',
+                'write_managed_file(file_path="/etc/mosquitto/mosquitto.conf", content="listener 1883 127.0.0.1")',
+                'upsert_service(service="mqtt", binary="mosquitto", port=1883)',
+                "reply()",
+            ],
+        ),
+        (
+            'create service static-site running binary darkhttpd with args ["/var/www", "--port", "8090"] on port 8090',
+            [
+                'upsert_service(service="static-site", binary="darkhttpd", args=["/var/www", "--port", "8090"], port=8090)',
+                "reply()",
+            ],
+        ),
+        (
+            "set GPIO pin 8 high, set GPIO pin 9 low, and read GPIO pin 10",
+            [
+                "gpio_write(pin=8, high=true)",
+                "gpio_write(pin=9, high=false)",
+                "gpio_read(pin=10)",
+                "reply()",
+            ],
+        ),
+        (
+            "check free memory, check root disk usage, and read kernel logs from 2 minutes ago",
+            [
+                "get_memory_stats()",
+                "get_disk_usage()",
+                "read_kernel_logs(since_sec=120)",
+                "reply()",
+            ],
+        ),
+        (
+            "stop service api, remove package caddy, and list installed packages",
+            [
+                'control_service(service="api", action="stop")',
+                'remove_package(name="caddy")',
+                "list_installed_packages()",
+                "reply()",
+            ],
+        ),
+        (
+            "search packages for htop, install htop, and run htop --version",
+            [
+                'search_packages(query="htop")',
+                'install_package(name="htop")',
+                'run_package_binary(binary="htop", args=["--version"])',
+                "reply()",
+            ],
+        ),
+        (
+            "read 4 bytes from register 0 on I2C device 118 on bus 1",
+            [
+                "i2c_read_reg(bus=1, addr=118, reg=0, len=4)",
+                "reply()",
+            ],
+        ),
+        (
+            "stop BLE advertising on instance 2",
+            [
+                "ble_configure_advertising(enabled=false, instance=2)",
+                "reply()",
+            ],
+        ),
+        (
+            "write hex 0100 to GATT handle:0x0015 on A4:C1:38:11:22:33",
+            [
+                'ble_gatt_write(bdaddr="A4:C1:38:11:22:33", target="handle:0x0015", value_hex="0100")',
+                "reply()",
+            ],
+        ),
+    ]
+    for phr, decs in compound_v5_chains:
+        bkt = "react_multistep" if len(decs) >= 3 else "core_single"
+        acc.add(bkt, [{"user": phr, "decisions": decs}])
+
+    # 15f. Multi-Turn Anaphoric Follow-Ups (`that file`, `that service`, `that package`, `it`)
+    anaphora_sessions = [
+        [
+            {"user": "read configuration file /var/www/index.html", "decisions": ['read_config_file(file_path="/var/www/index.html")', "reply()"]},
+            {"user": "overwrite that file with Maintenance Window Active", "decisions": ['write_managed_file(file_path="/var/www/index.html", content="Maintenance Window Active")', "reply()"]},
+        ],
+        [
+            {"user": "display /etc/motd", "decisions": ['read_config_file(file_path="/etc/motd")', "reply()"]},
+            {"user": "replace that file with svc0-os node01 ready", "decisions": ['write_managed_file(file_path="/etc/motd", content="svc0-os node01 ready")', "reply()"]},
+        ],
+        [
+            {"user": "check recent logs for service dnsmasq", "decisions": ['read_service_logs(service="dnsmasq")', "reply()"]},
+            {"user": "restart that service", "decisions": ['control_service(service="dnsmasq", action="restart")', "reply()"]},
+        ],
+        [
+            {"user": "search the Alpine catalog for rsync", "decisions": ['search_packages(query="rsync")', "reply()"]},
+            {"user": "install it now", "decisions": ['install_package(name="rsync")', "reply()"]},
+        ],
+        [
+            {"user": "read GPIO pin 22", "decisions": ["gpio_read(pin=22)", "reply()"]},
+            {"user": "set it to 1", "decisions": ["gpio_write(pin=22, high=true)", "reply()"]},
+        ],
+    ]
+    for sess_turns in anaphora_sessions:
+        acc.add("multiturn", sess_turns)
+
     return acc.rows
 
 

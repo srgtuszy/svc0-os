@@ -289,7 +289,7 @@ fn lifecycle_cgroup_logs_control_persistence_and_autostart() {
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut captured_lines = Vec::new();
         while Instant::now() < deadline {
-            let log_out = sup.read_logs("greeter", Some(10)).expect("read_logs");
+            let log_out = sup.read_logs("greeter", Some(10), None).expect("read_logs");
             if !log_out.lines.is_empty() {
                 captured_lines = log_out.lines;
                 break;
@@ -574,7 +574,7 @@ fn pid1_reaper_echild_tolerance_and_output_ring_caps() {
     {
         let guard = ring.lock().expect("lock ring");
         assert!(guard.len() <= MAX_RING_LOG_LINES);
-        let total_bytes: usize = guard.iter().map(String::len).sum();
+        let total_bytes: usize = guard.iter().map(|(_, s)| s.len()).sum();
         assert!(total_bytes <= MAX_RING_LOG_BYTES);
     }
 }

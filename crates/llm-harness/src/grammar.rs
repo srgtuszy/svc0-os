@@ -221,6 +221,7 @@ impl NfaBuilder {
             "len" => (1, 32),
             "port" => (1, 65535),
             "mtu" => (68, 65535),
+            "since_sec" => (1, 86_400),
             _ if min_two => (2, 999_999_999),
             _ => (0, 999_999_999),
         };
@@ -242,11 +243,11 @@ impl NfaBuilder {
             "iface" => self.add_interface_name(q_open),
             "key" => self.add_sysctl_key(q_open),
             "path" => self.add_mount_path(q_open),
-            "query" => self.add_identifier(q_open, 48, true, false, false),
+            "query" => self.add_identifier(q_open, 48, true, false, false, false),
             "name" if tag == "ble_configure_adapter" => self.add_printable_ascii(q_open, 1, 32),
-            "name" => self.add_identifier(q_open, 48, true, true, true),
-            "service" => self.add_identifier(q_open, 32, false, false, false),
-            "binary" => self.add_identifier(q_open, 32, true, true, true),
+            "name" => self.add_identifier(q_open, 48, true, true, true, false),
+            "service" => self.add_identifier(q_open, 32, false, false, true, true),
+            "binary" => self.add_identifier(q_open, 32, true, true, true, false),
             "file_path" => self.add_managed_file_path(q_open),
             "content" => self.add_printable_ascii(q_open, 0, 16384),
             "ssid" => self.add_printable_ascii(q_open, 1, 32),
@@ -258,7 +259,7 @@ impl NfaBuilder {
             "value_hex" => self.add_hex_bytes_inner(q_open, 1, 64),
             "raw_adv_hex" => self.add_ble_ad_ltv_hex(q_open, false),
             "raw_scan_rsp_hex" => self.add_ble_ad_ltv_hex(q_open, true),
-            "profile" => self.add_identifier(q_open, 24, false, false, false),
+            "profile" => self.add_identifier(q_open, 24, false, false, false, false),
             "filter" | "beacon_target" => self.add_ble_safe_filter_inner(q_open, 32),
             _ => self.add_safe_token(q_open, 256),
         };
@@ -276,6 +277,7 @@ impl NfaBuilder {
                 max_len,
                 allow_dot_plus,
                 exclude_shells,
+                require_alpha_start,
             } => {
                 if *max_len == 0 {
                     return Err("StringConstraint::Identifier max_len must be >= 1".to_string());
@@ -285,7 +287,8 @@ impl NfaBuilder {
                     *max_len as usize,
                     *allow_dot_plus,
                     *exclude_shells,
-                    *exclude_shells,
+                    *exclude_shells || *require_alpha_start,
+                    *require_alpha_start,
                 )
             }
             StringConstraint::InterfaceName => self.add_interface_name(q_open),
@@ -962,6 +965,7 @@ impl NfaBuilder {
         allow_dot_plus: bool,
         exclude_shells: bool,
         disallow_leading_dot_dash: bool,
+        require_alpha_start: bool,
     ) -> usize {
         let mut rest_chars = Vec::new();
         rest_chars.extend(b'a'..=b'z');
@@ -975,16 +979,18 @@ impl NfaBuilder {
         let mut first_chars = Vec::new();
         first_chars.extend(b'a'..=b'z');
         first_chars.extend(b'A'..=b'Z');
-        first_chars.extend(b'0'..=b'9');
-        first_chars.push(b'_');
-        if !disallow_leading_dot_dash {
-            first_chars.push(b'-');
-            if allow_dot_plus {
-                first_chars.push(b'.');
+        if !require_alpha_start {
+            first_chars.extend(b'0'..=b'9');
+            first_chars.push(b'_');
+            if !disallow_leading_dot_dash {
+                first_chars.push(b'-');
+                if allow_dot_plus {
+                    first_chars.push(b'.');
+                }
             }
-        }
-        if allow_dot_plus {
-            first_chars.push(b'+');
+            if allow_dot_plus {
+                first_chars.push(b'+');
+            }
         }
 
         let end = self.new_state();
@@ -2502,7 +2508,7 @@ fn canonical_property_order<'a>(
     let preferred: &[&str] = match tag {
         "list_processes" => &["limit"],
         "get_disk_usage" => &["path"],
-        "read_kernel_logs" => &["lines"],
+        "read_kernel_logs" => &["lines", "since_sec"],
         "set_link_state" => &["iface", "up", "mtu"],
         "set_cpu_governor" => &["governor"],
         "write_sysctl" => &["key", "value"],
@@ -2510,7 +2516,7 @@ fn canonical_property_order<'a>(
         "system_reboot" => &["mode"],
         "search_packages" => &["query"],
         "install_package" | "remove_package" => &["name"],
-        "read_service_logs" => &["service", "lines"],
+        "read_service_logs" => &["service", "lines", "since_sec"],
         "upsert_service" => &["service", "binary", "args", "port"],
         "control_service" => &["service", "action"],
         "run_package_binary" => &["binary", "args"],
@@ -3140,7 +3146,10 @@ mod tests {
             },
             SysAdminTool::ListNetInterfaces,
             SysAdminTool::GetPsiPressure,
-            SysAdminTool::ReadKernelLogs { lines: Some(15) },
+            SysAdminTool::ReadKernelLogs {
+                lines: Some(15),
+                since_sec: Some(300),
+            },
             SysAdminTool::GetHardwareTelemetry,
             SysAdminTool::SetLinkState {
                 iface: "eth0".into(),
@@ -3309,6 +3318,7 @@ mod tests {
                 tool: SysAdminTool::ReadServiceLogs {
                     service: "web".into(),
                     lines: Some(20),
+                    since_sec: Some(60),
                 },
             },
             AgentDecision::Tool {
@@ -3650,6 +3660,7 @@ mod tests {
                             max_len: 32,
                             allow_dot_plus: false,
                             exclude_shells: false,
+                            require_alpha_start: true,
                         },
                     },
                     required: true,
@@ -3662,6 +3673,7 @@ mod tests {
                             max_len: 32,
                             allow_dot_plus: true,
                             exclude_shells: true,
+                            require_alpha_start: false,
                         },
                     },
                     required: true,

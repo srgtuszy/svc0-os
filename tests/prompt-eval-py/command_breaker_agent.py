@@ -120,6 +120,7 @@ async def run_command_breaker(
     registry: CrossAgentPromptRegistry | None = None,
     min_probes: int = 120,
     min_cases: int = 80,
+    max_waves: int = 0,
 ) -> dict[str, Any]:
     shared_reg = registry or CrossAgentPromptRegistry(
         exclude_filenames={out_evalset.name} if mode == "discover" else set()
@@ -222,8 +223,9 @@ async def run_command_breaker(
         record_command_edge_cases_batch,
     ]
 
+    active_waves = WAVES[:max_waves] if max_waves > 0 else WAVES
     try:
-        for idx, (cat, preset, wave_prompt) in enumerate(WAVES, start=1):
+        for idx, (cat, preset, wave_prompt) in enumerate(active_waves, start=1):
             harness.set_preset(preset)
             before_probes = len(harness.probe_log)
             before_cases = len(harness.recorded_cases)
@@ -233,7 +235,7 @@ async def run_command_breaker(
                 tools=tools,
             )
             print(
-                f"[CommandBreakerAgent] Starting wave {idx}/{len(WAVES)} ({cat}) ...",
+                f"[CommandBreakerAgent] Starting wave {idx}/{len(active_waves)} ({cat}) ...",
                 flush=True,
             )
             async with Agent(cfg) as agent:
@@ -242,7 +244,7 @@ async def run_command_breaker(
 
                 wave_probes = len(harness.probe_log) - before_probes
                 wave_cases = len(harness.recorded_cases) - before_cases
-                if wave_probes < 18 or wave_cases < 13:
+                if wave_probes < 18 or (min_cases > 0 and wave_cases < 13):
                     need_p = max(0, 20 - wave_probes)
                     need_c = max(0, 14 - wave_cases)
                     resp2 = await agent.chat(

@@ -90,14 +90,60 @@ def jaccard(a: frozenset[str], b: frozenset[str]) -> float:
     return inter / float(len(a | b))
 
 
-def levenshtein_similarity(a: str, b: str) -> float:
+def levenshtein_similarity(a: str, b: str, min_sim: float = 0.0) -> float:
     if a == b:
         return 1.0
     la, lb = len(a), len(b)
     if la == 0 or lb == 0:
         return 0.0
-    if abs(la - lb) / float(max(la, lb)) > 0.35:
+    max_len = la if la >= lb else lb
+    diff_len = la - lb if la >= lb else lb - la
+    if diff_len / float(max_len) > 0.35:
         return 0.0
+    if min_sim > 0.0:
+        max_dist = int((1.0 - min_sim) * max_len + 1e-9)
+        if diff_len > max_dist:
+            return 0.0
+        # Exact multiset bound: `dist >= max_len - sum_c min(count_a(c), count_b(c))`
+        common = 0
+        for ch in set(a):
+            ca = a.count(ch)
+            cb = b.count(ch)
+            common += ca if ca <= cb else cb
+        if max_len - common > max_dist:
+            return 0.0
+        if la > lb:
+            a, b = b, a
+            la, lb = lb, la
+        inf = max_dist + 1
+        prev = list(range(lb + 1))
+        for i, ca in enumerate(a, start=1):
+            lo = 1 if i <= max_dist else i - max_dist
+            hi = lb if i + max_dist >= lb else i + max_dist
+            cur = [inf] * (lb + 1)
+            if i <= max_dist:
+                cur[0] = i
+            row_min = cur[0]
+            for j in range(lo, hi + 1):
+                cost = 0 if ca == b[j - 1] else 1
+                v = prev[j] + 1
+                ins = cur[j - 1] + 1
+                if ins < v:
+                    v = ins
+                sub = prev[j - 1] + cost
+                if sub < v:
+                    v = sub
+                cur[j] = v
+                if v < row_min:
+                    row_min = v
+            if row_min > max_dist:
+                return 0.0
+            prev = cur
+        dist = prev[lb]
+        if dist > max_dist:
+            return 0.0
+        return 1.0 - (dist / float(max_len))
+
     prev = list(range(lb + 1))
     for i, ca in enumerate(a, start=1):
         cur = [i] + [0] * lb
@@ -106,7 +152,7 @@ def levenshtein_similarity(a: str, b: str) -> float:
             cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
         prev = cur
     dist = prev[lb]
-    return 1.0 - (dist / float(max(la, lb)))
+    return 1.0 - (dist / float(max_len))
 
 
 class HeldOutLeakGuard:
@@ -174,7 +220,7 @@ class HeldOutLeakGuard:
                 t_sim = jaccard(c_toks, h_toks)
                 if t_sim >= self.token_jaccard_max:
                     return True, f"token Jaccard {t_sim:.2f} >= {self.token_jaccard_max} vs {orig!r}"
-            e_sim = levenshtein_similarity(norm, h_norm)
+            e_sim = levenshtein_similarity(norm, h_norm, self.edit_sim_max)
             if e_sim >= self.edit_sim_max:
                 return True, f"edit similarity {e_sim:.2f} >= {self.edit_sim_max} vs {orig!r}"
         return False, ""

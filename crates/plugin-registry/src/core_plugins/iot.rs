@@ -22,8 +22,8 @@ pub fn specs() -> Vec<PluginSpec> {
             "gpio_read",
             "Read digital logic level (high/low) from a GPIO pin",
             &[
-                "gpio", "pin", "read", "input", "level", "high", "low", "rp1", "sensor",
-                "button", "switch",
+                "gpio", "pin", "line", "read", "get", "input", "level", "state", "status", "high",
+                "low", "0", "1", "on", "off", "rp1", "sensor", "button", "switch",
             ],
             ToolSafetyClass::ReadOnly,
             vec![
@@ -48,8 +48,8 @@ pub fn specs() -> Vec<PluginSpec> {
             "gpio_write",
             "Drive a GPIO output pin high or low with rollback snapshot",
             &[
-                "gpio", "pin", "write", "set", "drive", "output", "high", "low", "led", "relay",
-                "fan", "rp1", "toggle",
+                "gpio", "pin", "line", "write", "set", "drive", "pull", "turn", "output", "high",
+                "low", "0", "1", "on", "off", "led", "relay", "fan", "rp1", "toggle",
             ],
             ToolSafetyClass::Reversible,
             vec![

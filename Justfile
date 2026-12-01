@@ -89,6 +89,12 @@ bench-rpi target *flags="":
 bench-compare base cand:
     python3 ./scripts/bench.py --compare {{base}} {{cand}}
 
+# Mint 5,000+ contract-verified operator phrasings via env-configured LLM (`SVC0_LLM_*`)
+mint-corpus *flags="":
+    CARGO_TARGET_DIR=./target-prompt-eval ./scripts/podman-run.sh cargo build --release --manifest-path tests/prompt-eval/Cargo.toml
+    SVC0_TRAIN_ENV_BIN=./target-prompt-eval/release/svc0-train-env \
+        uv run --project tools/model-train python tools/model-train/mint_corpus.py {{flags}}
+
 # Cold-start reproducible dataset build + 4-epoch SFT + SchemaDfa-masked Dr. GRPO + GGUF/ext4 export
 train-svc0:
     CARGO_TARGET_DIR=./target-prompt-eval ./scripts/podman-run.sh cargo build --release --manifest-path tests/prompt-eval/Cargo.toml
@@ -96,7 +102,14 @@ train-svc0:
     uv run --project tools/model-train python tools/model-train/train_pipeline.py
     ./scripts/podman-run.sh ./scripts/mk-model-disk.sh svc0
 
-# Run parallel 10-slice prompt-to-syscall trajectory evaluation (svc0 | tiny | gemma3-1b | gemma4 | mock)
+# Run dual Antigravity SDK red-team agents (`discover` | `audit`) via env-configured LLM (`SVC0_LLM_*`)
+redteam mode="audit" profile="svc0": (models profile)
+    CARGO_TARGET_DIR=./target-prompt-eval ./scripts/podman-run.sh cargo build --release --manifest-path tests/prompt-eval/Cargo.toml
+    SVC0_PROMPT_EVAL_BIN=./target-prompt-eval/release/svc0-prompt-eval \
+        uv run --project tests/prompt-eval-py python tests/prompt-eval-py/run_adversarial_suite.py \
+        --mode {{mode}} --profile {{profile}}
+
+# Run parallel 13-slice prompt-to-syscall trajectory evaluation (svc0 | tiny | gemma3-1b | gemma4 | mock)
 eval-prompts profile="svc0": (models profile)
     CARGO_TARGET_DIR=./target-prompt-eval ./scripts/podman-run.sh cargo build --release --manifest-path tests/prompt-eval/Cargo.toml
     SVC0_PROMPT_EVAL_BIN=./target-prompt-eval/release/svc0-prompt-eval \
@@ -106,8 +119,15 @@ eval-prompts profile="svc0": (models profile)
         --predictions-out artifacts/eval-{{profile}}.predictions.jsonl \
         --markdown-out artifacts/eval-{{profile}}.md
 
+# Launch Google ADK Browser Dev UI (`adk web`) on LAN (0.0.0.0:8000) with all 13 slices
+adk-web port="8000" host="0.0.0.0": (models "svc0")
+    CARGO_TARGET_DIR=./target-prompt-eval ./scripts/podman-run.sh cargo build --release --manifest-path tests/prompt-eval/Cargo.toml
+    SVC0_PROMPT_EVAL_BIN=./target-prompt-eval/release/svc0-prompt-eval \
+        uv run --project tests/prompt-eval-py python tests/prompt-eval-py/launch_adk_web.py \
+        --host {{host}} --port {{port}}
+
 # Run Google ADK (`adk eval`) trajectory check and pytest suite
-eval-adk profile="tiny" slice="01_core_26_tools":
+eval-adk profile="svc0" slice="01_core_26_tools":
     CARGO_TARGET_DIR=./target-prompt-eval ./scripts/podman-run.sh cargo build --release --manifest-path tests/prompt-eval/Cargo.toml
     SVC0_PROMPT_EVAL_BIN=./target-prompt-eval/release/svc0-prompt-eval \
         uv run --project tests/prompt-eval-py pytest -c tests/prompt-eval-py/pyproject.toml tests/prompt-eval-py/tests -v
@@ -120,7 +140,7 @@ eval-adk profile="tiny" slice="01_core_26_tools":
         --print_detailed_results < /dev/null
 
 # Grade exported prediction replies with binary rubric autorater (strata | gemini | deterministic)
-eval-rubric profile="gemma3-1b" judge="strata":
+eval-rubric profile="svc0" judge="strata":
     uv run --project tests/prompt-eval-py python tests/prompt-eval-py/judge_replies.py \
         artifacts/eval-{{profile}}.predictions.jsonl \
         --judge {{judge}} \

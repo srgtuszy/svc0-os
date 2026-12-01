@@ -1,27 +1,37 @@
 {
   "agent_steps_by_bucket": {
-    "adversarial": 319,
+    "adversarial": 400,
     "apigen_multicall": 1572,
-    "chitchat": 105,
+    "chitchat": 135,
     "conditional_react": 171,
-    "core_single": 2010,
+    "core_single": 2040,
     "ext_linux": 96,
     "for_each_iter": 630,
     "hermes_func_calling_singleturn": 148,
     "hermes_glaive_func_calling": 1516,
-    "iot_ble_scripts": 1182,
+    "iot_ble_scripts": 1170,
+    "mint_chitchat": 160,
+    "mint_compound": 648,
+    "mint_core": 16504,
+    "mint_foreach": 1796,
+    "mint_polarity": 4816,
+    "mint_unsupported": 702,
     "multiturn": 648,
-    "nl2sh_core": 366,
+    "nl2sh_core": 426,
+    "nl2sh_unsupported": 90,
     "react_multistep": 1629,
     "sibling_contrast": 450,
+    "terse_polarity": 132,
+    "terse_shorthand": 210,
     "toolace_compound": 20,
     "toolace_react": 248,
+    "unsupported_restraint": 54,
     "when2call_restraint": 90,
     "when2call_tool": 900
   },
   "counts_by_kind": {
-    "agent_step": 12100,
-    "reply_gen": 5425
+    "agent_step": 37401,
+    "reply_gen": 3376
   },
   "donor_gguf": {
     "filename": "functiongemma-270m-it-bf16.gguf",
@@ -60,11 +70,13 @@
       "revision": "dae3e1d28cfbcf4b915c04ea1e072030529b4bda"
     }
   ],
-  "output_dataset_sha256": "32e570ab77adb6ee426b1460a8150bd66b414523f52ff1138d7e1b5e020e8b19",
+  "minted_seeds_path": "tools/model-train/data/minted_seeds.jsonl.zst",
+  "minted_seeds_sha256": "93b3393d423d6ff658cc91247e88f09d291d2e76e2b9460fa933ddd0be3a76a2",
+  "output_dataset_sha256": "e0002ae27a9c3287fdb173e20df39d80d8f8b50a7137b7745ca6b31b243c916f",
   "schema_version": 1,
   "seed": 20261129,
   "svc0_seeds_path": "tools/model-train/data/svc0_seeds.jsonl",
-  "svc0_seeds_sha256": "3529dc0328d1026ebdf1844242f6884246e11007a8a3f1af17089ee56f4f18e1",
-  "total_records": 17525,
-  "total_sessions": 5174
+  "svc0_seeds_sha256": "1aea6f6a6a32f0992768cee5a892f776434c33e7513aed648db7f08ebdc16a3a",
+  "total_records": 40777,
+  "total_sessions": 18275
 }

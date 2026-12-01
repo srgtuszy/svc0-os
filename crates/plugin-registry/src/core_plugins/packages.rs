@@ -33,7 +33,8 @@ pub fn specs() -> Vec<PluginSpec> {
             "list_installed_packages",
             "List installed Alpine packages",
             &[
-                "apk", "pkg", "package", "packages", "installed", "list", "pkgdb", "software",
+                "apk", "pkg", "pkgs", "package", "packages", "installed", "list", "ls", "pkgdb",
+                "software",
             ],
             ToolSafetyClass::ReadOnly,
             Vec::new(),
@@ -69,7 +70,8 @@ pub fn specs() -> Vec<PluginSpec> {
             "remove_package",
             "Remove an installed Alpine package and clean up its tracked files",
             &[
-                "apk", "pkg", "package", "remove", "uninstall", "delete", "purge", "del",
+                "apk", "pkg", "package", "remove", "rm", "erase", "uninstall", "delete", "purge",
+                "del",
             ],
             ToolSafetyClass::Destructive,
             vec![param(

@@ -9,8 +9,8 @@ pub fn specs() -> Vec<PluginSpec> {
             "get_memory_stats",
             "Read free, available, cached, and anon RAM from /proc/meminfo",
             &[
-                "ram", "memory", "free", "meminfo", "oom", "swap", "cache", "slab", "anon",
-                "available", "usage",
+                "mem", "ram", "memory", "free", "avail", "used", "stats", "meminfo", "oom", "swap",
+                "cache", "slab", "anon", "available", "usage",
             ],
             ToolSafetyClass::ReadOnly,
             Vec::new(),

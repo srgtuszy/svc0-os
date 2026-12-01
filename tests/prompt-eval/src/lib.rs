@@ -155,6 +155,8 @@ pub struct ParsedTurnTrace {
     pub raw_output: String,
     pub proposed_tools: Vec<SysAdminTool>,
     pub proposed_normalized: Vec<NormalizedToolCall>,
+    #[serde(default)]
+    pub gemma_traces: Vec<String>,
     pub tool_summaries: Vec<String>,
     pub reply_text: String,
     pub pending_confirmation: bool,
@@ -211,10 +213,12 @@ pub fn parse_repl_turn_output_with_plugins(
     external_plugins: &[PluginSpec],
 ) -> ParsedTurnTrace {
     let mut proposed_tools = Vec::new();
+    let mut gemma_traces = Vec::new();
     let mut reply_text = String::new();
 
     for line in raw_output.lines() {
         if let Some(rest) = line.strip_prefix("[gemma] ") {
+            gemma_traces.push(rest.trim().to_string());
             if let Some(tool) = parse_gemma_trace_payload_with_plugins(rest, external_plugins) {
                 proposed_tools.push(tool);
             }
@@ -234,6 +238,7 @@ pub fn parse_repl_turn_output_with_plugins(
         raw_output: raw_output.to_string(),
         proposed_tools,
         proposed_normalized,
+        gemma_traces,
         tool_summaries: Vec::new(),
         reply_text,
         pending_confirmation,
@@ -306,6 +311,31 @@ impl EvalSessionHarness {
         if let Some(ref world) = meta.world {
             self.executor.apply_world_seed(world);
         }
+    }
+
+    pub fn snapshot_ui_state(&self) -> serde_json::Value {
+        let mut snap = self.executor.snapshot_ui_state();
+        if let Some(obj) = snap.as_object_mut() {
+            obj.insert(
+                "model".into(),
+                serde_json::json!({
+                    "arch": self.model_info.arch,
+                    "quantized_format": self.model_info.quantized_format,
+                    "system_kv_tokens": self.model_info.system_kv_tokens,
+                }),
+            );
+            obj.insert(
+                "pending_confirmation".into(),
+                serde_json::Value::from(self.session.has_pending_confirmation()),
+            );
+            let ext_names: Vec<&str> = self
+                .active_external_plugins
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect();
+            obj.insert("external_plugins".into(), serde_json::json!(ext_names));
+        }
+        snap
     }
 
     pub fn step_turn(&mut self, user_input: &str) -> (ParsedTurnTrace, usize) {

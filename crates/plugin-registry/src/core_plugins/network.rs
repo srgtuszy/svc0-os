@@ -9,8 +9,9 @@ pub fn specs() -> Vec<PluginSpec> {
             "list_net_interfaces",
             "List network interfaces, link states, MTU, and IPv4 addresses",
             &[
-                "net", "network", "ip", "ifconfig", "addr", "interface", "interfaces", "eth0",
-                "lo", "mtu", "link", "rx", "tx", "nic",
+                "net", "network", "ip", "ips", "ifconfig", "addr", "interface", "interfaces",
+                "nics", "links", "eth", "eth0", "wlan", "wg", "lo", "mtu", "link", "rx", "tx",
+                "nic",
             ],
             ToolSafetyClass::ReadOnly,
             Vec::new(),
@@ -80,8 +81,8 @@ pub fn specs() -> Vec<PluginSpec> {
             "connect_wifi",
             "Connect wlan0 to a WPA2/WPA3-PSK or open Wi-Fi network",
             &[
-                "wifi", "wlan", "wlan0", "connect", "join", "ssid", "psk", "password", "wpa",
-                "wpa_supplicant", "wireless",
+                "wifi", "wlan", "wlan0", "connect", "join", "ap", "ssid", "psk", "pass", "key",
+                "open", "network", "password", "wpa", "wpa_supplicant", "wireless",
             ],
             ToolSafetyClass::Reversible,
             vec![

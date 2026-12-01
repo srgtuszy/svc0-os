@@ -12,8 +12,8 @@ pub fn specs() -> Vec<PluginSpec> {
             "list_services",
             "List supervised cgroup v2 services, PIDs, ports, and states",
             &[
-                "svc", "service", "services", "daemon", "daemons", "supervisor", "cgroup",
-                "status", "running", "server", "port",
+                "svc", "svcs", "units", "service", "services", "daemon", "daemons", "supervisor",
+                "cgroup", "status", "running", "server", "port",
             ],
             ToolSafetyClass::ReadOnly,
             Vec::new(),

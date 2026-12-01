@@ -626,7 +626,7 @@ def main() -> None:
                 batch_size=args.batch_size,
                 atomic_lr=1.6e-4,
                 backbone_lr=2.8e-5,
-                min_step0_entropy=0.03,
+                min_step0_entropy=0.008,
                 seed=args.seed + 500,
             )
             torch.save(

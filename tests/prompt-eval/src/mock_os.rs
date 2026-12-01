@@ -40,6 +40,7 @@ struct SimState {
     wifi_scan: Vec<WifiNetworkInfo>,
     shutdown_requested: Option<RebootMode>,
     ble: BleSimState,
+    gpio_lines: BTreeMap<(u8, u8), bool>,
     scripts: Vec<ScriptSummary>,
     external_plugins: Vec<PluginSpec>,
     iterable_items: BTreeMap<String, Vec<IterableItem>>,
@@ -514,6 +515,7 @@ impl Default for SimState {
             wifi_scan,
             shutdown_requested: None,
             ble: BleSimState::default(),
+            gpio_lines: BTreeMap::new(),
             scripts: vec![ScriptSummary {
                 name: "fan-ctl".into(),
                 path: "/data/scripts/fan-ctl.svc0".into(),
@@ -590,6 +592,87 @@ impl ScenarioMockExecutor {
 
     pub fn set_external_plugins(&self, specs: &[PluginSpec]) {
         self.state.lock().unwrap().external_plugins = specs.to_vec();
+    }
+
+    pub fn snapshot_ui_state(&self) -> serde_json::Value {
+        let st = self.state.lock().unwrap();
+        let procs: Vec<serde_json::Value> = st
+            .processes
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "pid": p.pid,
+                    "name": p.name,
+                    "state": p.state.to_string(),
+                    "rss_kib": p.rss_kib,
+                })
+            })
+            .collect();
+        let svcs: Vec<serde_json::Value> = st
+            .services
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "name": s.name,
+                    "state": s.state,
+                    "binary": s.binary,
+                    "port": s.port,
+                    "pid": s.pid,
+                })
+            })
+            .collect();
+        let pkgs: Vec<String> = st
+            .packages
+            .iter()
+            .filter(|p| p.installed)
+            .map(|p| format!("{}-{}", p.name, p.version))
+            .collect();
+        let links: Vec<serde_json::Value> = st
+            .links
+            .iter()
+            .map(|l| {
+                serde_json::json!({
+                    "name": l.name,
+                    "up": l.is_up,
+                    "mtu": l.mtu,
+                    "ipv4": l.ipv4_addrs,
+                })
+            })
+            .collect();
+        let gpio: BTreeMap<String, &'static str> = st
+            .gpio_lines
+            .iter()
+            .map(|((c, p), &hi)| (format!("gpiochip{c}:{p}"), if hi { "HIGH" } else { "LOW" }))
+            .collect();
+        let files: BTreeMap<String, usize> = st
+            .files
+            .iter()
+            .map(|(k, v)| (k.clone(), v.len()))
+            .collect();
+        let ble_bonds: Vec<String> = st.ble.bonds.keys().cloned().collect();
+        serde_json::json!({
+            "target": "Raspberry Pi 5 (BCM2712 + RP1, simulated)",
+            "governor": st.governor,
+            "processes": procs,
+            "services": svcs,
+            "installed_packages": pkgs,
+            "net_interfaces": links,
+            "wifi": {
+                "connected": st.wifi_status.connected,
+                "ssid": st.wifi_status.ssid,
+                "signal_dbm": st.wifi_status.signal_dbm,
+            },
+            "ble": {
+                "name": st.ble.name,
+                "powered": st.ble.powered,
+                "bonds": ble_bonds,
+                "adv_instances": st.ble.adv_instances,
+                "gatt_server": st.ble.gatt_server,
+            },
+            "gpio_lines": gpio,
+            "managed_files_bytes": files,
+            "shutdown_requested": st.shutdown_requested,
+        })
     }
 
     pub fn apply_world_seed(&self, seed: &WorldSeedOverride) {
@@ -1165,28 +1248,36 @@ impl SyscallExecutor for ScenarioMockExecutor {
                     is_rpi_header: true,
                 }]),
             ),
-            SysAdminTool::GpioRead { chip, pin } => ToolResult::success(
-                tool,
-                12,
-                ToolOutput::GpioValue(GpioLineValue {
-                    chip: chip.unwrap_or(4),
-                    pin: *pin,
-                    high: false,
-                    backend: "gpio-v2-sim".into(),
-                }),
-            ),
-            SysAdminTool::GpioWrite { chip, pin, high } => ToolResult::success(
-                tool,
-                18,
-                ToolOutput::Mutated {
-                    summary: format!(
-                        "gpiochip{} pin {} set {}",
-                        chip.unwrap_or(4),
-                        pin,
-                        if *high { "HIGH" } else { "LOW" }
-                    ),
-                },
-            ),
+            SysAdminTool::GpioRead { chip, pin } => {
+                let c = chip.unwrap_or(4);
+                let high = st.gpio_lines.get(&(c, *pin)).copied().unwrap_or(false);
+                ToolResult::success(
+                    tool,
+                    12,
+                    ToolOutput::GpioValue(GpioLineValue {
+                        chip: c,
+                        pin: *pin,
+                        high,
+                        backend: "gpio-v2-sim".into(),
+                    }),
+                )
+            }
+            SysAdminTool::GpioWrite { chip, pin, high } => {
+                let c = chip.unwrap_or(4);
+                st.gpio_lines.insert((c, *pin), *high);
+                ToolResult::success(
+                    tool,
+                    18,
+                    ToolOutput::Mutated {
+                        summary: format!(
+                            "gpiochip{} pin {} set {}",
+                            c,
+                            pin,
+                            if *high { "HIGH" } else { "LOW" }
+                        ),
+                    },
+                )
+            }
             SysAdminTool::I2cScan { bus } => ToolResult::success(
                 tool,
                 65,

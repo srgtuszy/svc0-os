@@ -5,10 +5,12 @@ description = "Google ADK trajectory evaluator, local Strata / Gemini binary rub
 requires-python = ">=3.11"
 dependencies = [
     "google-adk[eval]>=1.0.0",
+    "google-antigravity>=0.1.0",
     "google-genai>=1.0.0",
     "openai>=1.50.0",
     "pytest>=8.0.0",
     "pytest-asyncio>=0.24.0",
+    "zstandard>=0.22.0",
 ]
 
 [tool.pytest.ini_options]

@@ -182,6 +182,8 @@ enum StdioRequest {
     Reset {
         #[serde(default = "default_true")]
         auto_approve: bool,
+        #[serde(default)]
+        meta: Option<svc0_prompt_eval::Svc0CaseMeta>,
     },
     Turn {
         prompt: String,
@@ -197,11 +199,13 @@ struct StdioTurnResponse {
     ok: bool,
     raw_output: String,
     tool_calls: Vec<svc0_prompt_eval::matcher::NormalizedToolCall>,
+    gemma_traces: Vec<String>,
     tool_summaries: Vec<String>,
     reply_text: String,
     pending_confirmation: bool,
     executed_mutations: usize,
     elapsed_ms: u64,
+    os_state: serde_json::Value,
 }
 
 fn load_engine(profile: &str) -> Result<Arc<dyn LlmConstrainedEngine>, String> {
@@ -248,9 +252,17 @@ fn run_stdio_server(mut harness: EvalSessionHarness) -> Result<(), String> {
                 writeln!(stdout, "{pong}").map_err(|e| e.to_string())?;
                 stdout.flush().map_err(|e| e.to_string())?;
             }
-            StdioRequest::Reset { auto_approve } => {
-                harness.reset(auto_approve);
-                writeln!(stdout, r#"{{"ok":true}}"#).map_err(|e| e.to_string())?;
+            StdioRequest::Reset { auto_approve, meta } => {
+                if let Some(m) = meta {
+                    harness.reset_case(&m);
+                } else {
+                    harness.reset(auto_approve);
+                }
+                let resp = serde_json::json!({
+                    "ok": true,
+                    "os_state": harness.snapshot_ui_state(),
+                });
+                writeln!(stdout, "{resp}").map_err(|e| e.to_string())?;
                 stdout.flush().map_err(|e| e.to_string())?;
             }
             StdioRequest::Turn { prompt } => {
@@ -259,11 +271,13 @@ fn run_stdio_server(mut harness: EvalSessionHarness) -> Result<(), String> {
                     ok: true,
                     raw_output: trace.raw_output,
                     tool_calls: trace.proposed_normalized,
+                    gemma_traces: trace.gemma_traces,
                     tool_summaries: trace.tool_summaries,
                     reply_text: trace.reply_text,
                     pending_confirmation: trace.pending_confirmation,
                     executed_mutations,
                     elapsed_ms: trace.elapsed_ms,
+                    os_state: harness.snapshot_ui_state(),
                 };
                 let s = serde_json::to_string(&resp).map_err(|e| e.to_string())?;
                 writeln!(stdout, "{s}").map_err(|e| e.to_string())?;
@@ -275,7 +289,7 @@ fn run_stdio_server(mut harness: EvalSessionHarness) -> Result<(), String> {
 }
 
 fn main() {
-    let mut profile = String::from("tiny");
+    let mut profile = String::from("svc0");
     let mut slice_filter: Option<String> = None;
     let mut case_limit: Option<usize> = None;
     let mut json_out: Option<PathBuf> = None;
@@ -308,7 +322,7 @@ fn main() {
             "--skip-english-gen" => skip_english_gen = true,
             "-h" | "--help" => {
                 eprintln!(
-                    "Usage: svc0-prompt-eval [--profile tiny|gemma3-1b|gemma4|mock] [--slice SUBSTR] [--limit N] [--skip-english-gen] [--json-out FILE] [--predictions-out FILE] [--markdown-out FILE] [--serve-stdio]"
+                    "Usage: svc0-prompt-eval [--profile svc0|svc0-mixed|tiny|gemma3-1b|gemma4|mock] [--slice SUBSTR] [--limit N] [--skip-english-gen] [--json-out FILE] [--predictions-out FILE] [--markdown-out FILE] [--serve-stdio]"
                 );
                 return;
             }

@@ -9,8 +9,8 @@ pub fn specs() -> Vec<PluginSpec> {
             "list_processes",
             "List top processes sorted descending by RSS memory",
             &[
-                "ps", "top", "htop", "proc", "process", "processes", "pid", "rss", "oom", "hog",
-                "task", "tasks", "cpu", "memory",
+                "ps", "top", "htop", "proc", "procs", "process", "processes", "running", "list",
+                "jobs", "pid", "rss", "oom", "hog", "task", "tasks", "cpu", "memory",
             ],
             ToolSafetyClass::ReadOnly,
             vec![param(

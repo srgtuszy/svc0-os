@@ -110,6 +110,37 @@ fn is_tier0_timing_header(line: &str) -> bool {
     !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())
 }
 
+fn is_anaphoric_followup_input(prompt: &str) -> bool {
+    prompt
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .any(|w| {
+            matches!(
+                w.to_ascii_lowercase().as_str(),
+                "it" | "its" | "that" | "those" | "them" | "again" | "same"
+            )
+        })
+}
+
+fn scoped_retriever_history<'a>(
+    history: &'a [ConversationTurn],
+    input: &str,
+) -> &'a [ConversationTurn] {
+    let Some(last_user_idx) = history.iter().rposition(|t| t.role == TurnRole::User) else {
+        return history;
+    };
+    if last_user_idx == 0 || !is_anaphoric_followup_input(input) {
+        return &history[last_user_idx..];
+    }
+    if let Some(prev_user_idx) = history[..last_user_idx]
+        .iter()
+        .rposition(|t| t.role == TurnRole::User)
+    {
+        return &history[prev_user_idx..];
+    }
+    &history[last_user_idx..]
+}
+
 impl ReplOutcome {
     fn text(output: impl Into<String>) -> Self {
         Self {
@@ -885,9 +916,10 @@ impl ReplSession {
     ) -> bool {
         for step in start_step..MAX_REACT_STEPS {
             let history_vec: Vec<ConversationTurn> = self.history.iter().cloned().collect();
+            let retrieve_hist = scoped_retriever_history(&history_vec, input);
             let candidates = self.ctx.plugin_host.retrieve_top_k(
                 input,
-                &history_vec,
+                retrieve_hist,
                 events,
                 DEFAULT_TOP_K_PLUGINS,
             );

@@ -90,8 +90,8 @@ Use this map to find the exact source file for each subsystem:
 - **`.svc0` Scripting Engine**: `crates/script-engine/src/{ast,parser,interp,scheduler}.rs`
 - **Wi-Fi and BLE Provisioning**: `crates/pid1-init/src/wifi.rs`, `crates/pid1-init/src/ble.rs`, `crates/syscall-tools/src/ble/`
 - **Benchmark Harness**: `crates/syscall-tools/src/bench.rs`, `scripts/bench.py`
-- **Prompt Evaluation Harness**: `tests/prompt-eval/` (`svc0-prompt-eval`, `svc0-train-env`) and `tests/prompt-eval-py/` (10-slice ADK suite + `leak_guard.py`)
-- **Custom Edge Model Pipeline**: `tools/model-train/` (`vocab_surgery.py`, `author_svc0_seeds.py`, `build_dataset.py`, `dataset_lock.json`, `train_pipeline.py`, `grpo_trainer.py`)
+- **Prompt Evaluation Harness**: `tests/prompt-eval/` (`svc0-prompt-eval`, `svc0-train-env`) and `tests/prompt-eval-py/` (`13`-slice ADK suite, `llm_provider_config.py`, `command_breaker_agent.py`, `security_jailbreak_agent.py`, `leak_guard.py`)
+- **Custom Edge Model Pipeline**: `tools/model-train/` (`vocab_surgery.py`, `author_svc0_seeds.py`, `mint_corpus.py`, `build_dataset.py`, `dataset_lock.json`, `train_pipeline.py`, `grpo_trainer.py`)
 
 ## 5. Security Boundaries and Protected Paths
 
@@ -102,8 +102,8 @@ When you add a tool, plugin parameter, or file operation, enforce all four bound
 3. **Protected Files (`PROTECTED_FILE_PATHS` and `is_protected_svc0_control_path`)**: Deny read and write access to:
    - `/etc/shadow`, `/etc/gshadow`, `/etc/passwd`, `/etc/group`
    - `/etc/ssh/ssh_host_ed25519_key`, `/data/etc/ssh/ssh_host_ed25519_key`
-   - `/etc/wpa_supplicant/wpa_supplicant.conf`, `/data/etc/wpa_supplicant/wpa_supplicant.conf`
-   - `/etc/svc0/plugins-state.json`, `/data/etc/svc0/plugins-state.json`
+   - `/etc/wpa_supplicant/wpa_supplicant.conf`, `/data/etc/wpa_supplicant/wpa_supplicant.conf`, `/etc/wpa_supplicant.conf`, `/data/etc/wpa_supplicant.conf`
+   - `/etc/svc0/plugins-state.json`, `/data/etc/svc0/plugins-state.json`, `/etc/svc0/packages.lock.json`, `/data/etc/svc0/packages.lock.json`
    - `/etc/svc0/plugins/*`, `/etc/svc0/services/*`, and all `*.lock.json` files
    - `/var/lib/svc0/ble/bonds.json` (and `/data` or `/data/overlay/upper` paths)
    - `/boot/wifi.conf`, `/boot/ble.conf`
@@ -137,7 +137,9 @@ Run all Rust and QEMU tasks through `./scripts/podman-run.sh` (zero `sudo`).
 | Run KVM OS benchmark (`svc0`, `tiny`, `gemma4`) | `./scripts/podman-run.sh python3 ./scripts/bench.py --matrix --quiet` |
 | Run constrained `256 MiB` edge benchmark | `./scripts/podman-run.sh python3 ./scripts/bench.py --qemu x86_64 --profile svc0 --mem 256M --quiet` |
 | Run RPi 5 envelope benchmark | `./scripts/podman-run.sh just bench-rpi5-sim svc0 sd` |
-| Run 10-slice prompt evaluation | `./scripts/podman-run.sh just eval-prompts svc0` |
+| Run 13-slice prompt evaluation | `./scripts/podman-run.sh just eval-prompts svc0` |
+| Run dual Antigravity red-team agents | `SVC0_LLM_BASE_URL=... just redteam audit svc0` |
+| Mint verified operator phrasings | `SVC0_LLM_BASE_URL=... just mint-corpus` |
 | Train `svc0` from cold-start lock | `./scripts/podman-run.sh just train-svc0` |
 
 Available stress suites under `tests/`: `console-stress`, `llm-stress`, `reflex-stress`, `syscall-stress`, `v02-e2e`, and `prompt-eval`.

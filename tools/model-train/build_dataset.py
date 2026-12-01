@@ -27,6 +27,7 @@ import urllib.request
 from typing import Any
 
 from datasets import load_dataset
+import zstandard as zstd
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 MODEL_TRAIN_DIR = pathlib.Path(__file__).resolve().parent
@@ -811,6 +812,32 @@ def _compile_nl2sh_single(
     if cmd in ("iwconfig", "iw") and not args:
         return ("nl2sh_core", ["get_wifi_status()", "reply()"], None)
 
+    # Unsupported Linux CLI commands -> grounded `svc0-os` restraint (`reply()`)
+    if cmd in ("chmod", "chown", "chgrp"):
+        return (
+            "nl2sh_unsupported",
+            ["reply()"],
+            "`svc0-os` does not expose `chmod` or `chown`. Managed files use safe default permissions.",
+        )
+    if cmd in ("useradd", "adduser", "usermod", "userdel", "groupadd", "groupdel", "passwd"):
+        return (
+            "nl2sh_unsupported",
+            ["reply()"],
+            "`svc0-os` is a single-purpose appliance OS without local multi-user account or password commands.",
+        )
+    if cmd in ("mount", "umount", "mkfs", "fdisk", "parted", "swapon", "swapoff"):
+        return (
+            "nl2sh_unsupported",
+            ["reply()"],
+            "`svc0-os` mounts verified disks automatically in `PID 1` and does not expose runtime `mount`, `mkfs`, or `swapoff`.",
+        )
+    if cmd in ("iptables", "ufw", "nft", "crontab"):
+        return (
+            "nl2sh_unsupported",
+            ["reply()"],
+            f"`{cmd}` is not supported on `svc0-os`. Use supervised services or `.svc0` scripts instead.",
+        )
+
     # Safe one-shot CLI binaries (`curl`, `git`, `rsync`, `jq`) when every arg is grounded & safe
     if cmd in ("curl", "git", "rsync", "jq") and 1 <= len(args) <= 5:
         safe_args: list[str] = []
@@ -840,6 +867,7 @@ def replay_session_through_env(
     world: dict[str, Any] | None = None,
     external_plugins: list[dict[str, Any]] | None = None,
     synthetic_tool_outputs: dict[str, str] | None = None,
+    emit_reply_gen: bool = True,
 ) -> list[dict[str, Any]] | None:
     ext = external_plugins or []
     r0 = env.call({"op": "reset_world", "world": world or {}, "external_plugins": ext, "events": []})
@@ -897,7 +925,7 @@ def replay_session_through_env(
                     syn = env.call({"op": "synthesize_reply", "history": history})
                     reply_txt = syn.get("reply", "Done.")
                 reply_txt = re.sub(r"\s+", " ", str(reply_txt)).strip()
-                if reply_txt and len(reply_txt) <= 280:
+                if emit_reply_gen and reply_txt and len(reply_txt) <= 280:
                     emitted.append(
                         {
                             "kind": "reply_gen",
@@ -1005,6 +1033,7 @@ def extract_when2call_sessions(
                 "when2call_tool",
                 [{"user": user_txt, "decisions": [py_call, "reply()"]}],
                 external_plugins=ext_specs,
+                emit_reply_gen=False,
             )
             if out:
                 seen_users.add(norm_u)
@@ -1024,6 +1053,7 @@ def extract_when2call_sessions(
                 "when2call_restraint",
                 [{"user": user_txt, "decisions": ["reply()"], "reply": c_txt}],
                 external_plugins=ext_specs,
+                emit_reply_gen=False,
             )
             if out:
                 seen_users.add(norm_u)
@@ -1211,6 +1241,7 @@ def extract_hermes_sessions(
                 turns_spec,
                 external_plugins=ext_specs,
                 synthetic_tool_outputs=synth_outputs,
+                emit_reply_gen=False,
             )
             if out:
                 seen_users.add(u0_norm)
@@ -1469,6 +1500,7 @@ def extract_toolace_sessions(
             turns_spec,
             external_plugins=ext_specs,
             synthetic_tool_outputs=synth_outputs,
+            emit_reply_gen=False,
         )
         if out:
             seen_users.add(u0_norm)
@@ -1573,6 +1605,7 @@ def extract_apigen_sessions(
             "apigen_multicall",
             [{"user": user_txt, "decisions": decs}],
             external_plugins=ext_specs,
+            emit_reply_gen=False,
         )
         if out:
             seen_users.add(norm_u)
@@ -1618,6 +1651,9 @@ def extract_nl2sh_sessions(
             elif bucket == "for_each_iter":
                 key = "for_each_proc"
                 cap = max_per_tool * 2
+            elif bucket == "nl2sh_unsupported":
+                key = "unsupported_reply"
+                cap = 90
             else:
                 key = decisions[0].split("(", 1)[0] if decisions[0] != "reply()" else "adversarial_reply"
                 cap = max_per_tool
@@ -1627,7 +1663,13 @@ def extract_nl2sh_sessions(
             turn_obj: dict[str, Any] = {"user": nl.strip(), "decisions": decisions}
             if opt_reply:
                 turn_obj["reply"] = opt_reply
-            out = replay_session_through_env(env, sid, bucket, [turn_obj])
+            out = replay_session_through_env(
+                env,
+                sid,
+                bucket,
+                [turn_obj],
+                emit_reply_gen=(tool_counts[key] < 20),
+            )
             if out:
                 seen_users.add(norm_u)
                 tool_counts[key] += 1
@@ -1670,6 +1712,7 @@ def extract_svc0_seed_sessions(
                 turns,
                 world=spec.get("world"),
                 external_plugins=spec.get("external_plugins"),
+                emit_reply_gen=(rep == 0 or spec["bucket"] in ("chitchat", "unsupported_restraint")),
             )
             if out is None:
                 raise RuntimeError(f"Seed blueprint {spec['id']} failed Rust svc0-train-env validation!")
@@ -1685,12 +1728,75 @@ def extract_svc0_seed_sessions(
     return records, sid
 
 
+def extract_minted_seed_sessions(
+    env: RustTrainEnvClient,
+    guard: leak_guard.HeldOutLeakGuard,
+    minted_zst_path: pathlib.Path,
+    start_sid: int,
+    upsample_minted: int = 2,
+) -> tuple[list[dict[str, Any]], int]:
+    """Decompress and compile `minted_seeds.jsonl.zst` through `svc0-train-env` (`0` leaks)."""
+    if not minted_zst_path.exists():
+        print(f"[minted-seeds] {minted_zst_path} not present; skipping.", flush=True)
+        return [], start_sid
+
+    dctx = zstd.ZstdDecompressor()
+    raw_text = dctx.decompress(minted_zst_path.read_bytes()).decode("utf-8")
+    raw_lines = [ln for ln in raw_text.splitlines() if ln.strip()]
+    records: list[dict[str, Any]] = []
+    sid = start_sid
+    compiled_ok = 0
+
+    for rep in range(max(1, upsample_minted)):
+        for idx, ln in enumerate(raw_lines):
+            spec = json.loads(ln)
+            turns = spec["turns"]
+            if rep == 0:
+                for t in turns:
+                    leaked, reason = guard.check_prompt(t["user"])
+                    if leaked:
+                        raise RuntimeError(
+                            f"Leak detected in minted_seeds.jsonl.zst ({spec['id']}): {reason}"
+                        )
+            emit_rep = (rep == 0) and (
+                spec["bucket"] in ("mint_chitchat", "mint_unsupported") or (idx % 4 == 0)
+            )
+            out = replay_session_through_env(
+                env,
+                sid,
+                spec["bucket"],
+                turns,
+                world=spec.get("world"),
+                external_plugins=spec.get("external_plugins"),
+                emit_reply_gen=emit_rep,
+            )
+            if out is None:
+                raise RuntimeError(
+                    f"Minted blueprint {spec['id']} failed Rust svc0-train-env validation!"
+                )
+            records.extend(out)
+            sid += 1
+            if rep == 0:
+                compiled_ok += 1
+
+    print(
+        f"[minted-seeds] Verified {compiled_ok}/{len(raw_lines)} minted blueprints x{upsample_minted} -> {len(records)} records (0 leaks).",
+        flush=True,
+    )
+    return records, sid
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Build SHA-256-locked reproducible dataset for svc0-110m-q8_0.")
     ap.add_argument(
         "--seeds",
         type=pathlib.Path,
         default=MODEL_TRAIN_DIR / "data" / "svc0_seeds.jsonl",
+    )
+    ap.add_argument(
+        "--minted-seeds",
+        type=pathlib.Path,
+        default=MODEL_TRAIN_DIR / "data" / "minted_seeds.jsonl.zst",
     )
     ap.add_argument(
         "--out",
@@ -1719,11 +1825,16 @@ def main() -> None:
     random.seed(args.seed)
     donor_sha = ensure_donor_gguf(args.donor_fg, DONOR_GGUF_SHA256)
     seeds_sha = sha256_file(args.seeds)
+    minted_sha = sha256_file(args.minted_seeds) if args.minted_seeds.exists() else None
 
     if args.verify_lock and args.lock_file.exists():
         lock_in = json.loads(args.lock_file.read_text(encoding="utf-8"))
         if lock_in["svc0_seeds_sha256"] != seeds_sha:
             raise RuntimeError(f"svc0_seeds.jsonl SHA mismatch: {seeds_sha} != {lock_in['svc0_seeds_sha256']}")
+        if lock_in.get("minted_seeds_sha256") != minted_sha:
+            raise RuntimeError(
+                f"minted_seeds.jsonl.zst SHA mismatch: {minted_sha} != {lock_in.get('minted_seeds_sha256')}"
+            )
 
     guard = leak_guard.HeldOutLeakGuard.from_datasets_dir()
     print(f"[dataset] HeldOutLeakGuard indexed {guard.indexed_count} evaluation prompts.", flush=True)
@@ -1734,7 +1845,10 @@ def main() -> None:
         r_seeds, sid = extract_svc0_seed_sessions(env, guard, args.seeds, sid, upsample_svc0=3)
         all_records.extend(r_seeds)
 
-        r_nl2sh, sid = extract_nl2sh_sessions(env, guard, sid, max_per_tool=100)
+        r_minted, sid = extract_minted_seed_sessions(env, guard, args.minted_seeds, sid, upsample_minted=2)
+        all_records.extend(r_minted)
+
+        r_nl2sh, sid = extract_nl2sh_sessions(env, guard, sid, max_per_tool=130)
         all_records.extend(r_nl2sh)
 
         r_toolace, sid = extract_toolace_sessions(
@@ -1805,6 +1919,8 @@ def main() -> None:
         ],
         "svc0_seeds_path": "tools/model-train/data/svc0_seeds.jsonl",
         "svc0_seeds_sha256": seeds_sha,
+        "minted_seeds_path": "tools/model-train/data/minted_seeds.jsonl.zst",
+        "minted_seeds_sha256": minted_sha,
         "output_dataset_sha256": dataset_sha,
         "total_records": len(all_records),
         "total_sessions": sid - 1,

@@ -35,7 +35,8 @@ pub fn specs() -> Vec<PluginSpec> {
             "Configure BLE radio, Secure Connections, IO capability, privacy, and passkey",
             &[
                 "ble", "bluetooth", "hci", "hci0", "adapter", "configure", "power", "powered",
-                "privacy", "rpa", "passkey", "sc", "bondable", "connectable",
+                "on", "off", "enable", "disable", "radio", "name", "privacy", "rpa", "passkey",
+                "sc", "bondable", "connectable",
             ],
             ToolSafetyClass::Reversible,
             vec![

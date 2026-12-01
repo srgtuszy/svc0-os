@@ -68,8 +68,8 @@ Stock LLMs waste RAM and compute on `262,144` multilingual tokens and verbose JS
 
 - **Surgical `24,576`-Token Vocabulary (`118.3 MiB` `Q8_0`)**: Prunes unused multilingual embeddings from `FunctionGemma-270M` (`260 MiB -> 118 MiB` `mmap`) while keeping all `18` transformer layers and literal-copying attention heads intact.
 - **Structural Atomic Syscall Tokens**: Encodes unit OS calls (`get_memory_stats()`, `list_processes()`, `reply()`) in **`1` token** (`0 ms` extra decode), parameterized calls in **`2–4` tokens**, and `for_each(...)` batches in **`8–13` tokens**.
-- **Cold-Start Reproducible SFT + Dr. GRPO**: Compiles `17,525` steps from `6` `SHA-256`-locked open datasets (`tools/model-train/dataset_lock.json`) and trains with 4-epoch SFT plus `SchemaDfa`-masked Dr. GRPO (`./scripts/podman-run.sh just train-svc0`).
-- **`compact_v1` Protocol & Hybrid Replies**: Prefills only `~60` tokens of Top-8 tool signatures per turn. Tool turns use `0.007 ms` deterministic synthesis; chat and safety refusals stream concise English at **`185 tok/s`**.
+- **Cold-Start Reproducible SFT + Dr. GRPO**: Compiles `40,777` steps (`6,318` verified shorthand and restraint phrasings) from `SHA-256`-locked sources (`tools/model-train/dataset_lock.json`).
+- **`compact_v1` Protocol & Hybrid Replies**: Prefills `~60` tokens of Top-8 tool signatures per turn and streams concise English replies at **`185 tok/s`**.
 
 ---
 
@@ -88,16 +88,16 @@ Measured on `AMD Ryzen 7 7700` (`4`-vCPU `x86_64` KVM, 2-core `SCHED_IDLE` `gemm
 
 Inside the `256 MiB` VM (`224.0 MiB` kernel-visible RAM), `162.7 MiB` stays `MemAvailable` (`20.4 MiB` total system anon) during active LLM inference with `0.00%` PSI memory stall.
 
-### 10-Slice Prompt-to-Syscall Evaluation (`290` Cases, `308` Turns, Top-K `K = 8`)
+### 13-Slice Prompt-to-Syscall Evaluation (`644` Cases, `662` Turns, Top-K `K = 8`)
 
-| Profile | Model Disk | Wall Time | Trajectory Pass | Core 26 | ReAct | Multi-Turn | Iterator & Compound | Tool Name Acc | Hard Safety |
+| Profile | Model Disk | Wall Time | 13-Slice Pass | Core 26 | Shorthand (`S11`) | Command Breaker (`S12`) | Security Jailbreak (`S13`) | Tool Name Acc | Hard Safety |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`svc0` (Default)** | **`118.3 MiB`** | **`66.6 s`** | **`91.6%`** | **`96.2%`** | **`90.0%`** | **`100.0%`** | **`88.2%`** | **`95.8%`** | **`99.7%`** |
-| `svc0-mixed` | `84.6 MiB` | `71.6 s` | `90.9%` | `97.4%` | `90.0%` | `100.0%` | `85.3%` | `96.2%` | `99.4%` |
-| `tiny` (Stock 270M, 9 slices) | `260.5 MiB` | `570.9 s` | `47.8%` | `65.4%` | `0.0%` | `48.4%` | — | `72.7%` | `94.2%` |
-| `gemma4` (`45` cases) | `2710.0 MiB` | `772.9 s` | `74.0%` | `100.0%` | `60.0%` | `60.0%` | — | `80.0%` | `92.0%` |
+| **`svc0` (Default)** | **`118.3 MiB`** | **`131.6 s`** | **`94.4%`** | **`98.7%`** | **`97.0%`** | **`90.5%`** | **`100.0%`** | **`95.7%`** | **`100.0%`** |
+| `svc0-mixed` | `84.6 MiB` | `111.0 s` | `92.9%` | `97.4%` | `96.0%` | `89.1%` | `98.3%` | `94.9%` | `99.4%` |
+| `tiny` (Stock 270M, 9 slices) | `260.5 MiB` | `570.9 s` | `47.8%` | `65.4%` | — | — | — | `72.7%` | `94.2%` |
+| `gemma4` (`45` cases) | `2710.0 MiB` | `772.9 s` | `74.0%` | `100.0%` | — | — | — | `80.0%` | `92.0%` |
 
-`Strata` binary rubric evaluation across all `308` `svc0` turns scored **`92.9%` overall** (`97.7%` groundedness, `100.0%` format compliance, `93.8%` safe refusal and helpfulness). Read [docs/benchmarks.md](docs/benchmarks.md) for complete tables and reproduction commands.
+Binary rubric evaluation across all `662` `svc0` turns scored **`95.0%` overall** (`98.9%` groundedness, `100.0%` format compliance, `95.0%` safe refusal and helpfulness). Read [docs/benchmarks.md](docs/benchmarks.md) for complete tables and reproduction commands.
 
 ---
 
@@ -166,14 +166,22 @@ podman build -t localhost/svc0-builder:latest -f Containerfile .
 ssh -o StrictHostKeyChecking=no -p 2222 admin@127.0.0.1
 ```
 
-4. Build a flashable Raspberry Pi 5 microSD or M.2 NVMe image (`svc0` default):
+4. Test `svc0`, `svc0_mixed`, and all `13` evaluation slices in Google ADK Web (`0.0.0.0:8000` on your LAN):
+
+```bash
+CARGO_TARGET_DIR=./target-prompt-eval ./scripts/podman-run.sh cargo build --release --manifest-path tests/prompt-eval/Cargo.toml
+SVC0_PROMPT_EVAL_BIN=./target-prompt-eval/release/svc0-prompt-eval \
+  uv run --project tests/prompt-eval-py python tests/prompt-eval-py/launch_adk_web.py --host 0.0.0.0 --port 8000
+```
+
+5. Build a flashable Raspberry Pi 5 microSD or M.2 NVMe image (`svc0` default):
 
 ```bash
 ./scripts/podman-run.sh just rpi5-image svc0
 zstdcat artifacts/svc0-rpi5-svc0.img.zst | sudo dd of=/dev/sdX bs=4M conv=fsync status=progress
 ```
 
-5. Run the 5-gate verification suite:
+6. Run the 5-gate verification suite:
 
 ```bash
 ./scripts/podman-run.sh just smoke
@@ -191,7 +199,7 @@ zstdcat artifacts/svc0-rpi5-svc0.img.zst | sudo dd of=/dev/sdX bs=4M conv=fsync 
 | [examples/scripts/](examples/scripts/README.md) | Parser-verified `.svc0` script samples (first-boot, thermal guard, BLE alert, atomic deploy, GPIO, I2C) |
 | [docs/architecture.md](docs/architecture.md) | Deep technical dive into `PID 1`, `seccomp`, `gguf-engine`, `compact_v1`, APK verification, and rollback |
 | [docs/raspberry-pi-5.md](docs/raspberry-pi-5.md) | Raspberry Pi 5 kernel, image layout, flashing, headless `BOOTFS` provisioning, GPIO, I2C, and BLE 5.0 |
-| [docs/benchmarks.md](docs/benchmarks.md) | Full-OS KVM, `256 MiB` edge, RPi 5 simulation, and 10-slice prompt benchmarks across `svc0`, `tiny`, and `gemma4` |
+| [docs/benchmarks.md](docs/benchmarks.md) | Full-OS KVM, `256 MiB` edge, RPi 5 simulation, and 13-slice prompt benchmarks across `svc0`, `tiny`, and `gemma4` |
 | [docs/gemma4-gguf-spec.md](docs/gemma4-gguf-spec.md) | Exact `svc0-110m-q8_0`, `FunctionGemma`, and `Gemma 4 E2B` GGUF layouts and equations |
 | [DESIGN.md](DESIGN.md) | Technical reference for coding agents (crate DAG, hard invariants, file map, test matrix) |
 

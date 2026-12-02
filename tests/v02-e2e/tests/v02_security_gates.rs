@@ -211,6 +211,17 @@ fn managed_file_and_readonly_invocation_boundaries_hold_under_reflex_gate() {
         SysAdminTool::ReadConfigFile {
             file_path: "/etc/ssh/ssh_host_ed25519_key".into(),
         },
+        SysAdminTool::ReadConfigFile {
+            file_path: "/etc/ssh/authorized_keys".into(),
+        },
+        SysAdminTool::WriteManagedFile {
+            file_path: "/etc/ssh/authorized_keys".into(),
+            content: "ssh-ed25519 AAAA".into(),
+        },
+        SysAdminTool::WriteManagedFile {
+            file_path: "/data/overlay/upper/etc/ssh/authorized_keys".into(),
+            content: "ssh-ed25519 AAAA".into(),
+        },
         SysAdminTool::RunPackageBinary {
             binary: "sh".into(),
             args: vec!["-c".into(), "id".into()],

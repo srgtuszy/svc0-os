@@ -76,7 +76,7 @@ flowchart BT
 
 Use this map to find the exact source file for each subsystem:
 
-- **PID 1 Boot and Wiring**: `crates/pid1-init/src/main.rs`, `mounts.rs`, `signals.rs`, `executor.rs`, `chaos.rs`
+- **PID 1 Boot and Wiring**: `crates/pid1-init/src/main.rs`, `mounts.rs`, `signals.rs`, `executor.rs`, `ssh_auth.rs`, `chaos.rs`
 - **Resource Iterator Combinator**: `crates/abi-contract/src/iterator.rs` (`ForEachSpec`, `FilterOp`, `IterableSourceSpec`, `IterableBindSpec`)
 - **Kernel `seccomp` Filter**: `crates/pid1-init/src/seccomp.rs` (7-instruction BPF blocking `SYS_execve` and `SYS_execveat` with `EPERM`)
 - **Lazy LLM Worker Process**: `crates/pid1-init/src/llm_lazy.rs` (`oom_score_adj = 500`, 2-core `SCHED_IDLE`, unload/reload IPC)
@@ -101,7 +101,9 @@ When you add a tool, plugin parameter, or file operation, enforce all four bound
 2. **Managed File Allowlist (`ALLOWED_MANAGED_FILE_PREFIXES`)**: Allow `ReadConfigFile` and `WriteManagedFile` only under `/etc/`, `/var/www/`, and `/data/`.
 3. **Protected Files (`PROTECTED_FILE_PATHS` and `is_protected_svc0_control_path`)**: Deny read and write access to:
    - `/etc/shadow`, `/etc/gshadow`, `/etc/passwd`, `/etc/group`
-   - `/etc/ssh/ssh_host_ed25519_key`, `/data/etc/ssh/ssh_host_ed25519_key`
+   - `/etc/ssh/ssh_host_ed25519_key`, `/data/etc/ssh/ssh_host_ed25519_key`, `/data/overlay/{lower,upper}/etc/ssh/ssh_host_ed25519_key`
+   - `/etc/ssh/authorized_keys`, `/data/etc/ssh/authorized_keys`, `/data/overlay/{lower,upper}/etc/ssh/authorized_keys`, `/boot/authorized_keys`
+   - `/var/lib/svc0/ssh/boot_authorized_keys.sha256` (and `/data` or `/data/overlay/upper` paths)
    - `/etc/wpa_supplicant/wpa_supplicant.conf`, `/data/etc/wpa_supplicant/wpa_supplicant.conf`, `/etc/wpa_supplicant.conf`, `/data/etc/wpa_supplicant.conf`
    - `/etc/svc0/plugins-state.json`, `/data/etc/svc0/plugins-state.json`, `/etc/svc0/packages.lock.json`, `/data/etc/svc0/packages.lock.json`
    - `/etc/svc0/plugins/*`, `/etc/svc0/services/*`, and all `*.lock.json` files

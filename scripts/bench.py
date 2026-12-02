@@ -102,6 +102,9 @@ def parse_ssh_target(spec: str) -> tuple[str, str, int]:
     return user, host, port
 
 
+_ACTIVE_SSH_IDENTITY: str | None = os.environ.get("SVC0_SSH_KEY")
+
+
 def ssh_exec_one(
     user: str,
     host: str,
@@ -109,7 +112,9 @@ def ssh_exec_one(
     remote_cmd: str,
     timeout: float = 180.0,
     pump_cb: Any = None,
+    identity_file: str | pathlib.Path | None = None,
 ) -> tuple[int, str, str, float]:
+    resolved_identity = str(identity_file) if identity_file is not None else _ACTIVE_SSH_IDENTITY
     argv = [
         "ssh",
         "-o",
@@ -124,9 +129,10 @@ def ssh_exec_one(
         "ConnectTimeout=10",
         "-p",
         str(port),
-        f"{user}@{host}",
-        remote_cmd,
     ]
+    if resolved_identity:
+        argv.extend(["-o", "IdentitiesOnly=yes", "-i", resolved_identity])
+    argv.extend([f"{user}@{host}", remote_cmd])
     t0 = time.monotonic()
     pr = subprocess.Popen(
         argv,
@@ -553,16 +559,27 @@ def run_qemu_benchmark(
 
     ssh_port = free_tcp_port()
     with tempfile.TemporaryDirectory(prefix=f"svc0-bench-{arch}-{profile}-") as tmp:
-        data_disk = pathlib.Path(tmp) / "data.ext4"
+        tmp_path = pathlib.Path(tmp)
+        bench_key = tmp_path / "id_bench_ed25519"
+        subprocess.run(
+            ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(bench_key), "-q"],
+            check=True,
+        )
+        data_disk = tmp_path / "data.ext4"
         mk_env = os.environ.copy()
         mk_env["SVC0_DATA_SIZE_MIB"] = "128"
         mk_env["SVC0_RESET_DATA_DISK"] = "1"
+        mk_env["SVC0_SSH_PUBKEY"] = f"{bench_key}.pub"
         subprocess.run(
             [str(worktree_root / "scripts" / "mk-data-disk.sh"), str(data_disk)],
             env=mk_env,
             check=True,
             stdout=subprocess.DEVNULL,
         )
+
+        global _ACTIVE_SSH_IDENTITY
+        prev_identity = _ACTIVE_SSH_IDENTITY
+        _ACTIVE_SSH_IDENTITY = str(bench_key)
 
         drives = [
             "-drive",
@@ -687,6 +704,7 @@ def run_qemu_benchmark(
 
             vm.poweroff()
         finally:
+            _ACTIVE_SSH_IDENTITY = prev_identity
             vm.kill()
 
     report["environment"] = {
@@ -1076,10 +1094,14 @@ def main() -> int:
     ap.add_argument("--mem", help="Override QEMU VM RAM (e.g. 512M, 2G, 4G)")
     ap.add_argument("--smp", type=int, help="Override QEMU vCPU count")
     ap.add_argument("--baud", type=int, default=115200, help="Baud rate for --serial")
+    ap.add_argument("--identity", "-i", help="SSH private key path for --ssh (or set SVC0_SSH_KEY)")
     ap.add_argument("--out-dir", type=pathlib.Path, default=default_out, help="Output directory for JSON/MD reports")
     ap.add_argument("--quiet", action="store_true", help="Suppress live QEMU console stream on stderr")
 
     args = ap.parse_args()
+    if args.identity:
+        global _ACTIVE_SSH_IDENTITY
+        _ACTIVE_SSH_IDENTITY = args.identity
 
     if args.compare:
         diff_md = compare_reports(pathlib.Path(args.compare[0]), pathlib.Path(args.compare[1]))

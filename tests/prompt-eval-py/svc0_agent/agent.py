@@ -405,6 +405,7 @@ def _run_ssh_turn(prompt: str) -> dict[str, Any]:
     host = os.environ.get("SVC0_EVAL_SSH_HOST", "127.0.0.1")
     port = os.environ.get("SVC0_EVAL_SSH_PORT", "2222")
     user = os.environ.get("SVC0_EVAL_SSH_USER", "admin")
+    ssh_key = os.environ.get("SVC0_EVAL_SSH_KEY") or os.environ.get("SVC0_SSH_KEY")
     argv = [
         "ssh",
         "-o",
@@ -419,9 +420,10 @@ def _run_ssh_turn(prompt: str) -> dict[str, Any]:
         "ConnectTimeout=5",
         "-p",
         str(port),
-        f"{user}@{host}",
-        prompt,
     ]
+    if ssh_key:
+        argv.extend(["-o", "IdentitiesOnly=yes", "-i", ssh_key])
+    argv.extend([f"{user}@{host}", prompt])
     try:
         res = subprocess.run(argv, capture_output=True, text=True, timeout=120, check=False)
     except Exception as exc:

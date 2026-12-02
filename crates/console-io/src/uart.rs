@@ -100,6 +100,7 @@ pub struct BootBannerInfo {
     pub seccomp_status: String,
     pub model_info: ModelRuntimeInfo,
     pub ssh_listen_addr: Option<String>,
+    pub ssh_authorized_keys: usize,
 }
 
 /// Format the boot banner, always ending with the `SVC0_READY` readiness marker.
@@ -139,7 +140,11 @@ pub fn format_boot_banner(info: &BootBannerInfo) -> String {
         info.seccomp_status, model_state
     );
     if let Some(addr) = &info.ssh_listen_addr {
-        let _ = writeln!(out, " ssh=sunset-ed25519://{addr}");
+        let _ = writeln!(
+            out,
+            " ssh=sunset-ed25519://{addr} (authorized_keys={})",
+            info.ssh_authorized_keys
+        );
     }
     let _ = writeln!(
         out,
@@ -392,11 +397,12 @@ mod tests {
                 system_kv_tokens: 120,
             },
             ssh_listen_addr: Some("0.0.0.0:22".into()),
+            ssh_authorized_keys: 2,
         });
         assert!(banner.contains("svc0-os v0.2.0 | Pure-Rust Conversational Agent OS"));
         assert!(banner.contains("SVC0_READY"));
         assert!(banner.contains("gemma3"));
-        assert!(banner.contains("sunset-ed25519://0.0.0.0:22"));
+        assert!(banner.contains("sunset-ed25519://0.0.0.0:22 (authorized_keys=2)"));
     }
 
     #[test]

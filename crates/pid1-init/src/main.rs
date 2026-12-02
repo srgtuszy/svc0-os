@@ -7,6 +7,7 @@ mod llm_lazy;
 mod mounts;
 mod seccomp;
 mod signals;
+mod ssh_auth;
 mod wifi;
 
 use abi_contract::{ChaosKind, KernelEvent, LlmConstrainedEngine, RebootMode, SystemControl};
@@ -123,12 +124,14 @@ fn main() {
         lazy_gemma.clone(),
     ));
 
+    let authorized_ssh_keys = ssh_auth::provision_authorized_keys();
+    let ssh_authorized_keys = authorized_ssh_keys.len();
     let ssh_bind = SocketAddr::from(([0, 0, 0, 0], 22));
     let ssh_cfg = match SshServerConfig::with_persistent_host_key(
         ssh_bind,
         Path::new("/etc/ssh/ssh_host_ed25519_key"),
     ) {
-        Ok(cfg) => Some(cfg),
+        Ok(cfg) => Some(cfg.with_authorized_keys(authorized_ssh_keys)),
         Err(err) => {
             eprintln!("[ssh] WARN: host key initialization failed: {err}");
             None
@@ -191,6 +194,7 @@ fn main() {
         seccomp_status,
         model_info: llm_engine.model_info(),
         ssh_listen_addr,
+        ssh_authorized_keys,
     };
 
     let uart_res = rt.block_on(async {

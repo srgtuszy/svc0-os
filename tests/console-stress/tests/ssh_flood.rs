@@ -2,10 +2,12 @@
 //! Kept as the only test in this binary so VmRSS measurements are attributable.
 
 use abi_contract::{KernelEvent, SysAdminTool};
-use console_io::{serve_ssh_on_listener, SshServerConfig};
+use console_io::{
+    generate_host_key, serve_ssh_on_listener, AuthorizedEd25519Key, SshServerConfig,
+};
 use std::net::SocketAddr;
 use std::time::Duration;
-use sunset::CliEvent;
+use sunset::{CliEvent, SignKey};
 use sunset_async::embedded_io_async::{Read, Write};
 use sunset_async::{ChanInOut, ProgressHolder, SSHClient};
 use tokio::net::{TcpListener, TcpStream};
@@ -26,7 +28,7 @@ fn vm_rss_kib() -> u64 {
         .unwrap_or(0)
 }
 
-async fn flood_shell(addr: SocketAddr) -> (u64, String) {
+async fn flood_shell(addr: SocketAddr, client_key: SignKey) -> (u64, String) {
     let stream = TcpStream::connect(addr).await.unwrap();
     let (mut rsock, mut wsock) = tokio::io::split(stream);
     let client = SSHClient::new_owned();
@@ -45,15 +47,24 @@ async fn flood_shell(addr: SocketAddr) -> (u64, String) {
             _ = done.notified() => {}
             _ = async {
                 let mut pending: Option<ChanInOut<'_>> = None;
+                let mut next_key = Some(client_key);
                 loop {
                     let action = {
                         let mut ph = ProgressHolder::new();
                         match client.progress(&mut ph).await {
                             Ok(CliEvent::Hostkey(h)) => { h.accept().unwrap(); 0 }
-                            Ok(CliEvent::Username(u)) => { u.username("attacker").unwrap(); 0 }
-                            Ok(CliEvent::Password(p)) => { p.skip().unwrap(); 0 }
-                            Ok(CliEvent::Pubkey(p)) => { p.skip().unwrap(); 0 }
-                            Ok(CliEvent::AgentSign(s)) => { s.skip().unwrap(); 0 }
+                            Ok(CliEvent::Username(u)) => { u.username("admin").unwrap(); 0 }
+                            Ok(CliEvent::Password(p)) => { let _ = p.skip(); 3 }
+                            Ok(CliEvent::Pubkey(p)) => {
+                                if let Some(k) = next_key.take() {
+                                    p.pubkey(k).unwrap();
+                                    0
+                                } else {
+                                    let _ = p.skip();
+                                    3
+                                }
+                            }
+                            Ok(CliEvent::AgentSign(s)) => { let _ = s.skip(); 3 }
                             Ok(CliEvent::Authenticated) => 1,
                             Ok(CliEvent::SessionOpened(mut o)) => { o.shell().unwrap(); 2 }
                             Ok(CliEvent::PollAgain)
@@ -121,14 +132,19 @@ async fn flood_shell(addr: SocketAddr) -> (u64, String) {
 async fn ssh_shell_line_buffer_is_bounded_against_newline_free_flood() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let config = SshServerConfig::new(addr).unwrap();
+    let client_key = generate_host_key().unwrap();
+    let auth_pub = AuthorizedEd25519Key::from_sign_key(&client_key).unwrap();
+    let config = SshServerConfig::new(addr)
+        .unwrap()
+        .with_authorized_keys(vec![auth_pub]);
     let (ctx, _exec, _sys) = real_gate_context(SysAdminTool::GetMemoryStats);
     let (event_tx, _) = broadcast::channel::<KernelEvent>(16);
     tokio::spawn(async move {
         let _ = serve_ssh_on_listener(listener, config, ctx, event_tx).await;
     });
 
-    let (growth_kib, tail) = tokio::time::timeout(Duration::from_secs(120), flood_shell(addr))
+    let (growth_kib, tail) =
+        tokio::time::timeout(Duration::from_secs(120), flood_shell(addr, client_key))
         .await
         .expect("flood test timed out");
     eprintln!("VmRSS growth after {FLOOD_BYTES} newline-free bytes: {growth_kib} KiB");

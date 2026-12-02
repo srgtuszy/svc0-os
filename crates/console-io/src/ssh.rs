@@ -1,8 +1,9 @@
 //! Embedded pure-Rust `sunset` Ed25519 SSH2 server (`0` C/C++, `0` shell subprocesses).
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::future::Future;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::net::SocketAddr;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
@@ -13,7 +14,7 @@ use std::time::Duration;
 use abi_contract::KernelEvent;
 use futures::stream::FuturesUnordered;
 use futures::StreamExt;
-use sunset::{ChanNum, KeyType, ServEvent, SignKey};
+use sunset::{ChanNum, KeyType, PubKey, ServEvent, SignKey};
 use sunset_async::embedded_io_async::{Read as AsyncChanRead, Write as AsyncChanWrite};
 use sunset_async::{ChanInOut, ChanOut, ProgressHolder, SSHServer};
 use tokio::io::AsyncWriteExt;
@@ -30,17 +31,92 @@ pub const DEFAULT_MAX_SSH_CONNECTIONS: usize = 8;
 pub const DEFAULT_LOGIN_GRACE_TIME: Duration = Duration::from_secs(10);
 /// Default idle timeout after authentication when no SSH channel is open.
 pub const DEFAULT_IDLE_NO_CHANNEL_TIMEOUT: Duration = Duration::from_secs(15);
+/// Hard byte ceiling when reading an `authorized_keys` file (`64 KiB`).
+pub const MAX_AUTHORIZED_KEYS_BYTES: usize = 64 * 1024;
+/// Hard ceiling on distinct authorized `ssh-ed25519` public keys loaded at once.
+pub const MAX_AUTHORIZED_KEYS: usize = 64;
+
+const OPENSSH_ED25519_BLOB_LEN: usize = 4 + 11 + 4 + 32;
+
+/// Validated 32-byte Ed25519 public key authorized for SSH2 login.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AuthorizedEd25519Key([u8; 32]);
+
+impl fmt::Debug for AuthorizedEd25519Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "AuthorizedEd25519Key({})", self.to_openssh_line(None))
+    }
+}
+
+impl AuthorizedEd25519Key {
+    /// Validate that `bytes` represent a valid compressed Ed25519 public key point.
+    pub fn from_bytes(bytes: [u8; 32]) -> Result<Self, String> {
+        let vk = sunset::ed25519_dalek::VerifyingKey::from_bytes(&bytes)
+            .map_err(|_| "invalid Ed25519 curve point".to_string())?;
+        if vk.is_weak() {
+            return Err("weak/small-order Ed25519 public key rejected".to_string());
+        }
+        Ok(Self(bytes))
+    }
+
+    /// Extract the `AuthorizedEd25519Key` corresponding to an Ed25519 [`SignKey`].
+    pub fn from_sign_key(key: &SignKey) -> Option<Self> {
+        match key.pubkey() {
+            PubKey::Ed25519(pk) => Self::from_bytes(pk.key.0).ok(),
+            _ => None,
+        }
+    }
+
+    /// Raw 32-byte Ed25519 public key bytes.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Encode the 51-byte OpenSSH `ssh-ed25519` public key wire blob as standard base64.
+    pub fn to_base64_blob(&self) -> String {
+        let mut blob = Vec::with_capacity(OPENSSH_ED25519_BLOB_LEN);
+        push_ssh_bytes(&mut blob, b"ssh-ed25519");
+        push_ssh_bytes(&mut blob, &self.0);
+        encode_base64(&blob)
+    }
+
+    /// Render an OpenSSH `authorized_keys` line (`ssh-ed25519 <base64>[ <comment>]`).
+    pub fn to_openssh_line(&self, comment: Option<&str>) -> String {
+        let b64 = self.to_base64_blob();
+        match comment.map(str::trim).filter(|c| !c.is_empty()) {
+            Some(c) => format!("ssh-ed25519 {b64} {c}"),
+            None => format!("ssh-ed25519 {b64}"),
+        }
+    }
+}
+
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    let mut diff: usize = a.len() ^ b.len();
+    let min_len = a.len().min(b.len());
+    for i in 0..min_len {
+        diff |= usize::from(a[i] ^ b[i]);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut acc = 0u8;
+    for i in 0..32 {
+        acc |= a[i] ^ b[i];
+    }
+    std::hint::black_box(acc) == 0
+}
 
 /// Configuration for the embedded pure-Rust `sunset` SSH2 server.
 #[derive(Clone)]
 pub struct SshServerConfig {
     pub bind_addr: SocketAddr,
     pub host_key: SignKey,
-    /// When `true` (default local appliance mode), accepts any username and allows
-    /// `"none"`, password, or pubkey authentication without pre-provisioned keys.
-    pub allow_any_auth: bool,
-    /// When `allow_any_auth` is `false`, restricts login to these usernames.
+    /// Usernames permitted to authenticate (`["admin"]` by default; `root` rejected).
     pub allowed_users: Vec<String>,
+    /// Predefined `ssh-ed25519` public keys permitted to authenticate.
+    /// When empty, every SSH2 login attempt is rejected (fail-closed).
+    pub authorized_keys: Vec<AuthorizedEd25519Key>,
     /// Maximum number of concurrent SSH2 connections permitted.
     pub max_connections: usize,
     /// Maximum time allowed from TCP accept to completing SSH authentication.
@@ -50,22 +126,22 @@ pub struct SshServerConfig {
 }
 
 impl SshServerConfig {
-    /// Build a default appliance configuration bound to `bind_addr` with a freshly
-    /// generated Ed25519 host key.
+    /// Build a fail-closed configuration bound to `bind_addr` with a freshly generated
+    /// Ed25519 host key, `allowed_users = ["admin"]`, and zero authorized keys.
     pub fn new(bind_addr: SocketAddr) -> Result<Self, sunset::Error> {
         Ok(Self {
             bind_addr,
             host_key: generate_host_key()?,
-            allow_any_auth: true,
-            allowed_users: vec!["admin".to_string(), "root".to_string()],
+            allowed_users: vec!["admin".to_string()],
+            authorized_keys: Vec::new(),
             max_connections: DEFAULT_MAX_SSH_CONNECTIONS,
             login_grace_time: DEFAULT_LOGIN_GRACE_TIME,
             idle_no_channel_timeout: DEFAULT_IDLE_NO_CHANNEL_TIMEOUT,
         })
     }
 
-    /// Build a configuration bound to `bind_addr` using an Ed25519 host key loaded from
-    /// `path` (or freshly generated and best-effort persisted to `path` with mode `0o600`).
+    /// Build a fail-closed configuration bound to `bind_addr` using an Ed25519 host key loaded
+    /// from `path` (or freshly generated and best-effort persisted to `path` with mode `0o600`).
     pub fn with_persistent_host_key(
         bind_addr: SocketAddr,
         path: &Path,
@@ -73,22 +149,46 @@ impl SshServerConfig {
         Ok(Self {
             bind_addr,
             host_key: load_or_generate_host_key(path)?,
-            allow_any_auth: true,
-            allowed_users: vec!["admin".to_string(), "root".to_string()],
+            allowed_users: vec!["admin".to_string()],
+            authorized_keys: Vec::new(),
             max_connections: DEFAULT_MAX_SSH_CONNECTIONS,
             login_grace_time: DEFAULT_LOGIN_GRACE_TIME,
             idle_no_channel_timeout: DEFAULT_IDLE_NO_CHANNEL_TIMEOUT,
         })
     }
 
-    fn is_user_allowed(&self, username: Option<&str>) -> bool {
-        if self.allow_any_auth {
-            return true;
+    /// Attach predefined authorized `ssh-ed25519` public keys to this server configuration.
+    pub fn with_authorized_keys(mut self, keys: Vec<AuthorizedEd25519Key>) -> Self {
+        self.authorized_keys = keys;
+        self
+    }
+
+    /// Check in constant time whether `(username, pubkey)` matches an allowed username and
+    /// a predefined `ssh-ed25519` public key. Always returns `false` when `authorized_keys`
+    /// or `allowed_users` is empty.
+    pub fn is_pubkey_authorized(
+        &self,
+        username: Option<&str>,
+        pubkey: Option<&PubKey<'_>>,
+    ) -> bool {
+        if self.authorized_keys.is_empty() || self.allowed_users.is_empty() {
+            return false;
         }
         let Some(u) = username else {
             return false;
         };
-        self.allowed_users.iter().any(|allowed| allowed == u)
+        let Some(PubKey::Ed25519(presented)) = pubkey else {
+            return false;
+        };
+        let mut user_ok = 0u8;
+        for allowed in &self.allowed_users {
+            user_ok |= u8::from(ct_eq_bytes(u.as_bytes(), allowed.as_bytes()));
+        }
+        let mut key_ok = 0u8;
+        for auth_key in &self.authorized_keys {
+            key_ok |= u8::from(ct_eq_32(&presented.key.0, auth_key.as_bytes()));
+        }
+        std::hint::black_box(user_ok & key_ok) == 1
     }
 }
 
@@ -97,6 +197,182 @@ impl Default for SshServerConfig {
         Self::new(SocketAddr::from(([0, 0, 0, 0], 22)))
             .expect("Ed25519 host key generation must succeed")
     }
+}
+
+/// Parse a base64-encoded 51-byte OpenSSH `ssh-ed25519` public key wire blob.
+pub fn parse_openssh_ed25519_blob_b64(b64: &str) -> Result<AuthorizedEd25519Key, String> {
+    let trimmed = b64.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err("invalid ssh-ed25519 base64 length".to_string());
+    }
+    let blob = decode_base64(trimmed)?;
+    if blob.len() != OPENSSH_ED25519_BLOB_LEN {
+        return Err(format!(
+            "unexpected ssh-ed25519 wire blob length {} (expected {OPENSSH_ED25519_BLOB_LEN})",
+            blob.len()
+        ));
+    }
+    if &blob[0..4] != &[0, 0, 0, 11] || &blob[4..15] != b"ssh-ed25519" {
+        return Err("wire blob key type header is not 'ssh-ed25519'".to_string());
+    }
+    if &blob[15..19] != &[0, 0, 0, 32] {
+        return Err("wire blob Ed25519 key length is not 32 bytes".to_string());
+    }
+    let mut raw = [0u8; 32];
+    raw.copy_from_slice(&blob[19..51]);
+    AuthorizedEd25519Key::from_bytes(raw)
+}
+
+/// Parse a single OpenSSH `authorized_keys` line.
+///
+/// Returns `Ok(None)` for blank or `#`-comment lines. Rejects non-`ssh-ed25519` key types
+/// and lines containing OpenSSH key options (`command=`, `from=`, `restrict`, etc.) so
+/// restricted keys are never widened to unrestricted `admin` console access.
+pub fn parse_openssh_ed25519_line(line: &str) -> Result<Option<AuthorizedEd25519Key>, String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return Ok(None);
+    }
+    let mut parts = trimmed.split_ascii_whitespace();
+    let key_type = parts.next().unwrap_or("");
+    if key_type != "ssh-ed25519" {
+        return Err(format!(
+            "unsupported key type or key options '{key_type}' (only plain 'ssh-ed25519' is allowed)"
+        ));
+    }
+    let Some(b64) = parts.next() else {
+        return Err("missing base64 public key blob after 'ssh-ed25519'".to_string());
+    };
+    parse_openssh_ed25519_blob_b64(b64).map(Some)
+}
+
+/// Parse multi-line `authorized_keys` text, returning deduplicated [`AuthorizedEd25519Key`]s
+/// (capped at [`MAX_AUTHORIZED_KEYS`]) plus human-readable diagnostic warnings for skipped lines.
+pub fn parse_authorized_keys(contents: &str) -> (Vec<AuthorizedEd25519Key>, Vec<String>) {
+    let mut keys = Vec::new();
+    let mut seen = HashSet::new();
+    let mut warnings = Vec::new();
+
+    for (idx, raw_line) in contents.lines().enumerate() {
+        let lineno = idx + 1;
+        match parse_openssh_ed25519_line(raw_line) {
+            Ok(None) => {}
+            Ok(Some(key)) => {
+                if seen.contains(&key) {
+                    continue;
+                }
+                if keys.len() >= MAX_AUTHORIZED_KEYS {
+                    warnings.push(format!(
+                        "line {lineno}: exceeded MAX_AUTHORIZED_KEYS ({MAX_AUTHORIZED_KEYS}); ignoring extra key"
+                    ));
+                    continue;
+                }
+                seen.insert(key);
+                keys.push(key);
+            }
+            Err(reason) => {
+                warnings.push(format!("line {lineno}: {reason}"));
+            }
+        }
+    }
+
+    (keys, warnings)
+}
+
+/// Parse `svc0.ssh_key=<base64>` or `svc0.ssh_key=ssh-ed25519:<base64>` tokens from a kernel
+/// command line (`/proc/cmdline`), returning deduplicated keys and diagnostic warnings.
+pub fn parse_cmdline_ssh_keys(cmdline: &str) -> (Vec<AuthorizedEd25519Key>, Vec<String>) {
+    let mut keys = Vec::new();
+    let mut seen = HashSet::new();
+    let mut warnings = Vec::new();
+
+    for tok in cmdline.split_ascii_whitespace() {
+        let Some(raw_val) = tok.strip_prefix("svc0.ssh_key=") else {
+            continue;
+        };
+        let unquoted = raw_val
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(raw_val);
+        let b64 = unquoted.strip_prefix("ssh-ed25519:").unwrap_or(unquoted);
+        match parse_openssh_ed25519_blob_b64(b64) {
+            Ok(key) => {
+                if seen.contains(&key) {
+                    continue;
+                }
+                if keys.len() >= MAX_AUTHORIZED_KEYS {
+                    warnings.push(format!(
+                        "svc0.ssh_key: exceeded MAX_AUTHORIZED_KEYS ({MAX_AUTHORIZED_KEYS})"
+                    ));
+                    continue;
+                }
+                seen.insert(key);
+                keys.push(key);
+            }
+            Err(reason) => {
+                warnings.push(format!("svc0.ssh_key: {reason}"));
+            }
+        }
+    }
+
+    (keys, warnings)
+}
+
+/// Read and parse an OpenSSH `authorized_keys` file using `O_NOFOLLOW` (rejecting symlinks,
+/// non-regular files, non-UTF-8 payloads, and files larger than [`MAX_AUTHORIZED_KEYS_BYTES`]).
+pub fn load_authorized_keys_file(
+    path: &Path,
+) -> io::Result<(Vec<AuthorizedEd25519Key>, Vec<String>)> {
+    let sym_meta = std::fs::symlink_metadata(path)?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("'{}' must be a regular non-symlink file", path.display()),
+        ));
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).custom_flags(libc::O_NOFOLLOW);
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("'{}' is not a regular file", path.display()),
+        ));
+    }
+    if meta.len() > MAX_AUTHORIZED_KEYS_BYTES as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "'{}' exceeds {} bytes",
+                path.display(),
+                MAX_AUTHORIZED_KEYS_BYTES
+            ),
+        ));
+    }
+
+    let mut raw = Vec::new();
+    file.take(MAX_AUTHORIZED_KEYS_BYTES as u64 + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() > MAX_AUTHORIZED_KEYS_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "'{}' exceeds {} bytes",
+                path.display(),
+                MAX_AUTHORIZED_KEYS_BYTES
+            ),
+        ));
+    }
+
+    let text = String::from_utf8(raw).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("'{}' is not valid UTF-8", path.display()),
+        )
+    })?;
+    Ok(parse_authorized_keys(&text))
 }
 
 /// Generate a fresh Ed25519 SSH2 host key using pure-Rust `ed25519-dalek` via `sunset`.
@@ -155,7 +431,8 @@ fn push_ssh_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
     buf.extend_from_slice(bytes);
 }
 
-fn encode_openssh_ed25519_private_key(key: &SignKey) -> Option<String> {
+/// Encode an Ed25519 [`SignKey`] into an OpenSSH PEM private key (`openssh-key-v1`).
+pub fn encode_openssh_ed25519_private_key(key: &SignKey) -> Option<String> {
     let SignKey::Ed25519(signing_key) = key else {
         return None;
     };
@@ -202,6 +479,11 @@ fn encode_openssh_ed25519_private_key(key: &SignKey) -> Option<String> {
     Some(pem)
 }
 
+/// Encode an Ed25519 [`SignKey`]'s public half as an OpenSSH `authorized_keys` line.
+pub fn encode_openssh_ed25519_public_key(key: &SignKey, comment: Option<&str>) -> Option<String> {
+    AuthorizedEd25519Key::from_sign_key(key).map(|k| k.to_openssh_line(comment))
+}
+
 fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] =
         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -224,6 +506,70 @@ fn encode_base64(input: &[u8]) -> String {
         }
     }
     out
+}
+
+fn decode_b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Err("empty base64 string".to_string());
+    }
+    let pad_len = bytes.iter().rev().take_while(|&&b| b == b'=').count();
+    if pad_len > 2 {
+        return Err("invalid base64 padding".to_string());
+    }
+    let data = &bytes[..bytes.len() - pad_len];
+    if data.contains(&b'=') {
+        return Err("unexpected '=' inside base64 payload".to_string());
+    }
+    let rem = data.len() % 4;
+    if rem == 1 {
+        return Err("invalid base64 length".to_string());
+    }
+    if pad_len > 0 && (data.len() + pad_len) % 4 != 0 {
+        return Err("misaligned base64 padding".to_string());
+    }
+
+    let mut out = Vec::with_capacity((data.len() * 3) / 4);
+    let mut chunks = data.chunks_exact(4);
+    for quad in &mut chunks {
+        let v0 = decode_b64_val(quad[0]).ok_or_else(|| "invalid base64 character".to_string())?;
+        let v1 = decode_b64_val(quad[1]).ok_or_else(|| "invalid base64 character".to_string())?;
+        let v2 = decode_b64_val(quad[2]).ok_or_else(|| "invalid base64 character".to_string())?;
+        let v3 = decode_b64_val(quad[3]).ok_or_else(|| "invalid base64 character".to_string())?;
+        out.push((v0 << 2) | (v1 >> 4));
+        out.push((v1 << 4) | (v2 >> 2));
+        out.push((v2 << 6) | v3);
+    }
+    let tail = chunks.remainder();
+    if tail.len() == 2 {
+        let v0 = decode_b64_val(tail[0]).ok_or_else(|| "invalid base64 character".to_string())?;
+        let v1 = decode_b64_val(tail[1]).ok_or_else(|| "invalid base64 character".to_string())?;
+        if (v1 & 0x0f) != 0 {
+            return Err("non-canonical trailing base64 bits".to_string());
+        }
+        out.push((v0 << 2) | (v1 >> 4));
+    } else if tail.len() == 3 {
+        let v0 = decode_b64_val(tail[0]).ok_or_else(|| "invalid base64 character".to_string())?;
+        let v1 = decode_b64_val(tail[1]).ok_or_else(|| "invalid base64 character".to_string())?;
+        let v2 = decode_b64_val(tail[2]).ok_or_else(|| "invalid base64 character".to_string())?;
+        if (v2 & 0x03) != 0 {
+            return Err("non-canonical trailing base64 bits".to_string());
+        }
+        out.push((v0 << 2) | (v1 >> 4));
+        out.push((v1 << 4) | (v2 >> 2));
+    }
+    Ok(out)
 }
 
 /// Bind and serve SSH2 connections forever on `config.bind_addr`.
@@ -414,22 +760,22 @@ async fn poll_next_server_action(
             ServEvent::Hostkeys(h) => {
                 h.hostkeys(&[&config.host_key])?;
             }
-            ServEvent::FirstAuth(a) => {
-                if config.is_user_allowed(a.username().ok()) {
-                    a.allow()?;
-                } else {
-                    a.reject()?;
-                }
+            ServEvent::FirstAuth(mut a) => {
+                a.set_auth_methods(false, true)?;
+                a.reject()?;
             }
-            ServEvent::PasswordAuth(a) => {
-                if config.is_user_allowed(a.username().ok()) {
-                    a.allow()?;
-                } else {
-                    a.reject()?;
-                }
+            ServEvent::PasswordAuth(mut a) => {
+                a.set_auth_methods(false, true)?;
+                a.reject()?;
             }
-            ServEvent::PubkeyAuth(a) => {
-                if config.is_user_allowed(a.username().ok()) {
+            ServEvent::PubkeyAuth(mut a) => {
+                a.set_auth_methods(false, true)?;
+                let username = a.username().ok().map(str::to_owned);
+                let authorized = {
+                    let presented = a.pubkey().ok();
+                    config.is_pubkey_authorized(username.as_deref(), presented.as_ref())
+                };
+                if authorized {
                     a.allow()?;
                 } else {
                     a.reject()?;
@@ -845,14 +1191,29 @@ mod tests {
     use sunset::CliEvent;
     use sunset_async::SSHClient;
 
-    async fn loopback_ssh_exec(addr: SocketAddr, cmd: &str) -> String {
-        let (out, exit) = loopback_ssh_exec_inner(addr, cmd, false).await;
+    fn make_authorized_server_and_client_key(addr: SocketAddr) -> (SshServerConfig, SignKey) {
+        let client_key = generate_host_key().expect("generate test client Ed25519 key");
+        let auth_key = AuthorizedEd25519Key::from_sign_key(&client_key)
+            .expect("extract AuthorizedEd25519Key");
+        let config = SshServerConfig::new(addr)
+            .expect("create SshServerConfig")
+            .with_authorized_keys(vec![auth_key]);
+        (config, client_key)
+    }
+
+    async fn loopback_ssh_exec(addr: SocketAddr, client_key: &SignKey, cmd: &str) -> String {
+        let (out, exit) =
+            loopback_ssh_exec_inner(addr, "admin", Some(client_key.clone()), None, cmd, false)
+                .await;
         assert_eq!(exit, Some(0), "expected SSH exit-status 0, got {exit:?}");
         out
     }
 
     async fn loopback_ssh_exec_inner(
         addr: SocketAddr,
+        username: &str,
+        client_key: Option<SignKey>,
+        password: Option<&str>,
         cmd: &str,
         send_immediate_eof: bool,
     ) -> (String, Option<u32>) {
@@ -876,6 +1237,8 @@ mod tests {
                 _ = done.notified() => {}
                 _ = async {
                     let mut pending_io: Option<ChanInOut<'_>> = None;
+                    let mut next_key = client_key;
+                    let mut next_pw = password;
                     loop {
                         let action = {
                             let mut ph = ProgressHolder::new();
@@ -885,16 +1248,33 @@ mod tests {
                                     0
                                 }
                                 Ok(CliEvent::Username(u)) => {
-                                    u.username("admin").unwrap();
+                                    u.username(username).unwrap();
                                     0
                                 }
                                 Ok(CliEvent::Password(p)) => {
-                                    p.skip().unwrap();
-                                    0
+                                    if let Some(pw) = next_pw.take() {
+                                        if p.password(pw).is_err() {
+                                            3
+                                        } else {
+                                            0
+                                        }
+                                    } else {
+                                        let _ = p.skip();
+                                        3
+                                    }
                                 }
                                 Ok(CliEvent::Pubkey(p)) => {
-                                    p.skip().unwrap();
-                                    0
+                                    if let Some(k) = next_key.take() {
+                                        if p.pubkey(k).is_err() {
+                                            3
+                                        } else {
+                                            0
+                                        }
+                                    } else if p.skip().is_err() {
+                                        3
+                                    } else {
+                                        0
+                                    }
                                 }
                                 Ok(CliEvent::Authenticated) => 1,
                                 Ok(CliEvent::SessionOpened(mut opener)) => {
@@ -909,8 +1289,8 @@ mod tests {
                                 Ok(CliEvent::PollAgain) | Ok(CliEvent::Banner(_)) => 0,
                                 Ok(CliEvent::Defunct) | Err(_) => 3,
                                 Ok(CliEvent::AgentSign(s)) => {
-                                    s.skip().unwrap();
-                                    0
+                                    let _ = s.skip();
+                                    3
                                 }
                             }
                         };
@@ -957,11 +1337,152 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ssh_rejects_none_password_wrong_key_empty_keyring_and_root_user() {
+        // 1. Fail-closed when authorized_keys is empty (even for a valid client keypair)
+        let listener_empty = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_empty = listener_empty.local_addr().unwrap();
+        let empty_cfg = SshServerConfig::new(addr_empty).unwrap();
+        let (ctx, _exec, _reflex, _sys) = make_test_context(SysAdminTool::GetMemoryStats);
+        let (event_tx, _) = broadcast::channel(16);
+
+        let empty_task = tokio::spawn({
+            let ctx = ctx.clone();
+            let event_tx = event_tx.clone();
+            async move {
+                let _ = serve_ssh_on_listener(listener_empty, empty_cfg, ctx, event_tx).await;
+            }
+        });
+
+        let any_key = generate_host_key().unwrap();
+        let (out_empty, exit_empty) = tokio::time::timeout(
+            Duration::from_secs(5),
+            loopback_ssh_exec_inner(addr_empty, "admin", Some(any_key), None, "!ping", false),
+        )
+        .await
+        .expect("empty keyring auth check timed out");
+        assert!(out_empty.is_empty() && exit_empty.is_none());
+        empty_task.abort();
+
+        // 2. Configured server with one authorized key for `admin`
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (config, valid_key) = make_authorized_server_and_client_key(addr);
+        let wrong_key = generate_host_key().unwrap();
+
+        let server_task = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                let _ = serve_ssh_on_listener(listener, config, ctx, event_tx).await;
+            }
+        });
+
+        // 2a. "none" auth only (no key, no password) -> rejected
+        let (out_none, exit_none) = tokio::time::timeout(
+            Duration::from_secs(5),
+            loopback_ssh_exec_inner(addr, "admin", None, None, "!ping", false),
+        )
+        .await
+        .unwrap();
+        assert!(out_none.is_empty() && exit_none.is_none());
+
+        // 2b. Password auth -> rejected
+        let (out_pw, exit_pw) = tokio::time::timeout(
+            Duration::from_secs(5),
+            loopback_ssh_exec_inner(addr, "admin", None, Some("root"), "!ping", false),
+        )
+        .await
+        .unwrap();
+        assert!(out_pw.is_empty() && exit_pw.is_none());
+
+        // 2c. Wrong Ed25519 key -> rejected
+        let (out_wrong, exit_wrong) = tokio::time::timeout(
+            Duration::from_secs(5),
+            loopback_ssh_exec_inner(addr, "admin", Some(wrong_key), None, "!ping", false),
+        )
+        .await
+        .unwrap();
+        assert!(out_wrong.is_empty() && exit_wrong.is_none());
+
+        // 2d. Valid Ed25519 key with `root` username -> rejected (`admin` only)
+        let (out_root, exit_root) = tokio::time::timeout(
+            Duration::from_secs(5),
+            loopback_ssh_exec_inner(
+                addr,
+                "root",
+                Some(valid_key.clone()),
+                None,
+                "!ping",
+                false,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(out_root.is_empty() && exit_root.is_none());
+
+        // 2e. Valid Ed25519 key with `admin` username -> succeeds!
+        let ok_out = tokio::time::timeout(
+            Duration::from_secs(5),
+            loopback_ssh_exec(addr, &valid_key, "!ping"),
+        )
+        .await
+        .unwrap();
+        assert!(ok_out.contains("PONG pid="));
+
+        server_task.abort();
+    }
+
+    #[test]
+    fn authorized_keys_and_cmdline_parsers_validate_and_reject_bad_inputs() {
+        let k1 = generate_host_key().unwrap();
+        let k2 = generate_host_key().unwrap();
+        let line1 = encode_openssh_ed25519_public_key(&k1, Some("alice@laptop")).unwrap();
+        let line2 = encode_openssh_ed25519_public_key(&k2, None).unwrap();
+        let ak1 = AuthorizedEd25519Key::from_sign_key(&k1).unwrap();
+        let ak2 = AuthorizedEd25519Key::from_sign_key(&k2).unwrap();
+
+        let file_body = format!(
+            "\n# operator keys\n{line1}\n{line1}\ncommand=\"/bin/false\" {line2}\nssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC7 fake\nssh-ed25519 not_valid_base64!!!\n{line2}\n"
+        );
+        let (parsed, warnings) = parse_authorized_keys(&file_body);
+        assert_eq!(parsed, vec![ak1, ak2]);
+        assert_eq!(warnings.len(), 3, "unexpected warnings: {warnings:?}");
+
+        let cmdline = format!(
+            "console=ttyS0 quiet svc0.ssh_key={} svc0.ssh_key=ssh-ed25519:{} svc0.ssh_key=badblob init=/init",
+            ak1.to_base64_blob(),
+            ak2.to_base64_blob()
+        );
+        let (cmd_keys, cmd_warns) = parse_cmdline_ssh_keys(&cmdline);
+        assert_eq!(cmd_keys, vec![ak1, ak2]);
+        assert_eq!(cmd_warns.len(), 1);
+
+        // Symlink file must be rejected by `load_authorized_keys_file`
+        let dir = std::env::temp_dir().join(format!(
+            "svc0-ak-symlink-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real_path = dir.join("real_keys");
+        let link_path = dir.join("authorized_keys");
+        std::fs::write(&real_path, format!("{line1}\n")).unwrap();
+        std::os::unix::fs::symlink(&real_path, &link_path).unwrap();
+
+        let loaded_real = load_authorized_keys_file(&real_path).expect("load regular file");
+        assert_eq!(loaded_real.0, vec![ak1]);
+        assert!(
+            load_authorized_keys_file(&link_path).is_err(),
+            "symlink authorized_keys must be rejected"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn ssh_loopback_exec_and_interactive_shell_with_reflex_stream() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
-        let config = SshServerConfig::new(addr).unwrap();
+        let (config, client_key) = make_authorized_server_and_client_key(addr);
         let (ctx, _exec, _reflex, _sys) = make_test_context(SysAdminTool::GetMemoryStats);
         let (event_tx, _) = broadcast::channel(16);
 
@@ -976,7 +1497,7 @@ mod tests {
         // 1. Single-command `exec`: Tier-0 `!ping`
         let ping_out = tokio::time::timeout(
             Duration::from_secs(5),
-            loopback_ssh_exec(addr, "!ping"),
+            loopback_ssh_exec(addr, &client_key, "!ping"),
         )
         .await
         .expect("ssh exec !ping timed out");
@@ -985,7 +1506,7 @@ mod tests {
         // 2. Single-command `exec`: Tier-1 plain-English query
         let llm_out = tokio::time::timeout(
             Duration::from_secs(5),
-            loopback_ssh_exec(addr, "what is eating RAM?"),
+            loopback_ssh_exec(addr, &client_key, "what is eating RAM?"),
         )
         .await
         .expect("ssh exec Tier-1 timed out");
@@ -1002,6 +1523,7 @@ mod tests {
         let done = Notify::new();
         let ready = Notify::new();
         let chan_slot: tokio::sync::Mutex<Option<ChanInOut<'_>>> = tokio::sync::Mutex::new(None);
+        let shell_key = client_key.clone();
 
         let net_fut = async {
             tokio::select! {
@@ -1015,6 +1537,7 @@ mod tests {
                 _ = done.notified() => {}
                 _ = async {
                     let mut pending_io: Option<ChanInOut<'_>> = None;
+                    let mut next_key = Some(shell_key);
                     loop {
                         let action = {
                             let mut ph = ProgressHolder::new();
@@ -1025,6 +1548,14 @@ mod tests {
                                 }
                                 Ok(CliEvent::Username(u)) => {
                                     u.username("admin").unwrap();
+                                    0
+                                }
+                                Ok(CliEvent::Pubkey(p)) => {
+                                    if let Some(k) = next_key.take() {
+                                        p.pubkey(k).unwrap();
+                                    } else {
+                                        let _ = p.skip();
+                                    }
                                     0
                                 }
                                 Ok(CliEvent::Authenticated) => 1,
@@ -1121,7 +1652,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
-        let config = SshServerConfig::new(addr).unwrap();
+        let (config, client_key) = make_authorized_server_and_client_key(addr);
         let (ctx, _exec, _reflex, _sys) = make_test_context(SysAdminTool::BleStatus);
         let (event_tx, _) = broadcast::channel(16);
 
@@ -1135,7 +1666,7 @@ mod tests {
 
         let ble_exec_out = tokio::time::timeout(
             Duration::from_secs(5),
-            loopback_ssh_exec(addr, "!ble status"),
+            loopback_ssh_exec(addr, &client_key, "!ble status"),
         )
         .await
         .expect("ssh exec !ble status timed out");
@@ -1148,6 +1679,7 @@ mod tests {
         let done = Notify::new();
         let ready = Notify::new();
         let chan_slot: tokio::sync::Mutex<Option<ChanInOut<'_>>> = tokio::sync::Mutex::new(None);
+        let shell_key = client_key.clone();
 
         let net_fut = async {
             tokio::select! {
@@ -1161,6 +1693,7 @@ mod tests {
                 _ = done.notified() => {}
                 _ = async {
                     let mut pending_io: Option<ChanInOut<'_>> = None;
+                    let mut next_key = Some(shell_key);
                     loop {
                         let action = {
                             let mut ph = ProgressHolder::new();
@@ -1171,6 +1704,14 @@ mod tests {
                                 }
                                 Ok(CliEvent::Username(u)) => {
                                     u.username("admin").unwrap();
+                                    0
+                                }
+                                Ok(CliEvent::Pubkey(p)) => {
+                                    if let Some(k) = next_key.take() {
+                                        p.pubkey(k).unwrap();
+                                    } else {
+                                        let _ = p.skip();
+                                    }
                                     0
                                 }
                                 Ok(CliEvent::Authenticated) => 1,
@@ -1289,7 +1830,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
-        let config = SshServerConfig::new(addr).unwrap();
+        let (config, client_key) = make_authorized_server_and_client_key(addr);
         let (ctx, _exec, _reflex, _sys) = make_test_context(SysAdminTool::GetMemoryStats);
         let (event_tx, _) = broadcast::channel(16);
 
@@ -1319,6 +1860,7 @@ mod tests {
                 _ = done.notified() => {}
                 _ = async {
                     let mut pending_io: Option<ChanInOut<'_>> = None;
+                    let mut next_key = Some(client_key);
                     loop {
                         let action = {
                             let mut ph = ProgressHolder::new();
@@ -1328,7 +1870,15 @@ mod tests {
                                     0
                                 }
                                 Ok(CliEvent::Username(u)) => {
-                                    u.username("root").unwrap();
+                                    u.username("admin").unwrap();
+                                    0
+                                }
+                                Ok(CliEvent::Pubkey(p)) => {
+                                    if let Some(k) = next_key.take() {
+                                        p.pubkey(k).unwrap();
+                                    } else {
+                                        let _ = p.skip();
+                                    }
                                     0
                                 }
                                 Ok(CliEvent::Authenticated) => 1,
@@ -1421,7 +1971,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
-        let config = SshServerConfig::new(addr).unwrap();
+        let (config, client_key) = make_authorized_server_and_client_key(addr);
         let (ctx, _exec, _reflex, _sys) = make_test_context(SysAdminTool::GetMemoryStats);
         let (event_tx, _) = broadcast::channel(16);
 
@@ -1451,6 +2001,7 @@ mod tests {
                 _ = done.notified() => {}
                 _ = async {
                     let mut pending_io: Option<ChanInOut<'_>> = None;
+                    let mut next_key = Some(client_key);
                     loop {
                         let action = {
                             let mut ph = ProgressHolder::new();
@@ -1460,7 +2011,15 @@ mod tests {
                                     0
                                 }
                                 Ok(CliEvent::Username(u)) => {
-                                    u.username("attacker").unwrap();
+                                    u.username("admin").unwrap();
+                                    0
+                                }
+                                Ok(CliEvent::Pubkey(p)) => {
+                                    if let Some(k) = next_key.take() {
+                                        p.pubkey(k).unwrap();
+                                    } else {
+                                        let _ = p.skip();
+                                    }
                                     0
                                 }
                                 Ok(CliEvent::Authenticated) => 1,
@@ -1544,7 +2103,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
-        let mut config = SshServerConfig::new(addr).unwrap();
+        let (mut config, client_key) = make_authorized_server_and_client_key(addr);
         config.max_connections = 2;
         config.login_grace_time = Duration::from_millis(150);
 
@@ -1570,7 +2129,7 @@ mod tests {
 
         let ping_out = tokio::time::timeout(
             Duration::from_secs(5),
-            loopback_ssh_exec(addr, "!ping"),
+            loopback_ssh_exec(addr, &client_key, "!ping"),
         )
         .await
         .expect("admin ssh_exec !ping timed out after slowloris grace period");
@@ -1585,7 +2144,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
-        let config = SshServerConfig::new(addr).unwrap();
+        let (config, client_key) = make_authorized_server_and_client_key(addr);
         let (ctx, _exec, _reflex, _sys) = make_test_context(SysAdminTool::GetMemoryStats);
         let (event_tx, _) = broadcast::channel(16);
 
@@ -1599,7 +2158,14 @@ mod tests {
         for _ in 0..5 {
             let (out, exit) = tokio::time::timeout(
                 Duration::from_secs(5),
-                loopback_ssh_exec_inner(addr, "!ping", true),
+                loopback_ssh_exec_inner(
+                    addr,
+                    "admin",
+                    Some(client_key.clone()),
+                    None,
+                    "!ping",
+                    true,
+                ),
             )
             .await
             .expect("ssh exec with immediate EOF timed out");
@@ -1609,7 +2175,14 @@ mod tests {
             // Also test Tier-1 plain-English query with immediate client EOF
             let (llm_out, llm_exit) = tokio::time::timeout(
                 Duration::from_secs(5),
-                loopback_ssh_exec_inner(addr, "check memory", true),
+                loopback_ssh_exec_inner(
+                    addr,
+                    "admin",
+                    Some(client_key.clone()),
+                    None,
+                    "check memory",
+                    true,
+                ),
             )
             .await
             .expect("ssh exec Tier-1 with immediate EOF timed out");
@@ -1639,6 +2212,8 @@ mod tests {
             &key_path,
         )
         .expect("generate and save persistent host key");
+        assert!(cfg1.authorized_keys.is_empty());
+        assert_eq!(cfg1.allowed_users, vec!["admin".to_string()]);
 
         let saved_pem = std::fs::read_to_string(&key_path).expect("saved host key file");
         assert!(saved_pem.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----\n"));

@@ -13,14 +13,18 @@ chaos child, live Reversible rollback (`!link lo down`), sysctl allow/deny, host
 oversized UART line, embedded SSH exec over hostfwd, Tier-1 Gemma inference (x86_64 with
 model disk, or SVC0_SMOKE_TIER1=1), and /dev/watchdog survival past its 10 s timeout.
 """
+import atexit
 import codecs
 import json
 import os
+import pathlib
 import re
 import select
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 FATAL = ("Kernel panic", "panicked at", "Attempted to kill init", "RUST_BACKTRACE", "Oops:",
@@ -103,6 +107,23 @@ def main():
     cmd = [a.replace("__SSH_PORT__", str(ssh_port)) for a in sys.argv[3:]]
     has_nic = any("hostfwd=" in a for a in cmd)
     has_model = any("model-" in a and "readonly=on" in a for a in cmd)
+    ssh_tmp = None
+    admin_key_path = None
+    wrong_key_path = None
+    if has_nic:
+        ssh_tmp = tempfile.mkdtemp(prefix="svc0-smoke-ssh-")
+        atexit.register(shutil.rmtree, ssh_tmp, True)
+        admin_key_path = os.path.join(ssh_tmp, "id_admin")
+        wrong_key_path = os.path.join(ssh_tmp, "id_wrong")
+        for kp in (admin_key_path, wrong_key_path):
+            subprocess.run(
+                ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", kp, "-q"],
+                check=True,
+            )
+        admin_blob = pathlib.Path(admin_key_path + ".pub").read_text(encoding="utf-8").split()[1]
+        if "-append" in cmd:
+            ap_idx = cmd.index("-append") + 1
+            cmd[ap_idx] = f"{cmd[ap_idx]} svc0.ssh_key={admin_blob}"
     vm = Vm(arch, cmd)
     metrics = {"arch": arch}
     expect_arch = os.environ.get("SVC0_SMOKE_EXPECT_ARCH")
@@ -211,8 +232,8 @@ def main():
 
         if has_nic:
             # Strict by default: non-interactive `ssh host cmd` (stdin=/dev/null, as in scripts/cron)
-            # must print the reply AND exit 0. SVC0_SMOKE_SSH_RELAXED=1 (diagnostics only) holds
-            # stdin open and ignores the exit status.
+            # must print the reply AND exit 0 with an authorized `ssh-ed25519` key for `admin`, while
+            # rejecting keyless, wrong-key, and `root@...` login attempts.
             relaxed = os.environ.get("SVC0_SMOKE_SSH_RELAXED") == "1"
             deadline = time.monotonic() + 40
             last = ""
@@ -222,6 +243,7 @@ def main():
                     pr = subprocess.Popen(
                         ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
                          "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=8",
+                         "-o", "IdentitiesOnly=yes", "-i", admin_key_path,
                          "-p", str(ssh_port), "admin@127.0.0.1", "!ping"],
                         stdin=subprocess.PIPE if relaxed else subprocess.DEVNULL,
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -241,7 +263,22 @@ def main():
                 if time.monotonic() > deadline:
                     vm.fail(f"embedded SSH exec (`ssh host '!ping'` with stdin=/dev/null) failed: {last}")
                 vm.idle(2.0)
-            checks.append("ssh-exec")
+
+            for neg_label, neg_args in [
+                ("keyless", ["-o", "PubkeyAuthentication=no", "admin@127.0.0.1"]),
+                ("wrong-key", ["-o", "IdentitiesOnly=yes", "-i", wrong_key_path, "admin@127.0.0.1"]),
+                ("root-user", ["-o", "IdentitiesOnly=yes", "-i", admin_key_path, "root@127.0.0.1"]),
+            ]:
+                neg = subprocess.run(
+                    ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+                     "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=8",
+                     "-p", str(ssh_port), *neg_args, "!ping"],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+                )
+                vm.pump(0)
+                if neg.returncode == 0 or "PONG" in neg.stdout:
+                    vm.fail(f"SSH security gate failed: {neg_label} unexpectedly succeeded: out={neg.stdout!r}")
+            checks.append("ssh-exec+pubkey-gate")
 
         want_tier1 = os.environ.get("SVC0_SMOKE_TIER1") == "1" or (arch == "x86_64" and has_model)
         if want_tier1:
@@ -312,6 +349,8 @@ def main():
             vm.fail(f"fatal marker {needle!r} in console output")
     if rc != 0:
         vm.fail(f"QEMU exited with status {rc} (expected clean poweroff 0)")
+    if ssh_tmp is not None:
+        shutil.rmtree(ssh_tmp, ignore_errors=True)
     print("METRICS " + json.dumps(metrics, sort_keys=True))
     budget = f"< {max_boot_ms} ms" if max_boot_ms > 0 else "no budget"
     print(f"PASS ({arch}): ready in {boot_ms} ms ({budget}), mode={'full' if full else 'base'}, "

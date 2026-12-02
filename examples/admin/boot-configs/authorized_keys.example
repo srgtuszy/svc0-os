@@ -1,0 +1,4 @@
+# Rename this file to `authorized_keys` on the FAT32 BOOTFS partition to allow SSH login.
+# PID 1 imports `ssh-ed25519` keys into `/etc/ssh/authorized_keys` (mode 0600) for user `admin`.
+# Without at least one valid `ssh-ed25519` key, `sunset` rejects all SSH logins.
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG4rT3vTt99Ox5kndS4HmgTrKBT8SKzhK4rhGkEVGlCI operator@workstation

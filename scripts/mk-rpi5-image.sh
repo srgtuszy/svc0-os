@@ -115,6 +115,25 @@ EOF
     mcopy -i "$BOOT_IMG" "$WORK/ble.conf.example" ::/ble.conf.example
 fi
 
+# Optional headless first-boot SSH public-key provisioning on FAT32 bootfs (`/boot/authorized_keys`)
+if [[ -n "${SVC0_SSH_PUBKEY:-}" ]]; then
+    if [[ ! -f "${SVC0_SSH_PUBKEY}" ]]; then
+        echo "[rpi5-image] ERROR: SVC0_SSH_PUBKEY file not found: ${SVC0_SSH_PUBKEY}" >&2
+        exit 1
+    fi
+    mcopy -i "$BOOT_IMG" "${SVC0_SSH_PUBKEY}" ::/authorized_keys
+elif [[ -n "${SVC0_AUTHORIZED_KEYS:-}" ]]; then
+    printf '%s\n' "${SVC0_AUTHORIZED_KEYS}" > "$WORK/authorized_keys"
+    mcopy -i "$BOOT_IMG" "$WORK/authorized_keys" ::/authorized_keys
+else
+    cat > "$WORK/authorized_keys.example" <<'EOF'
+# Rename to `authorized_keys` on BOOTFS and add one or more `ssh-ed25519` public keys
+# to enable SSH login for user `admin` (without keys, all SSH logins are rejected):
+# ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... operator@workstation
+EOF
+    mcopy -i "$BOOT_IMG" "$WORK/authorized_keys.example" ::/authorized_keys.example
+fi
+
 # Optional headless first-boot .svc0 IoT provisioning script on FAT32 bootfs (`/boot/firstboot.svc0`)
 if [[ -n "${SVC0_FIRSTBOOT_SCRIPT:-}" && -f "${SVC0_FIRSTBOOT_SCRIPT}" ]]; then
     mcopy -i "$BOOT_IMG" "${SVC0_FIRSTBOOT_SCRIPT}" ::/firstboot.svc0

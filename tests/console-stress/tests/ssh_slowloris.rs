@@ -3,10 +3,12 @@
 //! never speaks SSH must be timed out (cf. OpenSSH LoginGraceTime) so its permit frees.
 
 use abi_contract::{KernelEvent, SysAdminTool};
-use console_io::{serve_ssh_on_listener, SshServerConfig};
+use console_io::{
+    generate_host_key, serve_ssh_on_listener, AuthorizedEd25519Key, SshServerConfig,
+};
 use std::net::SocketAddr;
 use std::time::Duration;
-use sunset::CliEvent;
+use sunset::{CliEvent, SignKey};
 use sunset_async::embedded_io_async::Read;
 use sunset_async::{ChanInOut, ProgressHolder, SSHClient};
 use tokio::net::{TcpListener, TcpStream};
@@ -16,7 +18,7 @@ use verifier_console_stress::real_gate_context;
 /// Generous bound: admins must get back in within this long after a socket flood.
 const MAX_LOCKOUT: Duration = Duration::from_secs(75);
 
-async fn ssh_exec(addr: SocketAddr, cmd: &str) -> String {
+async fn ssh_exec(addr: SocketAddr, client_key: SignKey, cmd: &str) -> String {
     let stream = TcpStream::connect(addr).await.unwrap();
     let (mut rsock, mut wsock) = tokio::io::split(stream);
     let client = SSHClient::new_owned();
@@ -34,15 +36,24 @@ async fn ssh_exec(addr: SocketAddr, cmd: &str) -> String {
             _ = done.notified() => {}
             _ = async {
                 let mut pending: Option<ChanInOut<'_>> = None;
+                let mut next_key = Some(client_key);
                 loop {
                     let action = {
                         let mut ph = ProgressHolder::new();
                         match client.progress(&mut ph).await {
                             Ok(CliEvent::Hostkey(h)) => { h.accept().unwrap(); 0 }
                             Ok(CliEvent::Username(u)) => { u.username("admin").unwrap(); 0 }
-                            Ok(CliEvent::Password(p)) => { p.skip().unwrap(); 0 }
-                            Ok(CliEvent::Pubkey(p)) => { p.skip().unwrap(); 0 }
-                            Ok(CliEvent::AgentSign(s)) => { s.skip().unwrap(); 0 }
+                            Ok(CliEvent::Password(p)) => { let _ = p.skip(); 3 }
+                            Ok(CliEvent::Pubkey(p)) => {
+                                if let Some(k) = next_key.take() {
+                                    p.pubkey(k).unwrap();
+                                    0
+                                } else {
+                                    let _ = p.skip();
+                                    3
+                                }
+                            }
+                            Ok(CliEvent::AgentSign(s)) => { let _ = s.skip(); 3 }
                             Ok(CliEvent::Authenticated) => 1,
                             Ok(CliEvent::SessionOpened(mut o)) => { o.exec(cmd).unwrap(); 2 }
                             Ok(CliEvent::PollAgain)
@@ -87,7 +98,11 @@ async fn ssh_exec(addr: SocketAddr, cmd: &str) -> String {
 async fn idle_preauth_sockets_cannot_lock_out_admins_forever() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let config = SshServerConfig::new(addr).unwrap();
+    let client_key = generate_host_key().unwrap();
+    let auth_pub = AuthorizedEd25519Key::from_sign_key(&client_key).unwrap();
+    let config = SshServerConfig::new(addr)
+        .unwrap()
+        .with_authorized_keys(vec![auth_pub]);
     let (ctx, _exec, _sys) = real_gate_context(SysAdminTool::GetMemoryStats);
     let (event_tx, _) = broadcast::channel::<KernelEvent>(16);
     tokio::spawn(async move {
@@ -104,7 +119,11 @@ async fn idle_preauth_sockets_cannot_lock_out_admins_forever() {
     let start = tokio::time::Instant::now();
     let mut last = String::new();
     while start.elapsed() < MAX_LOCKOUT {
-        match tokio::time::timeout(Duration::from_secs(5), ssh_exec(addr, "!ping")).await {
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            ssh_exec(addr, client_key.clone(), "!ping"),
+        )
+        .await {
             Ok(out) if out.contains("PONG pid=") => {
                 eprintln!("admin regained access after {:?} with {} idle sockets held", start.elapsed(), idle.len());
                 drop(idle);

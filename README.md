@@ -150,20 +150,20 @@ podman build -t localhost/svc0-builder:latest -f Containerfile .
 ./scripts/podman-run.sh just kernels
 ```
 
-2. Boot an interactive KVM micro-VM with the custom `svc0` edge model:
+2. Boot an interactive KVM micro-VM with your `ssh-ed25519` public key and the custom `svc0` edge model:
 
 ```bash
 # Default 512 MiB VM with svc0-110m-q8_0 + persistent OverlayFS disk
-./scripts/podman-run.sh just boot
+SVC0_SSH_PUBKEY=~/.ssh/id_ed25519.pub ./scripts/podman-run.sh just boot
 
 # Benchmark inside a constrained 256 MiB RAM edge VM
 ./scripts/podman-run.sh python3 ./scripts/bench.py --qemu x86_64 --profile svc0 --mem 256M --quiet
 ```
 
-3. Connect from another terminal over OpenSSH:
+3. Connect from another terminal over OpenSSH as `admin` (`sunset` rejects passwords, `root`, and unlisted keys):
 
 ```bash
-ssh -o StrictHostKeyChecking=no -p 2222 admin@127.0.0.1
+ssh -i ~/.ssh/id_ed25519 -o StrictHostKeyChecking=no -p 2222 admin@127.0.0.1
 ```
 
 4. Test `svc0`, `svc0_mixed`, and all `13` evaluation slices in Google ADK Web (`0.0.0.0:8000` on your LAN):

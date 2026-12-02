@@ -22,7 +22,7 @@ This guide explains how to build, flash, and provision `svc0-os` on a Raspberry 
 
 | Partition | Label | Filesystem | Size | Contents |
 | :--- | :--- | :--- | :--- | :--- |
-| `p1` | `BOOTFS` | FAT32 | 128 MiB | `config.txt`, `cmdline.txt`, `Image-rpi5`, `initramfs-aarch64.cpio`, DTBs, `overlays/`, optional `wifi.conf`, `ble.conf`, `firstboot.svc0` |
+| `p1` | `BOOTFS` | FAT32 | 128 MiB | `config.txt`, `cmdline.txt`, `Image-rpi5`, `initramfs-aarch64.cpio`, DTBs, `overlays/`, optional `authorized_keys`, `wifi.conf`, `ble.conf`, `firstboot.svc0` |
 | `p2` | `svc0-models` | `ext4` (RO) | Model size (4 MiB aligned) | Read-only GGUF model weights (`svc0` default, `tiny`, or `gemma4`) |
 | `p3` | `svc0-data` | `ext4` (RW) | 512 MiB default (`SVC0_RPI5_DATA_MIB`) | Persistent `OverlayFS`, pre-seeded RSA-verified Alpine `aarch64` `wpa_supplicant`, `iw`, and `wireless-regdb` |
 
@@ -50,11 +50,12 @@ zstdcat artifacts/svc0-rpi5-svc0.img.zst | sudo dd of=/dev/sdX bs=4M conv=fsync 
 
 ## 4. Headless First-Boot Provisioning
 
-You can bake Wi-Fi, BLE 5.0, and first-boot script settings at build time or edit files directly on the FAT32 `BOOTFS` partition before booting.
+You can bake SSH keys, Wi-Fi, BLE 5.0, and first-boot script settings at build time or edit files on `BOOTFS` before booting.
 
 ### Option A: Set Environment Variables at Build Time
 
 ```bash
+SVC0_SSH_PUBKEY="$HOME/.ssh/id_ed25519.pub" \
 SVC0_WIFI_SSID="MyHomeWiFi" \
 SVC0_WIFI_PSK="MyPassphrase123" \
 SVC0_BLE_NAME="svc0-rpi5" \
@@ -66,18 +67,19 @@ SVC0_FIRSTBOOT_SCRIPT="./examples/scripts/firstboot-rpi5.svc0" \
 
 Mount Partition 1 (`BOOTFS`) on any host and rename the example files:
 
-1. **Wi-Fi (`BOOTFS/wifi.conf`)**: `PID 1` imports credentials into `/etc/wpa_supplicant/wpa_supplicant.conf` (`0600`) and connects `wlan0`. See [examples/admin/boot-configs/wifi.conf.example](../examples/admin/boot-configs/wifi.conf.example).
-2. **BLE 5.0 (`BOOTFS/ble.conf`)**: `PID 1` applies adapter power, Secure Connections mode, passkey, GATT profile, and beacon settings once per file SHA-256 hash. See [examples/admin/boot-configs/ble.conf.example](../examples/admin/boot-configs/ble.conf.example).
-3. **First-Boot Runbook (`BOOTFS/firstboot.svc0`)**: `PID 1` runs this `.svc0` script once on first boot. See [examples/scripts/firstboot-rpi5.svc0](../examples/scripts/firstboot-rpi5.svc0).
+1. **SSH Keys (`BOOTFS/authorized_keys`)**: `PID 1` imports `ssh-ed25519` public keys into `/etc/ssh/authorized_keys` (`0600`) for user `admin`. Without a valid key, `sunset` rejects all SSH logins. See [examples/admin/boot-configs/authorized_keys.example](../examples/admin/boot-configs/authorized_keys.example).
+2. **Wi-Fi (`BOOTFS/wifi.conf`)**: `PID 1` imports credentials into `/etc/wpa_supplicant/wpa_supplicant.conf` (`0600`) and connects `wlan0`. See [examples/admin/boot-configs/wifi.conf.example](../examples/admin/boot-configs/wifi.conf.example).
+3. **BLE 5.0 (`BOOTFS/ble.conf`)**: `PID 1` applies adapter power, Secure Connections mode, passkey, GATT profile, and beacon settings once per file SHA-256 hash. See [examples/admin/boot-configs/ble.conf.example](../examples/admin/boot-configs/ble.conf.example).
+4. **First-Boot Runbook (`BOOTFS/firstboot.svc0`)**: `PID 1` runs this `.svc0` script once on first boot. See [examples/scripts/firstboot-rpi5.svc0](../examples/scripts/firstboot-rpi5.svc0).
 
-For security, `ReadConfigFile` and `WriteManagedFile` block all LLM and operator reads or writes to `/boot/wifi.conf` and `/boot/ble.conf`.
+For security, `ReadConfigFile` and `WriteManagedFile` block all LLM and operator reads or writes to `/boot/authorized_keys`, `/etc/ssh/authorized_keys`, `/boot/wifi.conf`, and `/boot/ble.conf`.
 
 ## 5. Connect and Administer
 
-Connect over the debug UART (`115200 8N1`) or over SSH after DHCP or Wi-Fi assigns an IP address:
+Connect over the debug UART (`115200 8N1`) or over SSH as `admin` with your authorized `ssh-ed25519` key:
 
 ```bash
-ssh -o StrictHostKeyChecking=no admin@<rpi5-ip>
+ssh -i ~/.ssh/id_ed25519 -o StrictHostKeyChecking=no admin@<rpi5-ip>
 ```
 
 Test Raspberry Pi 5 hardware immediately with Tier-0 commands or plain English:

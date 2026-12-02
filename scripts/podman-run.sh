@@ -83,6 +83,19 @@ else:
     PORT_ARGS+=(-p "127.0.0.1:${SSH_PORT}:${SSH_PORT}" -e "SVC0_SSH_PORT=${SSH_PORT}")
 fi
 
+SVC0_ENV_ARGS=()
+if [[ -n "${SVC0_SSH_PUBKEY:-}" ]]; then
+    PUBKEY_REAL="$(realpath "${SVC0_SSH_PUBKEY}" 2>/dev/null || echo "${SVC0_SSH_PUBKEY}")"
+    if [[ -f "$PUBKEY_REAL" ]]; then
+        EXTRA_MOUNTS+=(-v "$PUBKEY_REAL:$PUBKEY_REAL:ro")
+    fi
+    SVC0_ENV_ARGS+=(-e "SVC0_SSH_PUBKEY=$PUBKEY_REAL")
+fi
+for var_name in $(compgen -e SVC0_); do
+    [[ "$var_name" == "SVC0_SSH_PORT" || "$var_name" == "SVC0_SSH_PUBKEY" ]] && continue
+    SVC0_ENV_ARGS+=(-e "${var_name}=${!var_name}")
+done
+
 RUST_SYSROOT="$(rustc --print sysroot 2>/dev/null || echo "$HOME/.rustup/toolchains/stable-x86_64-unknown-linux-gnu")"
 RUST_LLD_DIR="$RUST_SYSROOT/lib/rustlib/x86_64-unknown-linux-gnu/bin"
 
@@ -91,6 +104,7 @@ exec podman run --rm \
     "${KVM_ARGS[@]}" \
     "${TTY_ARGS[@]}" \
     "${PORT_ARGS[@]}" \
+    "${SVC0_ENV_ARGS[@]}" \
     -e HOME="$HOME" \
     -e PATH="$HOME/.local/bin:$HOME/.cargo/bin:$RUST_LLD_DIR:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     -e CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$WORK_DIR/target}" \

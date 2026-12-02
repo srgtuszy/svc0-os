@@ -8,10 +8,10 @@ This guide covers daily system administration for `svc0-os`. For copy-ready comm
 
 - **QEMU serial console**: Appears directly in your terminal after `boot` starts.
 - **Raspberry Pi 5 UART**: Connect at `115200 8N1` on `/dev/ttyAMA10` (debug header) or `/dev/ttyAMA0`.
-- **OpenSSH (`sunset` Ed25519)**: Host keys persist on `/data/overlay/upper/etc/ssh`. Connect with a standard SSH client:
+- **OpenSSH (`sunset` Ed25519)**: Host keys persist on `/data/overlay/upper/etc/ssh`. `sunset` permits user `admin` only and requires a predefined `ssh-ed25519` key from `/etc/ssh/authorized_keys`, `/boot/authorized_keys`, or `svc0.ssh_key`. It rejects `"none"` auth, passwords, `root`, and empty keyrings. Connect with your authorized key:
 
 ```bash
-ssh -o StrictHostKeyChecking=no -p 2222 admin@127.0.0.1
+ssh -i ~/.ssh/id_ed25519 -o StrictHostKeyChecking=no -p 2222 admin@127.0.0.1
 ```
 
 On a Raspberry Pi 5 on your local network, replace `127.0.0.1` and `-p 2222` with the board IP address and port `22`.
@@ -67,7 +67,7 @@ Type either a deterministic Tier-0 command or plain English at the `svc0#` promp
 | `!cat <file_path>` | `ReadOnly` | Read a file under `/etc/`, `/var/www/`, or `/data/` |
 | `!write <file_path> <content>` | `Reversible` | Write a managed file atomically (max 16 KiB) |
 
-Managed file reads and writes reject protected paths (`/etc/shadow`, SSH host keys, `wpa_supplicant.conf`, `/boot/wifi.conf`, `/boot/ble.conf`, BLE bond vault, `/etc/svc0/plugins/*`, `/etc/svc0/services/*`, and `*.lock.json`).
+Managed file reads and writes reject protected paths (`/etc/shadow`, SSH host keys, `authorized_keys`, `wpa_supplicant.conf`, `/boot/wifi.conf`, `/boot/ble.conf`, `/boot/authorized_keys`, BLE bond vault, `/etc/svc0/plugins/*`, `/etc/svc0/services/*`, and `*.lock.json`).
 
 ### Wi-Fi, BLE 5.0, GPIO, and I2C
 

@@ -6,32 +6,51 @@
 //!   with `</dev/null` must deliver their diagnostic output and exit `1`, leaving the server healthy.
 
 use abi_contract::{KernelEvent, SysAdminTool};
-use console_io::{serve_ssh_on_listener, SshServerConfig};
+use console_io::{
+    encode_openssh_ed25519_private_key, generate_host_key, serve_ssh_on_listener,
+    AuthorizedEd25519Key, SshServerConfig,
+};
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use verifier_console_stress::real_gate_context;
 
-fn run_openssh_devnull(addr: SocketAddr, remote_cmd: &str) -> Output {
-    Command::new("/usr/bin/ssh")
-        .args([
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            "UserKnownHostsFile=/dev/null",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "LogLevel=ERROR",
-            "-o",
-            "ConnectTimeout=8",
-            "-p",
-            &addr.port().to_string(),
-            "admin@127.0.0.1",
-            remote_cmd,
-        ])
-        .stdin(Stdio::null()) // exact equivalent of `</dev/null` (immediate clientSSH_MSG_CHANNEL_EOF)
+fn run_openssh_devnull(
+    addr: SocketAddr,
+    user: &str,
+    identity_file: Option<&Path>,
+    remote_cmd: &str,
+) -> Output {
+    let mut cmd = Command::new("/usr/bin/ssh");
+    cmd.args([
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        "UserKnownHostsFile=/dev/null",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "LogLevel=ERROR",
+        "-o",
+        "ConnectTimeout=8",
+        "-p",
+        &addr.port().to_string(),
+    ]);
+    match identity_file {
+        Some(key_path) => {
+            cmd.args(["-o", "IdentitiesOnly=yes", "-i"]);
+            cmd.arg(key_path);
+        }
+        None => {
+            cmd.args(["-o", "PubkeyAuthentication=no"]);
+        }
+    }
+    cmd.arg(format!("{user}@127.0.0.1"))
+        .arg(remote_cmd)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -42,7 +61,38 @@ fn run_openssh_devnull(addr: SocketAddr, remote_cmd: &str) -> Output {
 async fn openssh_exec_immediate_eof_20x_pong_zero_and_kill1_exit_one() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let config = SshServerConfig::new(addr).unwrap();
+
+    let admin_key = generate_host_key().unwrap();
+    let wrong_key = generate_host_key().unwrap();
+    let auth_pub = AuthorizedEd25519Key::from_sign_key(&admin_key).unwrap();
+    let config = SshServerConfig::new(addr)
+        .unwrap()
+        .with_authorized_keys(vec![auth_pub]);
+
+    let key_dir = std::env::temp_dir().join(format!(
+        "svc0-stress-ssh-eof-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&key_dir).unwrap();
+    let admin_key_path = key_dir.join("id_admin");
+    let wrong_key_path = key_dir.join("id_wrong");
+    std::fs::write(
+        &admin_key_path,
+        encode_openssh_ed25519_private_key(&admin_key).unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&admin_key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(
+        &wrong_key_path,
+        encode_openssh_ed25519_private_key(&wrong_key).unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrong_key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
     let (ctx, exec, _sys) = real_gate_context(SysAdminTool::GetMemoryStats);
     let (event_tx, _) = broadcast::channel::<KernelEvent>(16);
 
@@ -50,12 +100,44 @@ async fn openssh_exec_immediate_eof_20x_pong_zero_and_kill1_exit_one() {
         let _ = serve_ssh_on_listener(listener, config, ctx, event_tx).await;
     });
 
+    // 0. Unauthenticated, wrong-key, and `root@...` OpenSSH attempts MUST be rejected.
+    {
+        let no_key_out = {
+            tokio::task::spawn_blocking(move || run_openssh_devnull(addr, "admin", None, "!ping"))
+                .await
+                .unwrap()
+        };
+        assert_ne!(no_key_out.status.code(), Some(0), "keyless SSH must fail");
+        assert!(!String::from_utf8_lossy(&no_key_out.stdout).contains("PONG"));
+
+        let wp = wrong_key_path.clone();
+        let wrong_out = tokio::task::spawn_blocking(move || {
+            run_openssh_devnull(addr, "admin", Some(&wp), "!ping")
+        })
+        .await
+        .unwrap();
+        assert_ne!(wrong_out.status.code(), Some(0), "wrong SSH key must fail");
+        assert!(!String::from_utf8_lossy(&wrong_out.stdout).contains("PONG"));
+
+        let ap = admin_key_path.clone();
+        let root_out = tokio::task::spawn_blocking(move || {
+            run_openssh_devnull(addr, "root", Some(&ap), "!ping")
+        })
+        .await
+        .unwrap();
+        assert_ne!(root_out.status.code(), Some(0), "root SSH login must fail");
+        assert!(!String::from_utf8_lossy(&root_out.stdout).contains("PONG"));
+    }
+
     // 1. 20 consecutive `/usr/bin/ssh ... '!ping' </dev/null` runs: every single one must
     //    print `PONG pid=` and exit with status 0.
     for run in 1..=20 {
-        let out = tokio::task::spawn_blocking(move || run_openssh_devnull(addr, "!ping"))
-            .await
-            .unwrap();
+        let kp = admin_key_path.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            run_openssh_devnull(addr, "admin", Some(&kp), "!ping")
+        })
+        .await
+        .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(
@@ -71,9 +153,12 @@ async fn openssh_exec_immediate_eof_20x_pong_zero_and_kill1_exit_one() {
     }
 
     // 2. `!kill 1 </dev/null` must deliver `[rejected]`, exit with status 1, and never invoke executor.
-    let kill_out = tokio::task::spawn_blocking(move || run_openssh_devnull(addr, "!kill 1"))
-        .await
-        .unwrap();
+    let kp = admin_key_path.clone();
+    let kill_out = tokio::task::spawn_blocking(move || {
+        run_openssh_devnull(addr, "admin", Some(&kp), "!kill 1")
+    })
+    .await
+    .unwrap();
     let kill_stdout = String::from_utf8_lossy(&kill_out.stdout);
     let kill_stderr = String::from_utf8_lossy(&kill_out.stderr);
     assert_eq!(
@@ -92,9 +177,12 @@ async fn openssh_exec_immediate_eof_20x_pong_zero_and_kill1_exit_one() {
     );
 
     // 3. Unknown Tier-0 command (`!nosuchcmd </dev/null`) -> exit status 1, followed by clean `!ping` -> 0.
-    let bad_out = tokio::task::spawn_blocking(move || run_openssh_devnull(addr, "!nosuchcmd"))
-        .await
-        .unwrap();
+    let kp = admin_key_path.clone();
+    let bad_out = tokio::task::spawn_blocking(move || {
+        run_openssh_devnull(addr, "admin", Some(&kp), "!nosuchcmd")
+    })
+    .await
+    .unwrap();
     assert_eq!(
         bad_out.status.code(),
         Some(1),
@@ -102,11 +190,15 @@ async fn openssh_exec_immediate_eof_20x_pong_zero_and_kill1_exit_one() {
         bad_out.status.code()
     );
 
-    let recovery = tokio::task::spawn_blocking(move || run_openssh_devnull(addr, "!ping"))
-        .await
-        .unwrap();
+    let kp = admin_key_path.clone();
+    let recovery = tokio::task::spawn_blocking(move || {
+        run_openssh_devnull(addr, "admin", Some(&kp), "!ping")
+    })
+    .await
+    .unwrap();
     assert_eq!(recovery.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&recovery.stdout).contains("PONG pid="));
 
     server_task.abort();
+    let _ = std::fs::remove_dir_all(&key_dir);
 }

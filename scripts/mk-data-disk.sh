@@ -86,8 +86,17 @@ cat > "$STAGE/overlay/lower/etc/svc0/scripts/ble-secure-gatt.svc0" <<'EOF'
 EOF
 printf '["ble-thermostat-guard","ble-health-beacon"]\n' > "$STAGE/overlay/lower/etc/svc0/scripts/triggers.json"
 
-if [[ -n "${SVC0_SSH_PUBKEY:-}" && -f "${SVC0_SSH_PUBKEY}" ]]; then
+chmod 0700 "$STAGE/overlay/lower/etc/ssh"
+if [[ -n "${SVC0_SSH_PUBKEY:-}" ]]; then
+    if [[ ! -f "${SVC0_SSH_PUBKEY}" ]]; then
+        echo "[data-disk] ERROR: SVC0_SSH_PUBKEY file not found: ${SVC0_SSH_PUBKEY}" >&2
+        exit 1
+    fi
     cp -f "$SVC0_SSH_PUBKEY" "$STAGE/overlay/lower/etc/ssh/authorized_keys"
+    chmod 0600 "$STAGE/overlay/lower/etc/ssh/authorized_keys"
+fi
+if [[ -n "${SVC0_AUTHORIZED_KEYS:-}" ]]; then
+    printf '%s\n' "$SVC0_AUTHORIZED_KEYS" >> "$STAGE/overlay/lower/etc/ssh/authorized_keys"
     chmod 0600 "$STAGE/overlay/lower/etc/ssh/authorized_keys"
 fi
 

@@ -72,6 +72,8 @@ FATAL = (
 
 HOST_KEY_ALIAS = "svc0-v02-e2e-appliance"
 BLE_TEMPLATES = ("ble-thermostat-guard", "ble-health-beacon", "ble-secure-gatt")
+_DEFAULT_IDENTITY_SENTINEL = object()
+_DEFAULT_SSH_KEY: pathlib.Path | None = None
 
 
 def fail(msg: str) -> "NoReturn":  # type: ignore[name-defined]
@@ -192,7 +194,10 @@ def ssh_exec(
     strict_host_key: str = "yes",
     timeout: float = 45.0,
     vm: Vm | None = None,
+    user: str = "admin",
+    identity_file: object = _DEFAULT_IDENTITY_SENTINEL,
 ) -> tuple[int, str, str]:
+    resolved_key = _DEFAULT_SSH_KEY if identity_file is _DEFAULT_IDENTITY_SENTINEL else identity_file
     argv = [
         "ssh",
         "-o",
@@ -209,9 +214,12 @@ def ssh_exec(
         "ConnectTimeout=10",
         "-p",
         str(ssh_port),
-        "admin@127.0.0.1",
-        remote_cmd,
     ]
+    if isinstance(resolved_key, pathlib.Path):
+        argv.extend(["-o", "IdentitiesOnly=yes", "-i", str(resolved_key)])
+    else:
+        argv.extend(["-o", "PubkeyAuthentication=no"])
+    argv.extend([f"{user}@127.0.0.1", remote_cmd])
     pr = subprocess.Popen(
         argv,
         stdin=subprocess.DEVNULL,
@@ -300,8 +308,10 @@ def run_interactive_ssh_session(
         "ConnectTimeout=10",
         "-p",
         str(ssh_port),
-        "admin@127.0.0.1",
     ]
+    if _DEFAULT_SSH_KEY is not None:
+        argv.extend(["-o", "IdentitiesOnly=yes", "-i", str(_DEFAULT_SSH_KEY)])
+    argv.append("admin@127.0.0.1")
     pr = subprocess.Popen(
         argv,
         stdin=subprocess.PIPE,
@@ -397,6 +407,7 @@ def build_seeded_data_ext4(
     repo_dir: pathlib.Path,
     key_name: str,
     repo_port: int,
+    admin_ssh_pubkey: pathlib.Path,
     size_mib: int = 64,
 ) -> None:
     stage = data_img.parent / "data-seed"
@@ -431,6 +442,11 @@ def build_seeded_data_ext4(
     (stage / "overlay/lower/etc/apk/repositories").write_text(
         f"http://10.0.2.2:{repo_port}\n", encoding="utf-8"
     )
+    ssh_dir = stage / "overlay/lower/etc/ssh"
+    ssh_dir.chmod(0o700)
+    auth_keys_dst = ssh_dir / "authorized_keys"
+    shutil.copyfile(admin_ssh_pubkey, auth_keys_dst)
+    auth_keys_dst.chmod(0o600)
     subprocess.run(
         [
             "mke2fs",
@@ -538,10 +554,14 @@ def verify_rpi5_image_layout(repo_root: pathlib.Path, artifacts_dir: pathlib.Pat
             "bcm2712-rpi-5-b.dtb",
             "wifi.conf.example",
             "ble.conf.example",
+            "authorized_keys.example",
         ]
         for req in required_files:
             if req.lower() not in fat_lower:
                 fail(f"RPi5 FAT32 bootfs missing {req!r}; mdir entries={sorted(fat_entries)}")
+
+        if "authorized_keys" in fat_lower:
+            fail("RPi5 bootfs must not ship an active /boot/authorized_keys unless SVC0_SSH_PUBKEY is set")
 
         ov_out = subprocess.check_output(["mdir", "-b", "-i", boot_target, "::/overlays"], text=True)
         if "overlay_map.dtb" not in ov_out.lower():
@@ -692,9 +712,26 @@ def main() -> None:
             fail(f"build_apk_fixture did not output KEY_NAME: {build_out!r}")
         key_name = m_key.group(1)
 
+        global _DEFAULT_SSH_KEY
+        admin_ssh_key = work_dir / "id_admin"
+        wrong_ssh_key = work_dir / "id_wrong"
+        for kp in (admin_ssh_key, wrong_ssh_key):
+            subprocess.run(
+                ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(kp), "-q"],
+                check=True,
+            )
+        _DEFAULT_SSH_KEY = admin_ssh_key
+
         httpd, repo_port = start_repo_http_server(repo_dir)
         data_disk = work_dir / "data.ext4"
-        build_seeded_data_ext4(data_disk, repo_dir, key_name, repo_port, size_mib=64)
+        build_seeded_data_ext4(
+            data_disk,
+            repo_dir,
+            key_name,
+            repo_port,
+            pathlib.Path(f"{admin_ssh_key}.pub"),
+            size_mib=64,
+        )
         known_hosts = work_dir / "known_hosts"
 
         # ------------------------------------------------------------------
@@ -757,6 +794,25 @@ def main() -> None:
         wait_for_ssh_ready(vm1, ssh_port1, known_hosts, strict_host_key="accept-new")
         if not known_hosts.is_file() or "ssh-ed25519" not in known_hosts.read_text(encoding="utf-8"):
             vm1.abort("OpenSSH did not record an ssh-ed25519 host key in known_hosts on Boot #1")
+
+        # Verify SSH authentication boundary: keyless, wrong-key, and `root` logins MUST fail.
+        for neg_label, neg_user, neg_key in [
+            ("keyless", "admin", None),
+            ("wrong-key", "admin", wrong_ssh_key),
+            ("root-user", "root", admin_ssh_key),
+        ]:
+            rc_neg, so_neg, _ = ssh_exec(
+                ssh_port1,
+                known_hosts,
+                "!ping",
+                vm=vm1,
+                user=neg_user,
+                identity_file=neg_key,
+            )
+            if rc_neg == 0 or "PONG" in so_neg:
+                vm1.abort(
+                    f"SSH authentication boundary failed ({neg_label} succeeded): rc={rc_neg} out={so_neg!r}"
+                )
         boot1_hostkey_line = [
             ln.strip()
             for ln in known_hosts.read_text(encoding="utf-8").splitlines()
@@ -789,8 +845,14 @@ def main() -> None:
         if rc != 0 or "ReadOnly" not in so or "hello-httpd 1.0.0" not in so:
             vm1.abort(f"!run hello-httpd --version failed: rc={rc} out={so!r} err={se!r}")
 
-        # 5. Security rejections: !write /etc/apk/keys/evil.rsa.pub pwn and !cat /etc/shadow
-        for bad_cmd in ("!write /etc/apk/keys/evil.rsa.pub pwn", "!cat /etc/shadow"):
+        # 5. Security rejections: !write /etc/apk/keys/evil.rsa.pub pwn, !cat /etc/shadow, and SSH authorized_keys
+        for bad_cmd in (
+            "!write /etc/apk/keys/evil.rsa.pub pwn",
+            "!cat /etc/shadow",
+            "!cat /etc/ssh/authorized_keys",
+            "!cat /data/overlay/lower/etc/ssh/authorized_keys",
+            "!write /etc/ssh/authorized_keys ssh-ed25519-pwn",
+        ):
             rc, so, se = ssh_exec(ssh_port1, known_hosts, bad_cmd, vm=vm1)
             if rc == 0 or ("[rejected]" not in so and "[err]" not in so):
                 vm1.abort(f"protected file guard failed to reject {bad_cmd!r}: rc={rc} out={so!r}")

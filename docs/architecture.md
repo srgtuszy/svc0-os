@@ -23,7 +23,7 @@ The Linux kernel (`CONFIG_MODULES=n`) unpacks `initramfs.cpio` and starts `/init
    - FAT32 Partition 1 (`BOOTFS`) mounts at `/boot` on Raspberry Pi 5.
 4. **Mount persistent `OverlayFS`**: `PID 1` mounts `/mnt/sysroot` over `/data/overlay/{lower,upper,work}` and bind-mounts `/lib`, `/usr`, `/bin`, `/sbin`, `/etc`, and `/var` (`MS_NOEXEC`) into `/`.
 5. **Fork `gemma-worker`**: While `PID 1` is still single-threaded, it forks `gemma-worker` (`crates/pid1-init/src/llm_lazy.rs`).
-6. **Start core services**: `PID 1` starts the zombie reaper, DHCPv4 (`75 ms` typical), supervised daemons, and the `epoll` reflex monitor. It loads all 44 Core Plugins and verified `.apk` plugins. It then applies `/boot/wifi.conf`, `/boot/ble.conf`, and `/boot/firstboot.svc0`, and opens UART and SSH2 (`sunset`) consoles.
+6. **Start core services**: `PID 1` starts the zombie reaper, DHCPv4 (`75 ms` typical), supervised daemons, and the `epoll` reflex monitor. It loads all 44 Core Plugins and verified `.apk` plugins. It then applies `/boot/wifi.conf`, `/boot/ble.conf`, `/boot/authorized_keys`, and `/boot/firstboot.svc0`, and opens UART and Ed25519 key-only SSH2 (`sunset`) consoles.
 
 ## 3. Scoped Kernel BPF `seccomp` Isolation
 

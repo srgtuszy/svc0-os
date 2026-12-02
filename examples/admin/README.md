@@ -15,3 +15,4 @@ Read [docs/administration.md](../../docs/administration.md) for the full operato
 | [plugins-and-model-lifecycle.md](./plugins-and-model-lifecycle.md) | Managing plugins, packing a signed `.plugin` APK, and unloading `gemma-worker` |
 | [boot-configs/wifi.conf.example](./boot-configs/wifi.conf.example) | Headless `BOOTFS/wifi.conf` template for Raspberry Pi 5 |
 | [boot-configs/ble.conf.example](./boot-configs/ble.conf.example) | Headless `BOOTFS/ble.conf` template for Raspberry Pi 5 |
+| [boot-configs/authorized_keys.example](./boot-configs/authorized_keys.example) | Headless `BOOTFS/authorized_keys` template (`ssh-ed25519`) for user `admin` |

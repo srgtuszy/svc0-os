@@ -34,6 +34,33 @@ elif [[ "$ARCH" == "aarch64" ]]; then
     MEM="1G"
 fi
 
+SSH_CMDLINE_ARGS=""
+if [[ -n "${SVC0_SSH_PUBKEY:-}" ]]; then
+    if [[ ! -f "${SVC0_SSH_PUBKEY}" ]]; then
+        echo "[svc0] ERROR: SVC0_SSH_PUBKEY file not found: ${SVC0_SSH_PUBKEY}" >&2
+        exit 1
+    fi
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        trimmed="${line#"${line%%[![:space:]]*}"}"
+        [[ -z "$trimmed" || "$trimmed" == \#* ]] && continue
+        read -r ktype kblob _ <<< "$trimmed"
+        if [[ "$ktype" == "ssh-ed25519" && -n "${kblob:-}" ]]; then
+            SSH_CMDLINE_ARGS+=" svc0.ssh_key=${kblob}"
+        fi
+    done < "${SVC0_SSH_PUBKEY}"
+elif [[ -n "${SVC0_AUTHORIZED_KEYS:-}" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        trimmed="${line#"${line%%[![:space:]]*}"}"
+        [[ -z "$trimmed" || "$trimmed" == \#* ]] && continue
+        read -r ktype kblob _ <<< "$trimmed"
+        if [[ "$ktype" == "ssh-ed25519" && -n "${kblob:-}" ]]; then
+            SSH_CMDLINE_ARGS+=" svc0.ssh_key=${kblob}"
+        fi
+    done <<< "${SVC0_AUTHORIZED_KEYS}"
+else
+    echo "[svc0] Note: set SVC0_SSH_PUBKEY=~/.ssh/id_ed25519.pub to authorize SSH login for 'admin' (unless already in data.ext4)."
+fi
+
 echo "[svc0] Booting $ARCH ($PROFILE, RAM=$MEM, SSH forwarded on 127.0.0.1:$SSH_PORT)..."
 echo "[svc0] Press Ctrl-A then X to exit QEMU."
 
@@ -48,7 +75,7 @@ case "$ARCH" in
             -nographic \
             -kernel "$ARTIFACTS_DIR/vmlinuz-x86_64" \
             -initrd "$ARTIFACTS_DIR/initramfs-x86_64.cpio" \
-            -append "console=ttyS0 quiet panic=-1 init=/init" \
+            -append "console=ttyS0 quiet panic=-1 init=/init${SSH_CMDLINE_ARGS}" \
             -device virtio-rng-pci \
             -device i6300esb \
             -watchdog-action reset \
@@ -66,7 +93,7 @@ case "$ARCH" in
             -nographic \
             -kernel "$ARTIFACTS_DIR/Image-aarch64" \
             -initrd "$ARTIFACTS_DIR/initramfs-aarch64.cpio" \
-            -append "console=ttyAMA0 quiet panic=-1 init=/init" \
+            -append "console=ttyAMA0 quiet panic=-1 init=/init${SSH_CMDLINE_ARGS}" \
             -device virtio-rng-pci \
             -device i6300esb \
             -watchdog-action reset \
